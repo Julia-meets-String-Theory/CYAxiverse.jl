@@ -29,7 +29,7 @@ end
 function synthetic_pair(; alpha=SYNTHETIC_ALPHA, row=synthetic_row())
     @assert nondecimal_denominator(alpha)
     mu = alpha / (WP.c13_g_ev_inverse_per_msun() * row.mass_msun)
-    point = WP.MuPoint(mu^25, ["synthetic:off-grid-alpha"])
+    point = WP.MuPoint(mu^25, mu, ["synthetic:off-grid-alpha"])
     return WP.SelectedPair(point, row)
 end
 
@@ -49,12 +49,15 @@ function write_bytes(path, contents::Vector{UInt8})
 end
 
 function make_synthetic_case(root, run_id)
-    mkpath(joinpath(root, "w-run"))
+    output_parent = joinpath(root, "validation", "cyax252-w-run", "w-run")
+    mkpath(output_parent)
     spec = joinpath(root, "synthetic-spec.md")
+    erratum = joinpath(root, "synthetic-erratum.md")
     sample = joinpath(root, "synthetic-sample.dat")
     grant = joinpath(root, "synthetic-grant.json")
     review = joinpath(root, "synthetic-review.json")
     spec_sha = write_bytes(spec, Vector{UInt8}(codeunits("synthetic spec fixture\n")))
+    erratum_sha = write_bytes(erratum, Vector{UInt8}(codeunits("synthetic erratum fixture\n")))
     sample_sha = write_bytes(sample, Vector{UInt8}(codeunits("# synthetic fixture only\n123456789 0.6923\n")))
     grant_sha = write_bytes(grant, Vector{UInt8}(codeunits("{\"synthetic_only\":true}\n")))
     review_sha = write_bytes(review, Vector{UInt8}(codeunits("{\"synthetic_only\":true}\n")))
@@ -62,20 +65,23 @@ function make_synthetic_case(root, run_id)
         root=root,
         run_id=run_id,
         spec=spec,
+        erratum=erratum,
         sample=sample,
         grant=grant,
         review=review,
         spec_sha=spec_sha,
+        erratum_sha=erratum_sha,
         sample_sha=sample_sha,
         grant_sha=grant_sha,
         review_sha=review_sha,
-        output_dir=joinpath(root, "w-run", run_id),
+        output_dir=joinpath(output_parent, run_id),
     )
 end
 
 function synthetic_main_args(case; alpha_low="0.020", output_dir=case.output_dir)
     return [
         "--spec-file", case.spec,
+        "--erratum-file", case.erratum,
         "--sample-file", case.sample,
         "--alpha-low", alpha_low,
         "--grant-record", case.grant,
@@ -94,7 +100,16 @@ end
 function synthetic_points(rows)
     row = only(rows)
     mu = SYNTHETIC_ALPHA / (WP.c13_g_ev_inverse_per_msun() * row.mass_msun)
-    return [WP.MuPoint(mu^25, ["synthetic:off-grid-alpha"])]
+    return [WP.MuPoint(mu^25, mu, ["synthetic:off-grid-alpha"])]
+end
+
+function run_synthetic_main(case; args=synthetic_main_args(case), sample_rows=1,
+                            sample_parser=synthetic_rows, point_builder=synthetic_points)
+    return WP.main(args;
+                   config=WP.ProgramConfig(case.spec_sha, case.erratum_sha,
+                                           case.sample_sha, sample_rows),
+                   runtime_loader=() -> RUNTIME,
+                   sample_parser, point_builder)
 end
 
 function synthetic_evaluator(runtime, pair; alpha_low)
@@ -149,18 +164,41 @@ end
         point_by_key = Dict(point.mu25_ev25 => point for point in points)
         @test haskey(point_by_key, BigInt(1)//(BigInt(10)^350))
         @test haskey(point_by_key, BigInt(1)//(BigInt(10)^250))
+        for (j, exponent) in ((0, -14), (25, -13), (50, -12),
+                              (75, -11), (100, -10))
+            grid_mu = WP.power_of_ten(exponent)
+            @test point_by_key[grid_mu^25].mu_ev == grid_mu
+            @test string("grid:j=", j) in point_by_key[grid_mu^25].origins
+        end
         replay = WP.decimal_fraction("2.7e-13")^25
         @test "replay:mu=2.7e-13-eV" in point_by_key[replay].origins
+        @test point_by_key[replay].mu_ev == BigInt(27)//(BigInt(10)^14)
         median_mu = (BigInt(3)//BigInt(50)) /
                     (WP.c13_g_ev_inverse_per_msun() * (BigInt(11)//BigInt(7)))
         @test "seam:s0=0.06:mass_ref=median" in point_by_key[median_mu^25].origins
+        @test point_by_key[median_mu^25].mu_ev == median_mu
+
+        even_rows = [
+            synthetic_row(row_id=1, mass=BigInt(3)//BigInt(7)),
+            synthetic_row(row_id=2, mass=BigInt(5)//BigInt(7)),
+            synthetic_row(row_id=3, mass=BigInt(11)//BigInt(7)),
+            synthetic_row(row_id=4, mass=BigInt(19)//BigInt(7)),
+        ]
+        even_points = WP.build_mu_points(even_rows)
+        even_median_mu = (BigInt(3)//BigInt(50)) /
+                         (WP.c13_g_ev_inverse_per_msun() * (BigInt(8)//BigInt(7)))
+        even_median_point = only(filter(point -> point.mu25_ev25 == even_median_mu^25,
+                                        even_points))
+        @test "seam:s0=0.06:mass_ref=median" in even_median_point.origins
+        @test even_median_point.mu_ev == even_median_mu
 
         duplicate_points = WP.merge_mu_points([
-            (BigInt(1)//(BigInt(3)^100), "origin:b"),
-            (BigInt(1)//(BigInt(3)^100), "origin:a"),
+            (BigInt(1)//(BigInt(3)^100), nothing, "origin:b"),
+            (BigInt(1)//(BigInt(3)^100), BigInt(1)//BigInt(81), "origin:a"),
         ])
         @test length(duplicate_points) == 1
         @test duplicate_points[1].origins == ["origin:a", "origin:b"]
+        @test duplicate_points[1].mu_ev == BigInt(1)//BigInt(81)
 
         row = synthetic_row(mass=BigInt(10)//BigInt(3))
         cutoff = BigInt(1)//BigInt(50)
@@ -181,18 +219,71 @@ end
         @test RUNTIME.identity["julia_version"] == WP.EXPECTED_JULIA_VERSION
         @test RUNTIME.identity["provider_version"] == WP.EXPECTED_NEMO_VERSION
         @test RUNTIME.identity["precision_bits"] == 402
+        @test RUNTIME.identity["project_path"] == realpath(Base.active_project())
+        @test RUNTIME.identity["julia_load_path"] == get(ENV, "JULIA_LOAD_PATH", "")
+        @test RUNTIME.identity["startup_file"] == "no"
+        @test RUNTIME.identity["startup_file_option"] == WP.STARTUP_FILE_OFF
+        @test RUNTIME.identity["compiled_modules"] == "strict"
+        @test RUNTIME.identity["compiled_modules_option"] == WP.COMPILED_MODULES_STRICT
+        @test RUNTIME.identity["nemo_path"] == pathof(Nemo)
         @test WP.runtime_record(RUNTIME)["erratum_sha256"] == WP.ERRATUM_SHA256
-        @test length(RUNTIME.identity["flint_library_sha256"]) == 64
+        @test RUNTIME.identity["flint_library_sha256"] in WP.EXPECTED_FLINT_LIBRARY_SHA256S
         complex_probe = RUNTIME.complex(RUNTIME.real(0), RUNTIME.real(1))
         @test Nemo.isfinite(complex_probe)
         @test hasmethod(Nemo.gamma, Tuple{Nemo.AcbFieldElem})
         @test hasmethod(Base.:^, Tuple{Nemo.ArbFieldElem,Nemo.ArbFieldElem})
+
+        observed = WP.runtime_observation()
+        for (field, value, category) in (
+            (:julia_version, "0.0.0", "RUNTIME_VERSION_MISMATCH"),
+            (:julia_binary_sha256, "0"^64, "RUNTIME_BINARY_SHA_MISMATCH"),
+            (:project_toml_sha256, "0"^64, "RUNTIME_PROJECT_SHA_MISMATCH"),
+            (:manifest_toml_sha256, "0"^64, "RUNTIME_MANIFEST_SHA_MISMATCH"),
+            (:provider_version, "0.0.0", "RUNTIME_PROVIDER_MISMATCH"),
+            (:provider_tree_sha1, "0"^40, "RUNTIME_PROVIDER_MISMATCH"),
+            (:flint_jll_version, "0.0.0", "RUNTIME_FLINT_PACKAGE_MISMATCH"),
+            (:flint_jll_tree_sha1, "0"^40, "RUNTIME_FLINT_PACKAGE_MISMATCH"),
+            (:flint_library_sha256, "0"^64, "RUNTIME_FLINT_LIBRARY_SHA_MISMATCH"),
+            (:pkg_offline, false, "RUNTIME_OFFLINE_MISMATCH"),
+            (:startup_file_option, 1, "RUNTIME_STARTUP_FILE_MISMATCH"),
+            (:compiled_modules_option, 1, "RUNTIME_COMPILED_MODULES_MISMATCH"),
+        )
+            altered = merge(observed, NamedTuple{(field,)}((value,)))
+            failure = try
+                WP.runtime_identity(altered)
+                nothing
+            catch err
+                err
+            end
+            @test failure isa WP.Step2aError
+            @test failure.category == category
+        end
 
         rational = BigInt(17)//BigInt(43)
         enclosure = arb_rational_value(rational)
         @test Nemo.isfinite(enclosure)
         @test Nemo.contains(enclosure, Nemo.QQ(rational))
         @test WP.mu_from_mu25(RUNTIME.real, BigInt(3)^25//BigInt(5)^25) > 0
+        replay_mu = BigInt(27)//(BigInt(10)^14)
+        replay_enclosure = WP.mu_from_mu25(RUNTIME.real, replay_mu^25; mu_ev=replay_mu)
+        qq_replay_enclosure = RUNTIME.real(Nemo.QQ(replay_mu))
+        @test Nemo.contains(replay_enclosure, Nemo.QQ(replay_mu))
+        @test Nemo.contains(qq_replay_enclosure, Nemo.QQ(replay_mu))
+        @test Nemo.is_zero(Nemo.midpoint(replay_enclosure) -
+                           Nemo.midpoint(qq_replay_enclosure))
+        @test Nemo.is_zero(Nemo.radius(replay_enclosure) -
+                           Nemo.radius(qq_replay_enclosure))
+
+        captured_alpha = Ref{Any}(nothing)
+        capture_rate = function (runtime, mu, row, argument, alpha_override)
+            argument == "interior" && (captured_alpha[] = alpha_override)
+            return synthetic_rate(runtime, mu, row, argument, alpha_override)
+        end
+        rational_pair = synthetic_pair(alpha=BigInt(1)//BigInt(103))
+        WP.evaluate_pair(RUNTIME, rational_pair; ratio_function=capture_rate)
+        expected_alpha = WP.c13_g_ev_inverse_per_msun() *
+                         rational_pair.row.mass_msun * rational_pair.mu_point.mu_ev
+        @test captured_alpha[] == expected_alpha
 
         @test WP.dyadic_binary(arb_rational_value(BigInt(3)//BigInt(2))) ==
               Dict{String,Any}("significand" => "3", "exponent2" => -1)
@@ -200,7 +291,16 @@ end
               Dict{String,Any}("significand" => "0", "exponent2" => 0)
         @test WP.require_radius_bound(enclosure, "synthetic rational") === nothing
         wide = Nemo.ball(RUNTIME.real(1), arb_rational_value(BigInt(1)//(BigInt(2)^100)))
-        @test_throws WP.Step2aError WP.require_radius_bound(wide, "synthetic wide ball")
+        radius_error = try
+            WP.require_radius_bound(wide, "synthetic wide ball")
+            nothing
+        catch err
+            err
+        end
+        @test radius_error isa WP.Step2aError
+        @test radius_error.argument == "synthetic wide ball"
+        @test radius_error.completed_fields["radius_field"] == "synthetic wide ball"
+        @test_throws WP.Step2aError WP.dyadic_binary(RUNTIME.real(Inf))
 
         @test WP.checked_ratio(RUNTIME; w_nlo=RUNTIME.real(2), w_lo=RUNTIME.real(1),
                                argument="interior") == RUNTIME.real(2)
@@ -208,6 +308,20 @@ end
             RUNTIME; w_nlo=RUNTIME.real(1), w_lo=RUNTIME.real(0), argument="interior")
         @test_throws WP.Step2aError WP.checked_ratio(
             RUNTIME; w_nlo=RUNTIME.real(-1), w_lo=RUNTIME.real(1), argument="boundary")
+
+        gamma_failure = arg -> error("synthetic gamma failure")
+        gamma_row = synthetic_row()
+        gamma_mu = SYNTHETIC_ALPHA /
+                   (WP.c13_g_ev_inverse_per_msun() * gamma_row.mass_msun)
+        gamma_error = try
+            WP.ratio_at(RUNTIME, arb_rational_value(gamma_mu), gamma_row, "synthetic-gamma";
+                        gamma_function=gamma_failure)
+            nothing
+        catch err
+            err
+        end
+        @test gamma_error isa WP.Step2aError
+        @test gamma_error.category == "ARITHMETIC_OR_GAMMA_FAILURE"
     end
 
     @testset "synthetic pair and output records" begin
@@ -225,6 +339,16 @@ end
         @test result["ratio_at_alpha_low"] ==
               Dict{String,Any}("significand" => "1", "exponent2" => 0)
         @test result["w"] == Dict{String,Any}("significand" => "1", "exponent2" => 0)
+
+        overlapping_rate = function (runtime, mu, row, argument, alpha_override)
+            ratio = Nemo.ball(runtime.real(BigInt(1)//BigInt(3)),
+                              WP.arb_rational(runtime.real, BigInt(1)//(BigInt(2)^300)))
+            alpha = isnothing(alpha_override) ? SYNTHETIC_ALPHA : alpha_override
+            return ratio, WP.arb_rational(runtime.real, alpha)
+        end
+        overlapping = WP.evaluate_pair(RUNTIME, pair; ratio_function=overlapping_rate)
+        @test overlapping["status"] == "COMPLETE"
+        @test overlapping["w"] == Dict{String,Any}("significand" => "0", "exponent2" => 0)
 
         @test WP.canonical_json(Dict("b" => 2, "a" => "quote: \" slash: \\")) ==
               "{\"a\":\"quote: \\\" slash: \\\\\",\"b\":2}"
@@ -284,6 +408,42 @@ end
         end
     end
 
+    @testset "default S-Z evaluator at synthetic non-decimal points" begin
+        row = synthetic_row(spin=BigInt(16)//BigInt(23),
+                            mass=BigInt(123456789)//BigInt(37), row_id=7)
+        alpha_values = [BigInt(1)//(BigInt(3)^k) for k in 4:9]
+        deviations = Nemo.ArbFieldElem[]
+        gm = WP.c13_g_ev_inverse_per_msun() * row.mass_msun
+        for (index, alpha) in enumerate(alpha_values)
+            @test nondecimal_denominator(alpha)
+            mu = alpha / gm
+            @test nondecimal_denominator(mu)
+            pair = WP.SelectedPair(WP.MuPoint(mu^25, mu,
+                                              [string("synthetic:alpha=3^-", index + 3)]), row)
+            result = WP.evaluate_pair(RUNTIME, pair)
+            @test result["status"] == "COMPLETE"
+
+            mu_ball = WP.mu_from_mu25(RUNTIME.real, pair.mu_point.mu25_ev25;
+                                      mu_ev=pair.mu_point.mu_ev)
+            w_nlo, alpha_ball, _omega0 = WP.nlo_imaginary_frequency(
+                RUNTIME; mu=mu_ball, mass_msun=row.mass_msun, spin=row.spin,
+                argument="synthetic-trend", alpha_override=alpha)
+            w_lo = WP.production_carrier(RUNTIME; mu=mu_ball, alpha=alpha_ball,
+                                         spin=row.spin)
+            @test Nemo.is_positive(w_nlo)
+            @test Nemo.is_positive(w_lo)
+            @test WP.require_radius_bound(w_nlo, "synthetic W_NLO") === nothing
+            @test WP.require_radius_bound(w_lo, "synthetic W_LO") === nothing
+            ratio = WP.checked_ratio(RUNTIME; w_nlo, w_lo, argument="synthetic-trend")
+            @test WP.require_radius_bound(ratio, "synthetic ratio") === nothing
+            push!(deviations, abs(ratio - RUNTIME.real(1)))
+        end
+        for index in 2:length(deviations)
+            @test Nemo.is_positive(deviations[index - 1] - deviations[index])
+        end
+        @test Nemo.is_positive(RUNTIME.real(BigInt(1)//BigInt(1000)) - last(deviations))
+    end
+
     @testset "interruptions and CLI pre-entry failures" begin
         pair = synthetic_pair()
         for (index, interruption, expected_exit) in
@@ -317,6 +477,31 @@ end
         mktempdir() do temp
             w_run = joinpath(temp, "w-run")
             mkpath(w_run)
+            output_dir = joinpath(w_run, "interrupted-after-prefix")
+            calls = Ref(0)
+            prefix_then_interrupt = function (runtime, pair; alpha_low)
+                calls[] += 1
+                calls[] == 1 && return synthetic_evaluator(runtime, pair; alpha_low)
+                throw(WP.SignalTermination(15))
+            end
+            @test_throws WP.SignalTermination WP.execute_pairs(
+                [pair, pair], RUNTIME;
+                output_dir,
+                run_metadata=Dict{String,Any}("run_id" => basename(output_dir)),
+                input_metadata=Dict{String,Any}(),
+                evaluator=prefix_then_interrupt,
+            )
+            prefix = read(joinpath(output_dir, "w-results.jsonl"))
+            record_text = String(read(joinpath(output_dir, "run-record.json")))
+            @test count(==(UInt8('\n')), prefix) == 1
+            @test occursin("\"status\":\"INTERRUPTED\"", record_text)
+            @test occursin("\"completed_count\":1", record_text)
+            @test occursin("\"prefix_record_count\":1", record_text)
+        end
+
+        mktempdir() do temp
+            w_run = joinpath(temp, "w-run")
+            mkpath(w_run)
             output_dir = joinpath(w_run, "flagged-signal")
             signal_state = Threads.Atomic{Int}(1)
             @test_throws WP.SignalTermination WP.execute_pairs(
@@ -335,30 +520,19 @@ end
 
         mktempdir() do temp
             case = make_synthetic_case(joinpath(temp, "case"), "synthetic-main")
-            row_parser = bytes -> synthetic_rows(bytes)
-            point_builder = rows -> synthetic_points(rows)
-            status = WP.main(
-                synthetic_main_args(case);
-                config=WP.ProgramConfig(case.spec_sha, case.sample_sha, 1),
-                runtime_loader=() -> RUNTIME,
-                sample_parser=row_parser,
-                point_builder,
-                evaluator=synthetic_evaluator,
-            )
+            status = run_synthetic_main(case)
             @test status == 0
             record_text = String(read(joinpath(case.output_dir, "run-record.json")))
             @test occursin("\"status\":\"COMPLETE\"", record_text)
             @test occursin("\"completed_count\":1", record_text)
-            @test occursin("\"erratum_sha256\":\"$(WP.ERRATUM_SHA256)\"", record_text)
+            @test occursin("\"erratum_sha256\":\"$(case.erratum_sha)\"", record_text)
+            @test dirname(dirname(case.output_dir)) ==
+                  joinpath(case.root, "validation", "cyax252-w-run")
         end
 
         mktempdir() do temp
             case = make_synthetic_case(joinpath(temp, "case"), "bad-alpha")
-            status = WP.main(
-                synthetic_main_args(case; alpha_low="0.02");
-                config=WP.ProgramConfig(case.spec_sha, case.sample_sha, 1),
-                runtime_loader=() -> RUNTIME,
-            )
+            status = run_synthetic_main(case; args=synthetic_main_args(case; alpha_low="0.02"))
             record_text = String(read(joinpath(case.output_dir, "run-record.json")))
             @test status == 2
             @test occursin("\"status\":\"PREENTRY_FAILED\"", record_text)
@@ -368,11 +542,7 @@ end
         mktempdir() do temp
             case = make_synthetic_case(joinpath(temp, "case"), "bad-sample")
             write(case.sample, "modified synthetic sample\n")
-            status = WP.main(
-                synthetic_main_args(case);
-                config=WP.ProgramConfig(case.spec_sha, case.sample_sha, 1),
-                runtime_loader=() -> RUNTIME,
-            )
+            status = run_synthetic_main(case)
             record_text = String(read(joinpath(case.output_dir, "run-record.json")))
             @test status == 2
             @test occursin("\"termination_cause\":\"IDENTITY_MISMATCH\"", record_text)
@@ -384,11 +554,7 @@ end
             mkpath(case.output_dir)
             sentinel = joinpath(case.output_dir, "preserve.txt")
             write(sentinel, "synthetic sentinel\n")
-            status = WP.main(
-                synthetic_main_args(case);
-                config=WP.ProgramConfig(case.spec_sha, case.sample_sha, 1),
-                runtime_loader=() -> RUNTIME,
-            )
+            status = run_synthetic_main(case)
             @test status == 2
             @test read(sentinel, String) == "synthetic sentinel\n"
             @test !isfile(joinpath(case.output_dir, "run-record.json"))
@@ -397,13 +563,57 @@ end
         mktempdir() do temp
             case = make_synthetic_case(joinpath(temp, "case"), "wrong-location")
             invalid = joinpath(case.root, "other", case.run_id)
-            status = WP.main(
-                synthetic_main_args(case; output_dir=invalid);
-                config=WP.ProgramConfig(case.spec_sha, case.sample_sha, 1),
-                runtime_loader=() -> RUNTIME,
-            )
+            status = run_synthetic_main(case;
+                                        args=synthetic_main_args(case; output_dir=invalid))
             @test status == 2
             @test !ispath(invalid)
+        end
+    end
+
+    @testset "CLI refusals and fixed edge cases" begin
+        for field in (:spec, :erratum, :grant, :review)
+            mktempdir() do temp
+                case = make_synthetic_case(joinpath(temp, "case"), string("bad-", field))
+                args = synthetic_main_args(case)
+                write_bytes(getproperty(case, field), Vector{UInt8}(codeunits("changed synthetic identity\n")))
+                status = run_synthetic_main(case; args)
+                record_text = String(read(joinpath(case.output_dir, "run-record.json")))
+                @test status == 2
+                @test occursin("\"termination_cause\":\"IDENTITY_MISMATCH\"", record_text)
+            end
+        end
+
+        mktempdir() do temp
+            case = make_synthetic_case(joinpath(temp, "case"), "row-count-mismatch")
+            status = run_synthetic_main(case; sample_rows=2)
+            record_text = String(read(joinpath(case.output_dir, "run-record.json")))
+            @test status == 2
+            @test occursin("\"termination_cause\":\"SAMPLE_ROW_COUNT_MISMATCH\"", record_text)
+        end
+
+        mktempdir() do temp
+            case = make_synthetic_case(joinpath(temp, "case"), "empty-selection")
+            status = run_synthetic_main(case; point_builder=rows -> WP.MuPoint[])
+            record_text = String(read(joinpath(case.output_dir, "run-record.json")))
+            @test status == 2
+            @test occursin("\"termination_cause\":\"EMPTY_SELECTION\"", record_text)
+        end
+
+        mktempdir() do temp
+            case = make_synthetic_case(joinpath(temp, "case"), "invalid-run-id")
+            args = synthetic_main_args(case)
+            run_id_index = findfirst(==("--run-id"), args)
+            args[run_id_index + 1] = "invalid/run-id"
+            @test run_synthetic_main(case; args) == 2
+            @test !ispath(case.output_dir)
+        end
+
+        mktempdir() do temp
+            case = make_synthetic_case(joinpath(temp, "case"), "basename-mismatch")
+            mismatch = joinpath(dirname(case.output_dir), "different-name")
+            @test run_synthetic_main(
+                case; args=synthetic_main_args(case; output_dir=mismatch)) == 2
+            @test !ispath(mismatch)
         end
     end
 

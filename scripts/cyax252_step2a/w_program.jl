@@ -29,6 +29,12 @@ const EXPECTED_NEMO_VERSION = "0.56.1"
 const EXPECTED_NEMO_TREE_SHA1 = "10c4cc66207e5fe215c4fe381d25d1e89269378a"
 const EXPECTED_FLINT_VERSION = "301.600.0+0"
 const EXPECTED_FLINT_TREE_SHA1 = "2e37c236c0c3e714b540ecc6220e547464845349"
+const EXPECTED_FLINT_LIBRARY_SHA256S = Set((
+    "880a94b47107fe2c1764fe228c2765bf2bcededa0fdc0a047b16c9a344fb1a71",
+    "d4000e5765dee1b6fb92168ac88a6a491c340291e0ef7e547cb99294de51076e",
+))
+const STARTUP_FILE_OFF = 2
+const COMPILED_MODULES_STRICT = 3
 const PRECISION_BITS = 402
 const DATA_RELATIVE_PATH = "data/samples/M33_X-7_samples.dat"
 const EXPECTED_SAMPLE_ROWS = 1838
@@ -73,8 +79,11 @@ end
 
 struct MuPoint
     mu25_ev25::BigRational
+    mu_ev::Union{Nothing,BigRational}
     origins::Vector{String}
 end
+MuPoint(mu25_ev25::BigRational, origins::Vector{String}) =
+    MuPoint(mu25_ev25, nothing, origins)
 
 struct SelectedPair
     mu_point::MuPoint
@@ -89,11 +98,13 @@ end
 
 struct ProgramConfig
     specification_sha256::String
+    erratum_sha256::String
     sample_sha256::String
     sample_rows::Int
 end
 
-const DEFAULT_CONFIG = ProgramConfig(SPEC_SHA256, SAMPLE_SHA256, EXPECTED_SAMPLE_ROWS)
+const DEFAULT_CONFIG = ProgramConfig(SPEC_SHA256, ERRATUM_SHA256,
+                                     SAMPLE_SHA256, EXPECTED_SAMPLE_ROWS)
 
 function step_error(category, message; stage="entry", argument=nothing,
                     sign_category=nothing, completed_fields=Dict{String,Any}())
@@ -201,25 +212,42 @@ power_of_ten(exponent::Integer) =
                     BigInt(1) // (BigInt(10)^(-exponent))
 
 function merge_mu_points(entries)
-    merged = Dict{BigRational,Set{String}}()
-    for (key, origin) in entries
+    exact_mus = Dict{BigRational,Union{Nothing,BigRational}}()
+    origins = Dict{BigRational,Set{String}}()
+    for (key, mu_ev, origin) in entries
         key > 0 ||
             throw(step_error("INVALID_MU_KEY", "mu^25 keys must be positive"; stage="preflight"))
-        push!(get!(merged, key, Set{String}()), origin)
+        if !isnothing(mu_ev)
+            mu_ev > 0 && mu_ev^25 == key ||
+                throw(step_error("INVALID_MU_KEY", "exact mu does not match its mu^25 key";
+                                 stage="preflight"))
+        end
+        previous = get(exact_mus, key, nothing)
+        if !isnothing(previous) && !isnothing(mu_ev) && previous != mu_ev
+            throw(step_error("INVALID_MU_KEY", "one mu^25 key has conflicting exact mu values";
+                             stage="preflight"))
+        end
+        if !haskey(exact_mus, key) || (isnothing(previous) && !isnothing(mu_ev))
+            exact_mus[key] = mu_ev
+        end
+        push!(get!(origins, key, Set{String}()), origin)
     end
-    return [MuPoint(key, sort!(collect(merged[key]))) for key in sort!(collect(keys(merged)))]
+    return [MuPoint(key, exact_mus[key], sort!(collect(origins[key])))
+            for key in sort!(collect(keys(origins)))]
 end
 
 function build_mu_points(rows::AbstractVector{SampleRow})
     isempty(rows) &&
         throw(step_error("EMPTY_SAMPLE", "cannot build mu points without sample rows";
                          stage="preflight"))
-    entries = Tuple{BigRational,String}[]
+    entries = Tuple{BigRational,Union{Nothing,BigRational},String}[]
     for j in 0:100
-        push!(entries, (power_of_ten(j - 350), string("grid:j=", j)))
+        mu_ev = j % 25 == 0 ? power_of_ten((j - 350) ÷ 25) : nothing
+        mu25_ev25 = isnothing(mu_ev) ? power_of_ten(j - 350) : mu_ev^25
+        push!(entries, (mu25_ev25, mu_ev, string("grid:j=", j)))
     end
     replay_mu = decimal_fraction("2.7e-13")
-    push!(entries, (replay_mu^25, "replay:mu=2.7e-13-eV"))
+    push!(entries, (replay_mu^25, replay_mu, "replay:mu=2.7e-13-eV"))
 
     masses = sort!([row.mass_msun for row in rows])
     middle_left = masses[(length(masses) - 1) ÷ 2 + 1]
@@ -232,7 +260,8 @@ function build_mu_points(rows::AbstractVector{SampleRow})
              ("0.07", BigInt(7)//BigInt(100)))
     for (s0_text, s0) in seams, (reference_name, mass) in references
         mu = s0 / (g * mass)
-        push!(entries, (mu^25, string("seam:s0=", s0_text, ":mass_ref=", reference_name)))
+        push!(entries, (mu^25, mu,
+                        string("seam:s0=", s0_text, ":mass_ref=", reference_name)))
     end
     return merge_mu_points(entries)
 end
@@ -294,21 +323,13 @@ function platform_identity()
     )
 end
 
-function runtime_identity()
-    string(VERSION) == EXPECTED_JULIA_VERSION ||
-        throw(step_error("RUNTIME_VERSION_MISMATCH", "Julia version does not match the frozen runtime";
-                         stage="preflight"))
+function runtime_observation()
     julia_binary = try
         realpath(first(Base.julia_cmd().exec))
     catch
         throw(step_error("RUNTIME_BINARY_UNAVAILABLE", "Julia executable path is unavailable";
                          stage="preflight"))
     end
-    julia_sha = sha256_file(julia_binary)
-    julia_sha == EXPECTED_JULIA_BINARY_SHA256 ||
-        throw(step_error("RUNTIME_BINARY_SHA_MISMATCH", "Julia binary does not match the frozen runtime";
-                         stage="preflight"))
-
     project_path = Base.active_project()
     (project_path !== nothing && isfile(project_path)) ||
         throw(step_error("RUNTIME_PROJECT_MISSING", "active Julia Project.toml is unavailable";
@@ -318,14 +339,6 @@ function runtime_identity()
     isfile(manifest_path) ||
         throw(step_error("RUNTIME_MANIFEST_MISSING", "locked Manifest.toml is unavailable";
                          stage="preflight"))
-    project_sha = sha256_file(project_path)
-    manifest_sha = sha256_file(manifest_path)
-    project_sha == EXPECTED_PROJECT_SHA256 ||
-        throw(step_error("RUNTIME_PROJECT_SHA_MISMATCH", "Project.toml does not match the frozen runtime";
-                         stage="preflight"))
-    manifest_sha == EXPECTED_MANIFEST_SHA256 ||
-        throw(step_error("RUNTIME_MANIFEST_SHA_MISMATCH", "Manifest.toml does not match the frozen runtime";
-                         stage="preflight"))
     manifest = try
         TOML.parsefile(manifest_path)
     catch
@@ -334,17 +347,6 @@ function runtime_identity()
     end
     nemo_entry = manifest_entry(manifest, "Nemo")
     flint_entry = manifest_entry(manifest, "FLINT_jll")
-    nemo_version = string(Base.pkgversion(Nemo))
-    nemo_tree = get(nemo_entry, "git-tree-sha1", "")
-    flint_version = string(get(flint_entry, "version", ""))
-    flint_tree = get(flint_entry, "git-tree-sha1", "")
-    (nemo_version == EXPECTED_NEMO_VERSION && nemo_tree == EXPECTED_NEMO_TREE_SHA1) ||
-        throw(step_error("RUNTIME_PROVIDER_MISMATCH", "Nemo does not match the frozen provider";
-                         stage="preflight"))
-    (flint_version == EXPECTED_FLINT_VERSION && flint_tree == EXPECTED_FLINT_TREE_SHA1) ||
-        throw(step_error("RUNTIME_FLINT_PACKAGE_MISMATCH", "FLINT_jll does not match the frozen runtime";
-                         stage="preflight"))
-
     flint_path = try
         realpath(Nemo.libflint)
     catch
@@ -354,31 +356,91 @@ function runtime_identity()
     isfile(flint_path) ||
         throw(step_error("RUNTIME_FLINT_ARTIFACT_MISSING", "loaded FLINT artifact is not a file";
                          stage="preflight"))
-    flint_sha = sha256_file(flint_path)
-    offline = lowercase(get(ENV, "JULIA_PKG_OFFLINE", "false")) in ("true", "1", "yes")
-    offline ||
+    options = Base.JLOptions()
+    return (
+        julia_version=string(VERSION),
+        julia_binary_path=julia_binary,
+        julia_binary_sha256=sha256_file(julia_binary),
+        project_path=project_path,
+        project_toml_sha256=sha256_file(project_path),
+        manifest_path=manifest_path,
+        manifest_toml_sha256=sha256_file(manifest_path),
+        provider_version=string(Base.pkgversion(Nemo)),
+        provider_tree_sha1=get(nemo_entry, "git-tree-sha1", ""),
+        nemo_path=pathof(Nemo),
+        flint_jll_version=string(get(flint_entry, "version", "")),
+        flint_jll_tree_sha1=get(flint_entry, "git-tree-sha1", ""),
+        flint_library_path=flint_path,
+        flint_library_sha256=sha256_file(flint_path),
+        julia_load_path=get(ENV, "JULIA_LOAD_PATH", ""),
+        startup_file_option=Int(options.startupfile),
+        compiled_modules_option=Int(options.use_compiled_modules),
+        pkg_offline=lowercase(get(ENV, "JULIA_PKG_OFFLINE", "false")) in
+                    ("true", "1", "yes"),
+    )
+end
+
+function runtime_identity(observed::NamedTuple=runtime_observation())
+    observed.julia_version == EXPECTED_JULIA_VERSION ||
+        throw(step_error("RUNTIME_VERSION_MISMATCH", "Julia version does not match the frozen runtime";
+                         stage="preflight"))
+    observed.julia_binary_sha256 == EXPECTED_JULIA_BINARY_SHA256 ||
+        throw(step_error("RUNTIME_BINARY_SHA_MISMATCH", "Julia binary does not match the frozen runtime";
+                         stage="preflight"))
+    observed.project_toml_sha256 == EXPECTED_PROJECT_SHA256 ||
+        throw(step_error("RUNTIME_PROJECT_SHA_MISMATCH", "Project.toml does not match the frozen runtime";
+                         stage="preflight"))
+    observed.manifest_toml_sha256 == EXPECTED_MANIFEST_SHA256 ||
+        throw(step_error("RUNTIME_MANIFEST_SHA_MISMATCH", "Manifest.toml does not match the frozen runtime";
+                         stage="preflight"))
+    (observed.provider_version == EXPECTED_NEMO_VERSION &&
+     observed.provider_tree_sha1 == EXPECTED_NEMO_TREE_SHA1) ||
+        throw(step_error("RUNTIME_PROVIDER_MISMATCH", "Nemo does not match the frozen provider";
+                         stage="preflight"))
+    (observed.flint_jll_version == EXPECTED_FLINT_VERSION &&
+     observed.flint_jll_tree_sha1 == EXPECTED_FLINT_TREE_SHA1) ||
+        throw(step_error("RUNTIME_FLINT_PACKAGE_MISMATCH", "FLINT_jll does not match the frozen runtime";
+                         stage="preflight"))
+    observed.flint_library_sha256 in EXPECTED_FLINT_LIBRARY_SHA256S ||
+        throw(step_error("RUNTIME_FLINT_LIBRARY_SHA_MISMATCH",
+                         "loaded FLINT library does not match either bound artifact";
+                         stage="preflight"))
+    observed.pkg_offline ||
         throw(step_error("RUNTIME_OFFLINE_MISMATCH", "JULIA_PKG_OFFLINE must be enabled";
                          stage="preflight"))
-
+    observed.startup_file_option == STARTUP_FILE_OFF ||
+        throw(step_error("RUNTIME_STARTUP_FILE_MISMATCH",
+                         "Julia must run with startup files disabled"; stage="preflight"))
+    observed.compiled_modules_option == COMPILED_MODULES_STRICT ||
+        throw(step_error("RUNTIME_COMPILED_MODULES_MISMATCH",
+                         "Julia must run with compiled modules in strict mode"; stage="preflight"))
     depots = String.(Base.DEPOT_PATH)
     return Dict{String,Any}(
-        "julia_version" => string(VERSION),
-        "julia_binary_path" => julia_binary,
-        "julia_binary_sha256" => julia_sha,
-        "project_toml_sha256" => project_sha,
-        "manifest_toml_sha256" => manifest_sha,
+        "julia_version" => observed.julia_version,
+        "julia_binary_path" => observed.julia_binary_path,
+        "julia_binary_sha256" => observed.julia_binary_sha256,
+        "project_path" => observed.project_path,
+        "project_toml_sha256" => observed.project_toml_sha256,
+        "manifest_path" => observed.manifest_path,
+        "manifest_toml_sha256" => observed.manifest_toml_sha256,
         "provider" => "Nemo",
-        "provider_version" => nemo_version,
-        "provider_tree_sha1" => nemo_tree,
+        "provider_version" => observed.provider_version,
+        "provider_tree_sha1" => observed.provider_tree_sha1,
+        "nemo_path" => observed.nemo_path,
         "gamma_provider" => "Nemo.gamma (Acb)",
-        "flint_jll_version" => flint_version,
-        "flint_jll_tree_sha1" => flint_tree,
-        "flint_library_path" => flint_path,
-        "flint_library_sha256" => flint_sha,
+        "flint_jll_version" => observed.flint_jll_version,
+        "flint_jll_tree_sha1" => observed.flint_jll_tree_sha1,
+        "flint_library_path" => observed.flint_library_path,
+        "flint_library_sha256" => observed.flint_library_sha256,
         "precision_bits" => PRECISION_BITS,
+        "julia_load_path" => observed.julia_load_path,
+        "startup_file" => "no",
+        "startup_file_option" => observed.startup_file_option,
+        "compiled_modules" => "strict",
+        "compiled_modules_option" => observed.compiled_modules_option,
         "depot_path" => depots,
         "depot_path_expanded" => expanded_depot_path.(depots),
-        "pkg_offline" => true,
+        "pkg_offline" => observed.pkg_offline,
         "platform" => platform_identity(),
     )
 end
@@ -398,9 +460,16 @@ function acb_rational(field::Nemo.AcbField, value::BigRational)
     return field(exact)
 end
 
-function mu_from_mu25(field::Nemo.ArbField, mu25_ev25::BigRational)
+function mu_from_mu25(field::Nemo.ArbField, mu25_ev25::BigRational;
+                      mu_ev::Union{Nothing,BigRational}=nothing)
     mu25_ev25 > 0 ||
         throw(step_error("INVALID_MU_KEY", "mu^25 key must be positive"; stage="preflight"))
+    if !isnothing(mu_ev)
+        mu_ev > 0 && mu_ev^25 == mu25_ev25 ||
+            throw(step_error("INVALID_MU_KEY", "exact mu does not match its mu^25 key";
+                             stage="preflight"))
+        return arb_rational(field, mu_ev)
+    end
     key = arb_rational(field, mu25_ev25)
     mu = Nemo.root(key, 25)
     Nemo.isfinite(mu) ||
@@ -430,7 +499,8 @@ function nlo_imaginary_frequency(runtime::Runtime;
                                  mass_msun::BigRational,
                                  spin::BigRational,
                                  argument::AbstractString,
-                                 alpha_override::Union{Nothing,BigRational}=nothing)
+                                 alpha_override::Union{Nothing,BigRational}=nothing,
+                                 gamma_function=gamma)
     R = runtime.real
     C = runtime.complex
     gm = c13_g_ev_inverse_per_msun() * mass_msun
@@ -473,17 +543,18 @@ function nlo_imaginary_frequency(runtime::Runtime;
     q = R(4) * omega0 * p * rg - R(2) * (R(3) - x) * alpha2
     s = sqrt(C(q - p * p))
 
-    g1 = gamma(C(R(2) * lprime + R(1)))
-    g2 = gamma(C(R(2) * lprime + R(2)))
-    g2n = gamma(C(R(2) * lprime + R(1 + nbar - ell)))
-    gpmeps = gamma(C(R(1) + R(2) * eps)) * gamma(C(R(1) - R(2) * eps))
+    g1 = gamma_function(C(R(2) * lprime + R(1)))
+    g2 = gamma_function(C(R(2) * lprime + R(2)))
+    g2n = gamma_function(C(R(2) * lprime + R(1 + nbar - ell)))
+    gpmeps = gamma_function(C(R(1) + R(2) * eps)) *
+             gamma_function(C(R(1) - R(2) * eps))
     ip = C(R(0), p)
     x1 = C(lprime + R(1)) + ip
-    gabs = abs(gamma(x1 + s) * gamma(x1 - s))
-    gmix = gamma(C(R(1) - ip - C(eps) + s))
-    gmix = gmix * gamma(C(R(1) - ip - C(eps) - s))
-    gmix = gmix * gamma(C(R(1) + ip + C(eps) + s))
-    gmix = gmix * gamma(C(R(1) + ip + C(eps) - s))
+    gabs = abs(gamma_function(x1 + s) * gamma_function(x1 - s))
+    gmix = gamma_function(C(R(1) - ip - C(eps) + s))
+    gmix = gmix * gamma_function(C(R(1) - ip - C(eps) - s))
+    gmix = gmix * gamma_function(C(R(1) + ip + C(eps) + s))
+    gmix = gmix * gamma_function(C(R(1) + ip + C(eps) - s))
     numerator = g2n * gpmeps * gabs * gabs * (R(2)^(R(4) * lprime + R(2)))
     denominator = factorial(nbar - ell - 1) * g1 * g1 * g2 * g2 * gmix
     require_finite(numerator, argument, "gamma numerator")
@@ -539,10 +610,12 @@ end
 
 function ratio_at(runtime::Runtime, mu::Nemo.ArbFieldElem, row::SampleRow,
                   argument::AbstractString,
-                  alpha_override::Union{Nothing,BigRational}=nothing)
+                  alpha_override::Union{Nothing,BigRational}=nothing;
+                  gamma_function=gamma)
     try
         w_nlo, alpha, _omega0 = nlo_imaginary_frequency(
-            runtime; mu, mass_msun=row.mass_msun, spin=row.spin, argument, alpha_override)
+            runtime; mu, mass_msun=row.mass_msun, spin=row.spin, argument, alpha_override,
+            gamma_function)
         w_lo = production_carrier(runtime; mu, alpha, spin=row.spin)
         return checked_ratio(runtime; w_nlo, w_lo, argument), alpha
     catch err
@@ -566,12 +639,17 @@ function fraction_json(value::BigRational)
 end
 
 function dyadic_binary(value::Nemo.ArbFieldElem)
+    require_finite(value, "final", "midpoint")
     mid = Nemo.midpoint(value)
     Nemo.is_exact(mid) ||
         throw(step_error("MIDPOINT_NOT_EXACT", "Arb midpoint is not exact"))
-    q = setprecision(BigFloat, PRECISION_BITS) do
-        Rational{BigInt}(BigFloat(mid))
+    midpoint_down, midpoint_up = setprecision(BigFloat, PRECISION_BITS) do
+        (BigFloat(mid, RoundDown), BigFloat(mid, RoundUp))
     end
+    midpoint_down == midpoint_up ||
+        throw(step_error("MIDPOINT_CONVERSION_INEXACT",
+                         "402-bit BigFloat conversion changed the exact Arb midpoint"))
+    q = Rational{BigInt}(midpoint_down)
     n = numerator(q)
     d = denominator(q)
     exponent2 = 0
@@ -600,7 +678,9 @@ function require_radius_bound(value::Nemo.ArbFieldElem, field_name::AbstractStri
     bound = scale * arb_rational(parent(value), RADIUS_LIMIT)
     Nemo.is_nonnegative(bound - rad) ||
         throw(step_error("EXCESSIVE_RADIUS", string(field_name, " radius exceeds the frozen bound");
-                         stage="entry", argument="final", sign_category="RADIUS_TOO_LARGE"))
+                         stage="entry", argument=field_name,
+                         sign_category="RADIUS_TOO_LARGE",
+                         completed_fields=Dict("radius_field" => String(field_name))))
     return nothing
 end
 
@@ -623,11 +703,14 @@ function evaluate_pair(runtime::Runtime, pair::SelectedPair;
     completed = Dict{String,Any}()
     try
         gm = c13_g_ev_inverse_per_msun() * pair.row.mass_msun
-        mu = mu_from_mu25(runtime.real, pair.mu_point.mu25_ev25)
+        mu = mu_from_mu25(runtime.real, pair.mu_point.mu25_ev25;
+                          mu_ev=pair.mu_point.mu_ev)
         a_star = arb_rational(runtime.real, pair.row.spin)
         require_radius_bound(a_star, "a_star")
+        alpha_interior_exact = isnothing(pair.mu_point.mu_ev) ? nothing :
+                               gm * pair.mu_point.mu_ev
         ratio_interior, alpha_interior =
-            ratio_function(runtime, mu, pair.row, "interior", nothing)
+            ratio_function(runtime, mu, pair.row, "interior", alpha_interior_exact)
         require_radius_bound(alpha_interior, "alpha")
         require_radius_bound(ratio_interior, "ratio_at_alpha")
         completed["alpha"] = dyadic_binary(alpha_interior)
@@ -641,7 +724,7 @@ function evaluate_pair(runtime::Runtime, pair::SelectedPair;
         require_radius_bound(ratio_low, "ratio_at_alpha_low")
         w = abs(ratio_interior - ratio_low)
         require_radius_bound(w, "w")
-        Nemo.is_nonnegative(w) ||
+        Nemo.is_nonnegative(Nemo.midpoint(w)) ||
             throw(step_error("INCONCLUSIVE_SIGN", "w is not certified nonnegative";
                              argument="boundary", sign_category="INCONCLUSIVE"))
         return merge(identity, Dict{String,Any}(
@@ -1033,7 +1116,7 @@ function valid_run_id(text::AbstractString)
 end
 
 function parse_cli(args::AbstractVector{<:AbstractString})
-    allowed = Set(("--spec-file", "--sample-file", "--alpha-low", "--grant-record",
+    allowed = Set(("--spec-file", "--erratum-file", "--sample-file", "--alpha-low", "--grant-record",
                    "--grant-sha256", "--review-record", "--review-sha256",
                    "--run-id", "--output-dir"))
     options = Dict{String,String}()
@@ -1106,8 +1189,7 @@ function main(args::AbstractVector{<:AbstractString}=ARGS;
         "grant_sha256" => options["--grant-sha256"],
         "review_sha256" => options["--review-sha256"],
         "data_source_relative_path" => DATA_RELATIVE_PATH,
-        "executable_sha256" => sha256_file(@__FILE__),
-        "erratum_sha256" => ERRATUM_SHA256,
+        "erratum_sha256" => config.erratum_sha256,
     )
     output_location_valid = false
     runtime = nothing
@@ -1118,6 +1200,7 @@ function main(args::AbstractVector{<:AbstractString}=ARGS;
         validate_output_location(output_dir, run_id)
         ensure_output_parent(output_dir)
         output_location_valid = true
+        metadata["executable_sha256"] = sha256_file(@__FILE__)
         alpha_low = decimal_fraction(options["--alpha-low"]; label="alpha_low")
         metadata["alpha_low"] = fraction_json(alpha_low)
         require_alpha_low(alpha_low; token=options["--alpha-low"])
@@ -1129,6 +1212,10 @@ function main(args::AbstractVector{<:AbstractString}=ARGS;
         verify_file_identity(options["--spec-file"], config.specification_sha256,
                              "frozen step2a specification")
         metadata["specification_sha256"] = config.specification_sha256
+        poll_signal!()
+        verify_file_identity(options["--erratum-file"], config.erratum_sha256,
+                             "frozen step2a erratum")
+        metadata["erratum_sha256"] = config.erratum_sha256
         poll_signal!()
         verify_file_identity(options["--grant-record"], options["--grant-sha256"],
                              "Owner w grant record")
