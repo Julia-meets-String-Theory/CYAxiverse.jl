@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import sys
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -38,6 +39,9 @@ EXPECTED_MPMATH_WHEEL_SHA256 = (
 )
 EXPECTED_MPMATH_MANIFEST_SHA256 = (
     "35d43cbf0cbded9ec9433dcfd439557c7df5bb5cf896b3595df07b6e9b1201c8"
+)
+EXPECTED_PYTHON_SHA256 = (
+    "bd6306515305e7505d98dab49007f0196607878b0e4bf9d1f762be2a58804862"
 )
 MPMATH_OVERLAY_ENV = "CYAX252_MPMATH_OVERLAY"
 PRECISION_BITS = 402
@@ -69,6 +73,12 @@ class Step2aError(Exception):
         self.argument = argument
         self.sign_category = sign_category
         self.completed_fields = dict(completed_fields or {})
+
+
+class _SignalTermination(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"received signal {signum}")
+        self.signum = signum
 
 
 @dataclass(frozen=True)
@@ -289,6 +299,15 @@ def select_pairs(
     return tuple(selected)
 
 
+def require_alpha_low(alpha_low: Fraction) -> None:
+    if SELECTION_CUTOFF != Fraction(1, 50) or alpha_low != SELECTION_CUTOFF:
+        raise Step2aError(
+            "ALPHA_LOW_MISMATCH",
+            "alpha_low must equal the frozen strict-selection cutoff 1/50",
+            stage="preflight",
+        )
+
+
 def verify_mpmath_overlay(overlay_dir: Path | str) -> tuple[Path, int]:
     """Verify the pinned read-only overlay before it can enter the import path."""
     try:
@@ -400,11 +419,34 @@ def verify_mpmath_overlay(overlay_dir: Path | str) -> tuple[Path, int]:
                 "a pinned mpmath overlay file failed its manifest check",
                 stage="preflight",
             )
+    actual_files: set[Path] = set()
+    for path in overlay.rglob("*"):
+        relative_path = path.relative_to(overlay)
+        if path.is_symlink():
+            raise Step2aError(
+                "RUNTIME_OVERLAY_UNLISTED_FILE",
+                "the mpmath overlay contains a symlink not covered by the manifest",
+                stage="preflight",
+            )
+        if path.is_file():
+            actual_files.add(relative_path)
+    if actual_files != seen:
+        raise Step2aError(
+            "RUNTIME_OVERLAY_UNLISTED_FILE",
+            "the mpmath overlay contains files not covered by the manifest",
+            stage="preflight",
+        )
     return overlay, len(seen)
 
 
 def load_production_runtime(overlay_dir: Path | str | None = None) -> Runtime:
     """Verify and load only the pinned overlay with a local 402-bit context."""
+    if sys.flags.isolated != 1 or sys.flags.dont_write_bytecode != 1:
+        raise Step2aError(
+            "RUNTIME_FLAGS_MISMATCH",
+            "the pinned runtime requires Python -I -B",
+            stage="preflight",
+        )
     if platform.python_implementation() != "CPython" or sys.version_info[:2] != (
         3,
         13,
@@ -473,6 +515,13 @@ def load_production_runtime(overlay_dir: Path | str | None = None) -> Runtime:
     ctx = mpmath.mp.clone()
     ctx.prec = PRECISION_BITS
     interpreter = Path(sys.executable).resolve(strict=True)
+    interpreter_sha256 = sha256_file(interpreter)
+    if interpreter_sha256 != EXPECTED_PYTHON_SHA256:
+        raise Step2aError(
+            "RUNTIME_INTERPRETER_SHA_MISMATCH",
+            "the CPython interpreter does not match the frozen runtime identity",
+            stage="preflight",
+        )
     return Runtime(
         mpmath,
         ctx,
@@ -481,7 +530,7 @@ def load_production_runtime(overlay_dir: Path | str | None = None) -> Runtime:
         EXPECTED_MPMATH_MANIFEST_SHA256,
         verified_file_count,
         str(interpreter),
-        sha256_file(interpreter),
+        interpreter_sha256,
     )
 
 
@@ -496,7 +545,7 @@ def mu_from_mu25(ctx: Any, mu25_ev25: Fraction) -> Any:
             "INVALID_MU_KEY", "mu^25 key must be positive", stage="preflight"
         )
     key = fraction_mpf(ctx, mu25_ev25)
-    return ctx.power(key, ctx.mpf(1) / 25)
+    return ctx.root(key, 25)
 
 
 def _require_finite(ctx: Any, value: Any, argument: str, field: str) -> None:
@@ -524,10 +573,9 @@ def _nlo_imaginary_frequency(
     alpha_override: Fraction | None = None,
 ) -> tuple[Any, Any, Any]:
     """Transcribe the bound 211 Eq. 16, 18, 19, and 22-25 operations."""
-    g = fraction_mpf(ctx, c13_g_ev_inverse_per_msun())
-    mass = fraction_mpf(ctx, mass_msun)
+    gm = c13_g_ev_inverse_per_msun() * mass_msun
+    rg = fraction_mpf(ctx, gm)
     astar = fraction_mpf(ctx, spin)
-    rg = g * mass
     alpha = fraction_mpf(ctx, alpha_override) if alpha_override is not None else rg * mu
     alpha2 = alpha * alpha
     nbar = 2
@@ -542,10 +590,11 @@ def _nlo_imaginary_frequency(
     omega0 = mu * ctx.sqrt(1 - binding)
     omega0_2 = omega0 * omega0
     mu2 = mu * mu
+    kappa2 = mu2 * binding
     omega1_denominator = 1 + (
         ctx.mpf(4) * alpha2 * (2 * omega0_2 / mu2 - 1) / nbar**2
     )
-    omega1 = (mu2 - omega0_2) / (nbar * omega0 * omega1_denominator)
+    omega1 = kappa2 / (nbar * omega0 * omega1_denominator)
 
     eps = -ctx.mpf(8) * alpha2 / (2 * l + 1)
     lp = l + eps
@@ -555,7 +604,8 @@ def _nlo_imaginary_frequency(
             "l' is negative outside the bound formula domain",
             stage="entry",
         )
-    x = ctx.sqrt(1 - astar * astar)
+    x_squared = Fraction(1) - spin * spin
+    x = ctx.sqrt(fraction_mpf(ctx, x_squared))
     r_plus = rg * (1 + x)
     p = -(ctx.mpf(1) / 2) * (m * astar - 2 * r_plus * omega0) / x
     q = 4 * omega0 * p * rg - 2 * (3 - x) * alpha2
@@ -589,7 +639,6 @@ def _nlo_imaginary_frequency(
     )
     gamma_terms = numerator / denominator
 
-    kappa2 = mu2 - omega0_2
     kappa_b_term = ctx.power(
         rg * rg * x * x * kappa2, lp + ctx.mpf(1) / 2
     )
@@ -727,15 +776,8 @@ def evaluate_pair(
 ) -> dict[str, Any]:
     ctx = runtime.ctx
     identity = _pair_identity(pair)
-    if alpha_low <= 0:
-        raise Step2aError(
-            "INVALID_ALPHA_LOW",
-            "alpha_low must be positive",
-            stage="preflight",
-        )
-    g = fraction_mpf(ctx, c13_g_ev_inverse_per_msun())
-    mass = fraction_mpf(ctx, pair.row.mass_msun)
-    gm = g * mass
+    require_alpha_low(alpha_low)
+    gm = c13_g_ev_inverse_per_msun() * pair.row.mass_msun
     mu = mu_from_mu25(ctx, pair.mu_point.mu25_ev25)
     try:
         ratio_interior, alpha_interior = ratio_at(
@@ -748,7 +790,7 @@ def evaluate_pair(
             "alpha": mpf_binary(alpha_interior),
             "ratio_at_alpha": mpf_binary(ratio_interior),
         }
-        mu_low = fraction_mpf(ctx, alpha_low) / gm
+        mu_low = fraction_mpf(ctx, alpha_low / gm)
         ratio_low, alpha_boundary = ratio_at(
             runtime,
             mu=mu_low,
@@ -796,13 +838,26 @@ def selection_sha256(pairs: Sequence[SelectedPair]) -> str:
     return sha256_bytes(canonical_json_bytes(entries))
 
 
+def platform_identity() -> dict[str, str]:
+    uname = os.uname()
+    mac_version, mac_release, mac_machine = platform.mac_ver()
+    return {
+        "system": uname.sysname,
+        "release": uname.release,
+        "machine": uname.machine,
+        "mac_version": mac_version,
+        "mac_release": mac_release,
+        "mac_machine": mac_machine,
+    }
+
+
 def runtime_record(runtime: Runtime) -> dict[str, Any]:
     return {
         "python_version": sys.version,
         "python_implementation": platform.python_implementation(),
         "python_executable": runtime.interpreter_path,
         "python_executable_sha256": runtime.interpreter_sha256,
-        "platform": platform.platform(),
+        "platform": platform_identity(),
         "mpmath_version": runtime.version,
         "gamma_provider": "mpmath.ctx.gamma",
         "mpmath_backend": runtime.backend,
@@ -827,14 +882,111 @@ def source_record() -> dict[str, Any]:
 
 def _technical_record(pair: SelectedPair, exc: Step2aError) -> dict[str, Any]:
     identity = getattr(exc, "pair_identity", _pair_identity(pair))
+    completed_fields = dict(exc.completed_fields)
+    result_fields = {
+        "alpha",
+        "alpha_boundary_used",
+        "ratio_at_alpha",
+        "ratio_at_alpha_low",
+        "w",
+    }
     return {
         **identity,
         "argument": exc.argument or "unavailable",
         "sign_category": exc.sign_category or "UNAVAILABLE",
         "termination_cause": exc.category,
-        "completed_fields": exc.completed_fields,
+        "completed_fields": completed_fields,
+        "unavailable_fields": sorted(result_fields - completed_fields.keys()),
         "status": "FAILED",
     }
+
+
+def _validate_output_location(output_dir: Path, run_id: str) -> None:
+    if (
+        not run_id
+        or output_dir.name != run_id
+        or output_dir.parent.name != "w-run"
+    ):
+        raise Step2aError(
+            "OUTPUT_PATH_MISMATCH",
+            "output_dir must be w-run/<run_id>",
+            stage="preflight",
+        )
+    if output_dir.exists():
+        raise Step2aError(
+            "OUTPUT_DIR_EXISTS",
+            "the run output directory already exists",
+            stage="preflight",
+        )
+
+
+def _interruption_exit_status(exc: BaseException) -> int:
+    if isinstance(exc, _SignalTermination):
+        return 128 + exc.signum
+    if isinstance(exc, KeyboardInterrupt):
+        return 130
+    if isinstance(exc, SystemExit):
+        if isinstance(exc.code, int):
+            return exc.code
+        return 0 if exc.code is None else 1
+    return 2
+
+
+def _write_interrupted_run_record(
+    output_dir: Path,
+    *,
+    run_metadata: Mapping[str, Any],
+    input_metadata: Mapping[str, Any],
+    pairs: Sequence[SelectedPair],
+    completed_count: int,
+    started_utc: str,
+    exc: BaseException,
+    runtime: Runtime | None,
+) -> None:
+    manifest_path = output_dir / "run-record.json"
+    if manifest_path.exists():
+        return
+    results_path = output_dir / "w-results.jsonl"
+    prefix = results_path.read_bytes() if results_path.exists() else b""
+    unavailable = []
+    if runtime is None:
+        unavailable.extend(("runtime", "precision_bits"))
+    for field in ("sample_sha256", "executable_sha256"):
+        if field not in input_metadata:
+            unavailable.append(field)
+    record = {
+        "schema": "cyax-0252-step2a-w-run-v2",
+        "run_id": run_metadata.get("run_id"),
+        "grant_sha256": run_metadata.get("grant_sha256"),
+        "review_sha256": run_metadata.get("review_sha256"),
+        "status": "INTERRUPTED",
+        "started_utc": started_utc,
+        "finished_utc": utc_now(),
+        "exit_status": _interruption_exit_status(exc),
+        "interruption": {
+            "type": type(exc).__name__,
+            "termination_cause": str(getattr(exc, "signum", "UNAVAILABLE")),
+        },
+        "runtime": runtime_record(runtime) if runtime is not None else None,
+        "sources": source_record(),
+        "precision_bits": runtime.ctx.prec if runtime is not None else None,
+        "specification_sha256": SPEC_SHA256,
+        "sample_sha256": input_metadata.get("sample_sha256"),
+        "executable_sha256": input_metadata.get("executable_sha256"),
+        "selected_count": len(pairs),
+        "completed_count": completed_count,
+        "prefix_record_count": prefix.count(b"\n"),
+        "selection_sha256": selection_sha256(pairs) if pairs else None,
+        "output_file": "w-results.jsonl",
+        "prefix_sha256": sha256_bytes(prefix),
+        "input_metadata": dict(input_metadata),
+        "unavailable_fields": unavailable,
+    }
+    with manifest_path.open("x", encoding="ascii", newline="\n") as stream:
+        stream.write(json.dumps(record, sort_keys=True, indent=2))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def execute_pairs(
@@ -847,70 +999,111 @@ def execute_pairs(
     input_metadata: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Execute a fixed pair sequence, stopping and recording the first failure."""
+    run_id = run_metadata.get("run_id")
+    if not isinstance(run_id, str):
+        raise Step2aError(
+            "INVALID_RUN_ID", "run_id must be a string", stage="preflight"
+        )
+    require_alpha_low(alpha_low)
+    _validate_output_location(output_dir, run_id)
     if not pairs:
         raise Step2aError(
             "EMPTY_SELECTION", "the fixed pair list is empty", stage="preflight"
         )
-    output_dir.mkdir(parents=True, exist_ok=False)
+    started_utc = utc_now()
+    output_dir.mkdir(parents=False, exist_ok=False)
     results_path = output_dir / "w-results.jsonl"
     manifest_path = output_dir / "run-record.json"
-    started_utc = utc_now()
     completed_count = 0
     failed = False
 
-    with results_path.open("x", encoding="ascii", newline="\n") as stream:
-        for pair in pairs:
-            try:
-                record = evaluate_pair(runtime, pair, alpha_low=alpha_low)
-            except Step2aError as exc:
-                record = _technical_record(pair, exc)
-                failed = True
-            stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")))
+    try:
+        with results_path.open("x", encoding="ascii", newline="\n") as stream:
+            for pair in pairs:
+                try:
+                    result = evaluate_pair(runtime, pair, alpha_low=alpha_low)
+                except Step2aError as exc:
+                    result = _technical_record(pair, exc)
+                    failed = True
+                stream.write(
+                    json.dumps(result, sort_keys=True, separators=(",", ":"))
+                )
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+                if failed:
+                    break
+                completed_count += 1
+
+        finished_utc = utc_now()
+        output_sha = sha256_file(results_path)
+        run_record = {
+            "schema": "cyax-0252-step2a-w-run-v2",
+            "run_id": run_id,
+            "grant_sha256": run_metadata.get("grant_sha256"),
+            "review_sha256": run_metadata.get("review_sha256"),
+            "status": "PARTIAL" if failed else "COMPLETE",
+            "started_utc": started_utc,
+            "finished_utc": finished_utc,
+            "exit_status": 2 if failed else 0,
+            "precision_bits": runtime.ctx.prec,
+            "runtime": runtime_record(runtime),
+            "sources": source_record(),
+            "specification_sha256": SPEC_SHA256,
+            "sample_sha256": input_metadata.get("sample_sha256"),
+            "executable_sha256": input_metadata.get("executable_sha256"),
+            "selected_count": len(pairs),
+            "completed_count": completed_count,
+            "selection_sha256": selection_sha256(pairs),
+            "output_file": "w-results.jsonl",
+            "output_sha256": output_sha,
+            "input_metadata": dict(input_metadata),
+            "unavailable_fields": [],
+        }
+        with manifest_path.open("x", encoding="ascii", newline="\n") as stream:
+            stream.write(json.dumps(run_record, sort_keys=True, indent=2))
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-            if failed:
-                break
-            completed_count += 1
-
-    finished_utc = utc_now()
-    output_sha = sha256_file(results_path)
-    run_record = {
-        "schema": "cyax-0252-step2a-w-run-v2",
-        "run_id": run_metadata.get("run_id"),
-        "grant_sha256": run_metadata.get("grant_sha256"),
-        "review_sha256": run_metadata.get("review_sha256"),
-        "status": "PARTIAL" if failed else "COMPLETE",
-        "started_utc": started_utc,
-        "finished_utc": finished_utc,
-        "exit_status": 2 if failed else 0,
-        "precision_bits": runtime.ctx.prec,
-        "runtime": runtime_record(runtime),
-        "sources": source_record(),
-        "specification_sha256": SPEC_SHA256,
-        "sample_sha256": input_metadata.get("sample_sha256"),
-        "executable_sha256": input_metadata.get("executable_sha256"),
-        "selected_count": len(pairs),
-        "completed_count": completed_count,
-        "selection_sha256": selection_sha256(pairs),
-        "output_file": "w-results.jsonl",
-        "output_sha256": output_sha,
-        "input_metadata": dict(input_metadata),
-    }
-    with manifest_path.open("x", encoding="ascii", newline="\n") as stream:
-        stream.write(json.dumps(run_record, sort_keys=True, indent=2))
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    return run_record
+        return run_record
+    except BaseException as exc:
+        _write_interrupted_run_record(
+            output_dir,
+            run_metadata=run_metadata,
+            input_metadata=input_metadata,
+            pairs=pairs,
+            completed_count=completed_count,
+            started_utc=started_utc,
+            exc=exc,
+            runtime=runtime,
+        )
+        raise
 
 
-def _preentry_record(output_dir: Path, exc: Step2aError, metadata: Mapping[str, Any]) -> None:
+def _preentry_record(
+    output_dir: Path,
+    exc: Step2aError,
+    metadata: Mapping[str, Any],
+    *,
+    started_utc: str,
+    runtime: Runtime | None,
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=False)
+    unavailable = [
+        "selected_count",
+        "completed_count",
+        "selection_sha256",
+        "output_sha256",
+    ]
+    for field in ("sample_sha256", "executable_sha256"):
+        if field not in metadata:
+            unavailable.append(field)
+    if runtime is None:
+        unavailable.extend(("runtime", "precision_bits"))
     record = {
         "schema": "cyax-0252-step2a-w-run-v2",
         "status": "PREENTRY_FAILED",
-        "started_utc": utc_now(),
+        "started_utc": started_utc,
         "finished_utc": utc_now(),
         "exit_status": 2,
         "failure": {
@@ -919,6 +1112,10 @@ def _preentry_record(output_dir: Path, exc: Step2aError, metadata: Mapping[str, 
             "message": str(exc),
         },
         "input_metadata": dict(metadata),
+        "runtime": runtime_record(runtime) if runtime is not None else None,
+        "sources": source_record(),
+        "precision_bits": runtime.ctx.prec if runtime is not None else None,
+        "unavailable_fields": unavailable,
     }
     with (output_dir / "run-record.json").open(
         "x", encoding="ascii", newline="\n"
@@ -966,29 +1163,52 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _sigterm_handler(signum: int, _frame: Any) -> None:
+    raise _SignalTermination(signum)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     output_dir = Path(args.output_dir)
+    started_utc = utc_now()
     metadata: dict[str, Any] = {
         "run_id": args.run_id,
         "grant_sha256": args.grant_sha256,
         "review_sha256": args.review_sha256,
         "data_source_relative_path": DATA_RELATIVE_PATH,
+        "executable_sha256": sha256_file(Path(__file__)),
     }
+    output_location_valid = False
+    signal_installed = False
+    previous_sigterm_handler: Any = None
+    runtime: Runtime | None = None
+    pairs: Sequence[SelectedPair] = ()
     try:
+        _validate_output_location(output_dir, args.run_id)
+        output_location_valid = True
+        alpha_low = decimal_fraction(args.alpha_low, label="alpha_low")
+        metadata["alpha_low"] = fraction_json(alpha_low)
+        require_alpha_low(alpha_low)
+        previous_sigterm_handler = signal.signal(signal.SIGTERM, _sigterm_handler)
+        signal_installed = True
+
         runtime = load_production_runtime(args.mpmath_overlay)
         _spec_bytes, spec_sha = _hash_argument(
             args.spec_file, SPEC_SHA256, "frozen step2a specification"
         )
+        metadata["specification_sha256"] = spec_sha
         _grant_bytes, grant_sha = _hash_argument(
             args.grant_record, args.grant_sha256, "Owner w grant record"
         )
+        metadata["grant_sha256"] = grant_sha
         _review_bytes, review_sha = _hash_argument(
             args.review_record, args.review_sha256, "independent code review"
         )
+        metadata["review_sha256"] = review_sha
         sample_bytes, sample_sha = _hash_argument(
             args.sample_file, SAMPLE_SHA256, "public M33 sample"
         )
+        metadata["sample_sha256"] = sample_sha
         rows = parse_sample_bytes(sample_bytes)
         if len(rows) != EXPECTED_SAMPLE_ROWS:
             raise Step2aError(
@@ -996,7 +1216,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "the hash-bound public sample does not contain 1,838 data rows",
                 stage="preflight",
             )
-        alpha_low = decimal_fraction(args.alpha_low, label="alpha_low")
         mu_points = build_mu_points(rows)
         pairs = select_pairs(rows, mu_points)
         metadata.update(
@@ -1005,7 +1224,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "sample_sha256": sample_sha,
                 "grant_sha256": grant_sha,
                 "review_sha256": review_sha,
-                "executable_sha256": sha256_file(Path(__file__)),
                 "input_row_count": len(rows),
                 "alpha_low": fraction_json(alpha_low),
             }
@@ -1024,9 +1242,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return int(record["exit_status"])
     except Step2aError as exc:
-        if not output_dir.exists():
-            _preentry_record(output_dir, exc, metadata)
+        if output_location_valid and not output_dir.exists():
+            _preentry_record(
+                output_dir,
+                exc,
+                metadata,
+                started_utc=started_utc,
+                runtime=runtime,
+            )
         return 2
+    except BaseException as exc:
+        if output_location_valid and not (output_dir / "run-record.json").exists():
+            output_dir.mkdir(parents=True, exist_ok=True)
+            _write_interrupted_run_record(
+                output_dir,
+                run_metadata={
+                    "run_id": args.run_id,
+                    "grant_sha256": args.grant_sha256,
+                    "review_sha256": args.review_sha256,
+                },
+                input_metadata=metadata,
+                pairs=pairs,
+                completed_count=0,
+                started_utc=started_utc,
+                exc=exc,
+                runtime=runtime,
+            )
+        return _interruption_exit_status(exc)
+    finally:
+        if signal_installed:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 
 if __name__ == "__main__":
