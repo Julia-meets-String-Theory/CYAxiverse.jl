@@ -226,8 +226,20 @@ end
         @test RUNTIME.identity["compiled_modules"] == "strict"
         @test RUNTIME.identity["compiled_modules_option"] == WP.COMPILED_MODULES_STRICT
         @test RUNTIME.identity["nemo_path"] == pathof(Nemo)
-        @test WP.runtime_record(RUNTIME)["erratum_sha256"] == WP.ERRATUM_SHA256
+        @test !haskey(WP.runtime_record(RUNTIME), "erratum_sha256")
         @test RUNTIME.identity["flint_library_sha256"] in WP.EXPECTED_FLINT_LIBRARY_SHA256S
+        @test !isempty(RUNTIME.identity["loaded_package_caches"])
+        @test issorted(RUNTIME.identity["loaded_package_caches"];
+                       by=package -> (package["name"], package["uuid"]))
+        @test all(package -> WP.is_valid_sha256(package["ji_sha256"]),
+                  RUNTIME.identity["loaded_package_caches"])
+        @test all(package -> isnothing(package["pkgimage_dylib_path"]) ?
+                       isnothing(package["pkgimage_dylib_sha256"]) :
+                       WP.is_valid_sha256(package["pkgimage_dylib_sha256"]),
+                  RUNTIME.identity["loaded_package_caches"])
+        @test RUNTIME.identity["loaded_package_caches_sha256"] ==
+              bytes2hex(SHA.sha256(WP.canonical_json_bytes(
+                  RUNTIME.identity["loaded_package_caches"])))
         complex_probe = RUNTIME.complex(RUNTIME.real(0), RUNTIME.real(1))
         @test Nemo.isfinite(complex_probe)
         @test hasmethod(Nemo.gamma, Tuple{Nemo.AcbFieldElem})
@@ -298,9 +310,70 @@ end
             err
         end
         @test radius_error isa WP.Step2aError
-        @test radius_error.argument == "synthetic wide ball"
-        @test radius_error.completed_fields["radius_field"] == "synthetic wide ball"
+        @test radius_error.argument === nothing
+        @test radius_error.radius_field == "synthetic wide ball"
+        @test !haskey(radius_error.completed_fields, "radius_field")
+        radius_rate = function (runtime, mu, row, argument, alpha_override)
+            alpha = isnothing(alpha_override) ? SYNTHETIC_ALPHA : alpha_override
+            return wide, WP.arb_rational(runtime.real, alpha)
+        end
+        radius_pair = synthetic_pair()
+        radius_eval_error = try
+            WP.evaluate_pair(RUNTIME, radius_pair; ratio_function=radius_rate)
+            nothing
+        catch err
+            err
+        end
+        @test radius_eval_error isa WP.Step2aError
+        @test radius_eval_error.radius_field == "ratio_at_alpha"
+        @test radius_eval_error.argument === nothing
+        @test !haskey(radius_eval_error.completed_fields, "radius_field")
+        radius_record = WP.technical_record(radius_pair, radius_eval_error)
+        @test radius_record["argument"] == "unavailable"
+        @test radius_record["radius_field"] == "ratio_at_alpha"
+        @test !haskey(radius_record["completed_fields"], "radius_field")
         @test_throws WP.Step2aError WP.dyadic_binary(RUNTIME.real(Inf))
+
+        mktempdir() do temp
+            alpha_ji = joinpath(temp, "SyntheticA.ji")
+            alpha_dylib = joinpath(temp, "SyntheticA.dylib")
+            zeta_ji = joinpath(temp, "SyntheticZ.ji")
+            alpha_ji_sha = write_bytes(alpha_ji, Vector{UInt8}(codeunits("synthetic A image\n")))
+            alpha_dylib_sha = write_bytes(alpha_dylib, Vector{UInt8}(codeunits("synthetic A pkgimage\n")))
+            zeta_ji_sha = write_bytes(zeta_ji, Vector{UInt8}(codeunits("synthetic Z image\n")))
+            origins = Dict{Any,Any}(
+                (name="SyntheticZ", uuid="00000000-0000-0000-0000-000000000002") =>
+                    (cachepath=zeta_ji,),
+                (name="SyntheticA", uuid="00000000-0000-0000-0000-000000000001") =>
+                    (cachepath=alpha_ji,),
+            )
+            manifest = WP.loaded_cache_manifest(origins)
+            @test [entry["name"] for entry in manifest.packages] ==
+                  ["SyntheticA", "SyntheticZ"]
+            @test manifest.packages[1]["cachepath"] == alpha_ji
+            @test manifest.packages[1]["uuid"] ==
+                  "00000000-0000-0000-0000-000000000001"
+            @test manifest.packages[1]["ji_sha256"] == alpha_ji_sha
+            @test manifest.packages[1]["pkgimage_dylib_path"] == alpha_dylib
+            @test manifest.packages[1]["pkgimage_dylib_sha256"] == alpha_dylib_sha
+            @test manifest.packages[2]["ji_sha256"] == zeta_ji_sha
+            @test manifest.packages[2]["pkgimage_dylib_sha256"] === nothing
+            @test manifest.sha256 ==
+                  bytes2hex(SHA.sha256(WP.canonical_json_bytes(manifest.packages)))
+
+            missing = joinpath(temp, "Missing.ji")
+            cache_failure = try
+                WP.loaded_cache_manifest(Dict{Any,Any}(
+                    (name="Missing", uuid="00000000-0000-0000-0000-000000000003") =>
+                        (cachepath=missing,)))
+                nothing
+            catch err
+                err
+            end
+            @test cache_failure isa WP.Step2aError
+            @test cache_failure.category == "RUNTIME_CACHE_PROVENANCE_FAILED"
+            @test cache_failure.stage == "preflight"
+        end
 
         @test WP.checked_ratio(RUNTIME; w_nlo=RUNTIME.real(2), w_lo=RUNTIME.real(1),
                                argument="interior") == RUNTIME.real(2)
@@ -444,6 +517,56 @@ end
         @test Nemo.is_positive(RUNTIME.real(BigInt(1)//BigInt(1000)) - last(deviations))
     end
 
+    @testset "default S-Z evaluator on irrational-mu interior branch" begin
+        row = synthetic_row(spin=BigInt(16)//BigInt(23),
+                            mass=BigInt(123456789)//BigInt(37), row_id=8)
+        # The denominator valuation at prime 3 is 1051, which is not divisible by 25.
+        mu25 = BigInt(1)//BigInt(3)^BigInt(1051)
+        pair = WP.SelectedPair(WP.MuPoint(mu25, nothing, ["synthetic:irrational-mu"]), row)
+        @test pair.mu_point.mu_ev === nothing
+        @test rem(BigInt(1051), BigInt(25)) != 0
+
+        mu = WP.mu_from_mu25(RUNTIME.real, mu25; mu_ev=nothing)
+        alpha = arb_rational_value(WP.c13_g_ev_inverse_per_msun() * row.mass_msun) * mu
+        @test Nemo.is_positive(mu)
+        @test Nemo.is_positive(alpha)
+        @test Nemo.is_positive(arb_rational_value(BigInt(1)//BigInt(500)) - alpha)
+
+        interior_saw_missing_exact_mu = Ref(false)
+        real_formula = function (runtime, formula_mu, formula_row, argument, alpha_override)
+            if argument == "interior"
+                interior_saw_missing_exact_mu[] = isnothing(alpha_override)
+            end
+            return WP.ratio_at(runtime, formula_mu, formula_row, argument, alpha_override)
+        end
+        result = WP.evaluate_pair(RUNTIME, pair; ratio_function=real_formula)
+        @test result["status"] == "COMPLETE"
+        @test interior_saw_missing_exact_mu[]
+
+        w_nlo, formula_alpha, omega0 = WP.nlo_imaginary_frequency(
+            RUNTIME; mu, mass_msun=row.mass_msun, spin=row.spin,
+            argument="synthetic-irrational-mu", alpha_override=nothing)
+        w_lo = WP.production_carrier(RUNTIME; mu, alpha=formula_alpha, spin=row.spin)
+        ratio = WP.checked_ratio(RUNTIME; w_nlo, w_lo,
+                                 argument="synthetic-irrational-mu")
+        alpha_low = BigInt(1)//BigInt(50)
+        gm = WP.c13_g_ev_inverse_per_msun() * row.mass_msun
+        mu_low = arb_rational_value(alpha_low / gm)
+        ratio_interior, _ = WP.ratio_at(RUNTIME, mu, row,
+                                        "synthetic-irrational-interior", nothing)
+        ratio_low, alpha_boundary = WP.ratio_at(RUNTIME, mu_low, row,
+                                                "synthetic-irrational-boundary", alpha_low)
+        w = abs(ratio_interior - ratio_low)
+        @test Nemo.is_positive(w_nlo)
+        @test Nemo.is_positive(w_lo)
+        for (field, value) in (("mu", mu), ("alpha", formula_alpha),
+                               ("alpha_boundary", alpha_boundary), ("omega0", omega0),
+                               ("W_NLO", w_nlo), ("W_LO", w_lo),
+                               ("ratio", ratio), ("ratio_low", ratio_low), ("w", w))
+            @test WP.require_radius_bound(value, string("synthetic irrational ", field)) === nothing
+        end
+    end
+
     @testset "interruptions and CLI pre-entry failures" begin
         pair = synthetic_pair()
         for (index, interruption, expected_exit) in
@@ -526,8 +649,33 @@ end
             @test occursin("\"status\":\"COMPLETE\"", record_text)
             @test occursin("\"completed_count\":1", record_text)
             @test occursin("\"erratum_sha256\":\"$(case.erratum_sha)\"", record_text)
+            @test length(split(record_text,
+                               "\"erratum_sha256\":\"$(case.erratum_sha)\"")) == 4
             @test dirname(dirname(case.output_dir)) ==
                   joinpath(case.root, "validation", "cyax252-w-run")
+        end
+
+        mktempdir() do temp
+            case = make_synthetic_case(joinpath(temp, "case"), "cache-preentry-failure")
+            missing_cache = joinpath(temp, "Missing.ji")
+            cache_failure = try
+                WP.loaded_cache_manifest(Dict{Any,Any}(
+                    (name="Missing", uuid="00000000-0000-0000-0000-000000000004") =>
+                        (cachepath=missing_cache,)))
+                nothing
+            catch err
+                err
+            end
+            status = WP.main(synthetic_main_args(case);
+                             config=WP.ProgramConfig(case.spec_sha, case.erratum_sha,
+                                                     case.sample_sha, 1),
+                             runtime_loader=() -> throw(cache_failure),
+                             sample_parser=synthetic_rows, point_builder=synthetic_points)
+            record_text = String(read(joinpath(case.output_dir, "run-record.json")))
+            @test status == 2
+            @test occursin("\"status\":\"PREENTRY_FAILED\"", record_text)
+            @test occursin("RUNTIME_CACHE_PROVENANCE_FAILED", record_text)
+            @test !occursin("\"erratum_sha256\":\"", record_text)
         end
 
         mktempdir() do temp
@@ -580,6 +728,9 @@ end
                 record_text = String(read(joinpath(case.output_dir, "run-record.json")))
                 @test status == 2
                 @test occursin("\"termination_cause\":\"IDENTITY_MISMATCH\"", record_text)
+                if field === :erratum
+                    @test !occursin("\"erratum_sha256\":\"", record_text)
+                end
             end
         end
 

@@ -49,6 +49,7 @@ struct Step2aError <: Exception
     stage::String
     argument::Union{Nothing,String}
     sign_category::Union{Nothing,String}
+    radius_field::Union{Nothing,String}
     completed_fields::Dict{String,Any}
 end
 
@@ -56,10 +57,12 @@ Step2aError(category::AbstractString, message::AbstractString;
             stage::AbstractString="preflight",
             argument::Union{Nothing,AbstractString}=nothing,
             sign_category::Union{Nothing,AbstractString}=nothing,
+            radius_field::Union{Nothing,AbstractString}=nothing,
             completed_fields::AbstractDict=Dict{String,Any}()) =
     Step2aError(String(category), String(message), String(stage),
                 isnothing(argument) ? nothing : String(argument),
                 isnothing(sign_category) ? nothing : String(sign_category),
+                isnothing(radius_field) ? nothing : String(radius_field),
                 Dict{String,Any}(String(k) => v for (k, v) in completed_fields))
 
 Base.showerror(io::IO, err::Step2aError) = print(io, err.message)
@@ -107,8 +110,10 @@ const DEFAULT_CONFIG = ProgramConfig(SPEC_SHA256, ERRATUM_SHA256,
                                      SAMPLE_SHA256, EXPECTED_SAMPLE_ROWS)
 
 function step_error(category, message; stage="entry", argument=nothing,
-                    sign_category=nothing, completed_fields=Dict{String,Any}())
-    Step2aError(category, message; stage, argument, sign_category, completed_fields)
+                    sign_category=nothing, radius_field=nothing,
+                    completed_fields=Dict{String,Any}())
+    Step2aError(category, message; stage, argument, sign_category, radius_field,
+                completed_fields)
 end
 
 function sha256_bytes(data::AbstractVector{UInt8})
@@ -323,6 +328,64 @@ function platform_identity()
     )
 end
 
+function cache_artifact_sha256(path::AbstractString)
+    try
+        isfile(path) || throw(ArgumentError("cache artifact is not a file"))
+        return open(path, "r") do io
+            bytes2hex(SHA.sha256(io))
+        end
+    catch err
+        (err isa InterruptException || err isa SignalTermination) && rethrow()
+        throw(step_error("RUNTIME_CACHE_PROVENANCE_FAILED",
+                         "a loaded Julia cache artifact could not be read or hashed";
+                         stage="preflight"))
+    end
+end
+
+function loaded_cache_manifest(pkgorigins::AbstractDict=Base.pkgorigins)
+    packages = Dict{String,Any}[]
+    try
+        for (pkgid, origin) in pkgorigins
+            hasproperty(origin, :cachepath) || continue
+            raw_cachepath = getproperty(origin, :cachepath)
+            (raw_cachepath === nothing || raw_cachepath == "") && continue
+            raw_cachepath isa AbstractString ||
+                throw(ArgumentError("cachepath is not a string"))
+            (hasproperty(pkgid, :name) && hasproperty(pkgid, :uuid)) ||
+                throw(ArgumentError("package identity is incomplete"))
+
+            cachepath = String(raw_cachepath)
+            stem, extension = splitext(cachepath)
+            extension == ".ji" || throw(ArgumentError("cachepath is not a .ji file"))
+            ji_sha256 = cache_artifact_sha256(cachepath)
+
+            pkgimage_path = string(stem, ".dylib")
+            pkgimage_exists = ispath(pkgimage_path)
+            pkgimage_sha256 = pkgimage_exists ?
+                              cache_artifact_sha256(pkgimage_path) : nothing
+            push!(packages, Dict{String,Any}(
+                "name" => string(getproperty(pkgid, :name)),
+                "uuid" => string(getproperty(pkgid, :uuid)),
+                "cachepath" => cachepath,
+                "ji_sha256" => ji_sha256,
+                "pkgimage_dylib_path" => pkgimage_exists ? pkgimage_path : nothing,
+                "pkgimage_dylib_sha256" => pkgimage_sha256,
+            ))
+        end
+    catch err
+        if err isa Step2aError && err.category == "RUNTIME_CACHE_PROVENANCE_FAILED"
+            rethrow()
+        end
+        (err isa InterruptException || err isa SignalTermination) && rethrow()
+        throw(step_error("RUNTIME_CACHE_PROVENANCE_FAILED",
+                         "loaded Julia cache provenance could not be captured";
+                         stage="preflight"))
+    end
+    sort!(packages; by=package -> (package["name"], package["uuid"]))
+    return (packages=packages,
+            sha256=sha256_bytes(canonical_json_bytes(packages)))
+end
+
 function runtime_observation()
     julia_binary = try
         realpath(first(Base.julia_cmd().exec))
@@ -356,6 +419,7 @@ function runtime_observation()
     isfile(flint_path) ||
         throw(step_error("RUNTIME_FLINT_ARTIFACT_MISSING", "loaded FLINT artifact is not a file";
                          stage="preflight"))
+    cache_manifest = loaded_cache_manifest()
     options = Base.JLOptions()
     return (
         julia_version=string(VERSION),
@@ -372,6 +436,8 @@ function runtime_observation()
         flint_jll_tree_sha1=get(flint_entry, "git-tree-sha1", ""),
         flint_library_path=flint_path,
         flint_library_sha256=sha256_file(flint_path),
+        loaded_package_caches=cache_manifest.packages,
+        loaded_package_caches_sha256=cache_manifest.sha256,
         julia_load_path=get(ENV, "JULIA_LOAD_PATH", ""),
         startup_file_option=Int(options.startupfile),
         compiled_modules_option=Int(options.use_compiled_modules),
@@ -405,6 +471,14 @@ function runtime_identity(observed::NamedTuple=runtime_observation())
         throw(step_error("RUNTIME_FLINT_LIBRARY_SHA_MISMATCH",
                          "loaded FLINT library does not match either bound artifact";
                          stage="preflight"))
+    (issorted(observed.loaded_package_caches;
+              by=package -> (package["name"], package["uuid"])) &&
+     is_valid_sha256(observed.loaded_package_caches_sha256) &&
+     observed.loaded_package_caches_sha256 ==
+         sha256_bytes(canonical_json_bytes(observed.loaded_package_caches))) ||
+        throw(step_error("RUNTIME_CACHE_MANIFEST_SHA_MISMATCH",
+                         "loaded Julia cache provenance is not canonically bound";
+                         stage="preflight"))
     observed.pkg_offline ||
         throw(step_error("RUNTIME_OFFLINE_MISMATCH", "JULIA_PKG_OFFLINE must be enabled";
                          stage="preflight"))
@@ -432,6 +506,8 @@ function runtime_identity(observed::NamedTuple=runtime_observation())
         "flint_jll_tree_sha1" => observed.flint_jll_tree_sha1,
         "flint_library_path" => observed.flint_library_path,
         "flint_library_sha256" => observed.flint_library_sha256,
+        "loaded_package_caches" => observed.loaded_package_caches,
+        "loaded_package_caches_sha256" => observed.loaded_package_caches_sha256,
         "precision_bits" => PRECISION_BITS,
         "julia_load_path" => observed.julia_load_path,
         "startup_file" => "no",
@@ -623,6 +699,7 @@ function ratio_at(runtime::Runtime, mu::Nemo.ArbFieldElem, row::SampleRow,
             isnothing(err.argument) &&
                 throw(Step2aError(err.category, err.message; stage=err.stage,
                                   argument, sign_category=err.sign_category,
+                                  radius_field=err.radius_field,
                                   completed_fields=err.completed_fields))
             rethrow()
         end
@@ -678,9 +755,8 @@ function require_radius_bound(value::Nemo.ArbFieldElem, field_name::AbstractStri
     bound = scale * arb_rational(parent(value), RADIUS_LIMIT)
     Nemo.is_nonnegative(bound - rad) ||
         throw(step_error("EXCESSIVE_RADIUS", string(field_name, " radius exceeds the frozen bound");
-                         stage="entry", argument=field_name,
-                         sign_category="RADIUS_TOO_LARGE",
-                         completed_fields=Dict("radius_field" => String(field_name))))
+                         stage="entry", radius_field=field_name,
+                         sign_category="RADIUS_TOO_LARGE"))
     return nothing
 end
 
@@ -741,6 +817,7 @@ function evaluate_pair(runtime::Runtime, pair::SelectedPair;
             fields = merge(copy(err.completed_fields), completed)
             throw(Step2aError(err.category, err.message; stage=err.stage,
                               argument=err.argument, sign_category=err.sign_category,
+                              radius_field=err.radius_field,
                               completed_fields=fields))
         end
         throw(step_error("ARITHMETIC_OR_GAMMA_FAILURE", "pair calculation failed";
@@ -846,12 +923,13 @@ function source_record()
     )
 end
 
-function runtime_record(runtime::Runtime)
-    return merge(copy(runtime.identity), Dict{String,Any}(
+function runtime_record(runtime::Runtime; erratum_sha256=nothing)
+    record = merge(copy(runtime.identity), Dict{String,Any}(
         "precision_bits" => PRECISION_BITS,
-        "erratum_sha256" => ERRATUM_SHA256,
         "synthetic_test_runtime_override" => false,
     ))
+    isnothing(erratum_sha256) || (record["erratum_sha256"] = String(erratum_sha256))
+    return record
 end
 
 function technical_record(pair::SelectedPair, err::Step2aError)
@@ -861,6 +939,7 @@ function technical_record(pair::SelectedPair, err::Step2aError)
     unavailable = sort!(collect(setdiff(result_fields, Set(keys(completed)))))
     return merge(pair_identity(pair), Dict{String,Any}(
         "argument" => something(err.argument, "unavailable"),
+        "radius_field" => something(err.radius_field, "unavailable"),
         "sign_category" => something(err.sign_category, "UNAVAILABLE"),
         "termination_cause" => err.category,
         "completed_fields" => completed,
@@ -954,8 +1033,10 @@ function write_interrupted_run_record(output_dir, run_metadata, input_metadata,
     results_path = joinpath(output_dir, "w-results.jsonl")
     prefix = isfile(results_path) ? read(results_path) : UInt8[]
     unavailable = String[]
-    runtime === nothing && append!(unavailable, ("runtime", "precision_bits"))
-    for field in ("sample_sha256", "executable_sha256")
+    runtime === nothing && append!(unavailable, ("runtime", "precision_bits",
+                                                 "loaded_package_caches",
+                                                 "loaded_package_caches_sha256"))
+    for field in ("sample_sha256", "executable_sha256", "erratum_sha256")
         haskey(input_metadata, field) || push!(unavailable, field)
     end
     interruption_cause = err isa SignalTermination ? string(err.signum) : "UNAVAILABLE"
@@ -972,11 +1053,11 @@ function write_interrupted_run_record(output_dir, run_metadata, input_metadata,
             "type" => string(nameof(typeof(err))),
             "termination_cause" => interruption_cause,
         ),
-        "runtime" => runtime === nothing ? nothing : runtime_record(runtime),
+        "runtime" => runtime === nothing ? nothing : runtime_record(
+            runtime; erratum_sha256=get(input_metadata, "erratum_sha256", nothing)),
         "sources" => source_record(),
         "precision_bits" => runtime === nothing ? nothing : PRECISION_BITS,
         "specification_sha256" => get(input_metadata, "specification_sha256", SPEC_SHA256),
-        "erratum_sha256" => get(input_metadata, "erratum_sha256", ERRATUM_SHA256),
         "sample_sha256" => get(input_metadata, "sample_sha256", nothing),
         "executable_sha256" => get(input_metadata, "executable_sha256", nothing),
         "selected_count" => length(pairs),
@@ -988,6 +1069,8 @@ function write_interrupted_run_record(output_dir, run_metadata, input_metadata,
         "input_metadata" => input_metadata,
         "unavailable_fields" => sort!(unique(unavailable)),
     )
+    haskey(input_metadata, "erratum_sha256") &&
+        (record["erratum_sha256"] = input_metadata["erratum_sha256"])
     write_json_exclusive(manifest_path, record)
     return nothing
 end
@@ -1054,10 +1137,10 @@ function execute_pairs(pairs::AbstractVector{SelectedPair}, runtime::Runtime;
             "finished_utc" => utc_now(),
             "exit_status" => failed ? 2 : 0,
             "precision_bits" => PRECISION_BITS,
-            "runtime" => runtime_record(runtime),
+            "runtime" => runtime_record(
+                runtime; erratum_sha256=get(input_metadata, "erratum_sha256", nothing)),
             "sources" => source_record(),
             "specification_sha256" => get(input_metadata, "specification_sha256", SPEC_SHA256),
-            "erratum_sha256" => get(input_metadata, "erratum_sha256", ERRATUM_SHA256),
             "sample_sha256" => get(input_metadata, "sample_sha256", nothing),
             "executable_sha256" => get(input_metadata, "executable_sha256", nothing),
             "selected_count" => length(pairs),
@@ -1068,6 +1151,8 @@ function execute_pairs(pairs::AbstractVector{SelectedPair}, runtime::Runtime;
             "input_metadata" => Dict{String,Any}(string(k) => v for (k, v) in input_metadata),
             "unavailable_fields" => String[],
         )
+        haskey(input_metadata, "erratum_sha256") &&
+            (record["erratum_sha256"] = input_metadata["erratum_sha256"])
         write_json_exclusive(manifest_path, record)
         return record
     catch err
@@ -1084,10 +1169,12 @@ end
 function preentry_record(output_dir, err::Step2aError, metadata, started_utc, runtime)
     mkdir(output_dir)
     unavailable = String["selected_count", "completed_count", "selection_sha256", "output_sha256"]
-    for field in ("sample_sha256", "executable_sha256")
+    for field in ("sample_sha256", "executable_sha256", "erratum_sha256")
         haskey(metadata, field) || push!(unavailable, field)
     end
-    runtime === nothing && append!(unavailable, ("runtime", "precision_bits"))
+    runtime === nothing && append!(unavailable, ("runtime", "precision_bits",
+                                                 "loaded_package_caches",
+                                                 "loaded_package_caches_sha256"))
     record = Dict{String,Any}(
         "schema" => SCHEMA,
         "status" => "PREENTRY_FAILED",
@@ -1100,13 +1187,15 @@ function preentry_record(output_dir, err::Step2aError, metadata, started_utc, ru
             "message" => err.message,
         ),
         "input_metadata" => metadata,
-        "runtime" => runtime === nothing ? nothing : runtime_record(runtime),
+        "runtime" => runtime === nothing ? nothing : runtime_record(
+            runtime; erratum_sha256=get(metadata, "erratum_sha256", nothing)),
         "sources" => source_record(),
         "specification_sha256" => get(metadata, "specification_sha256", nothing),
-        "erratum_sha256" => get(metadata, "erratum_sha256", ERRATUM_SHA256),
         "precision_bits" => runtime === nothing ? nothing : PRECISION_BITS,
         "unavailable_fields" => sort!(unique(unavailable)),
     )
+    haskey(metadata, "erratum_sha256") &&
+        (record["erratum_sha256"] = metadata["erratum_sha256"])
     write_json_exclusive(joinpath(output_dir, "run-record.json"), record)
     return nothing
 end
@@ -1189,7 +1278,6 @@ function main(args::AbstractVector{<:AbstractString}=ARGS;
         "grant_sha256" => options["--grant-sha256"],
         "review_sha256" => options["--review-sha256"],
         "data_source_relative_path" => DATA_RELATIVE_PATH,
-        "erratum_sha256" => config.erratum_sha256,
     )
     output_location_valid = false
     runtime = nothing
