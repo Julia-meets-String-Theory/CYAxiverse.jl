@@ -626,10 +626,22 @@ function _node_result(node::TensorNode, mass_msun, mu_eV, threshold_eV,
                            observations, pairs, nothing, margin, failure)
 end
 
+function _exact_node_r_g_ev_inverse(mass_msun::Rational)
+    mass = BigRational(BigInt(numerator(mass_msun)), BigInt(denominator(mass_msun)))
+    return WP.c13_g_ev_inverse_per_msun() * mass
+end
+
+function _node_mu_eV(node::TensorNode, mass_msun::Rational, bits::Integer)
+    field = Nemo.ArbField(Int(bits))
+    alpha = BigRational(BigInt(numerator(node.alpha)), BigInt(denominator(node.alpha)))
+    r_g = _exact_node_r_g_ev_inverse(mass_msun)
+    return field(Nemo.QQ(alpha)) / field(Nemo.QQ(r_g))
+end
+
 function build_r_table(node_list::FrozenNodeList, grid::GridSpec;
                        expected_identity_sha256::AbstractString=grid.identity_sha256,
                        mass_for_node::Function=node -> PREREGISTERED_NODE_MASS_MSUN,
-                       mu_for_node::Function,
+                       mu_for_node::Union{Nothing,Function}=nothing,
                        threshold_for_node::Union{Nothing,Function}=nothing,
                        kernel_job::Function,
                        builder_identity::AbstractString,
@@ -644,7 +656,11 @@ function build_r_table(node_list::FrozenNodeList, grid::GridSpec;
     rows = NodeBuildResult[]
     for node in node_list.nodes
         mass = mass_for_node(node)
-        mu = mu_for_node(node)
+        expected_mu = _node_mu_eV(node, mass, comparison_bits)
+        mu = isnothing(mu_for_node) ? expected_mu : mu_for_node(node)
+        Nemo.contains_zero(_arb(field, mu) - expected_mu) ||
+            throw(Step3Error(:MU_IDENTITY_MISMATCH,
+                             "node mu must be derived from alpha and the same mass used by the kernel"))
         threshold = isnothing(threshold_for_node) ?
                     pair_threshold_eV(field; mass_msun=mass) :
                     threshold_for_node(node)
@@ -1350,7 +1366,19 @@ end
 function rate_input_from_mu_key(alpha, spin::Rational, mu_eV,
                                 mu_key::MuKey, row_id::Integer,
                                 omega_h_eV, threshold_gamma_eV;
+                                mass_msun::Union{Nothing,Rational}=nothing,
                                 alpha25_eV25=nothing)
+    if isnothing(alpha25_eV25)
+        isnothing(mass_msun) &&
+            throw(ArgumentError("mass_msun is required to bind alpha^25 to mu^25"))
+        alpha25_eV25 = mu_key.mu25_eV25 *
+                       _exact_node_r_g_ev_inverse(mass_msun)^25
+    elseif !isnothing(mass_msun)
+        expected_alpha25 = mu_key.mu25_eV25 *
+                           _exact_node_r_g_ev_inverse(mass_msun)^25
+        alpha25_eV25 == expected_alpha25 ||
+            throw(ArgumentError("alpha^25 differs from the exact mu^25 and mass identity"))
+    end
     return RateInput(alpha, spin, mu_eV, mu_key.mu25_eV25, row_id,
                      omega_h_eV, threshold_gamma_eV;
                      alpha25_eV25, mu_origins=mu_key.origins)
@@ -1365,7 +1393,14 @@ struct SuperRadPoint
     grid_domain::Bool
     expected_beyond_grid_nan::Bool
     detail::Symbol
+    diagnostics::Union{Nothing,NamedTuple}
 end
+
+SuperRadPoint(status::Symbol, omega_r_eV, w_eV, y::Float64,
+              y_map_intact::Bool, grid_domain::Bool,
+              expected_beyond_grid_nan::Bool, detail::Symbol) =
+    SuperRadPoint(status, omega_r_eV, w_eV, y, y_map_intact, grid_domain,
+                  expected_beyond_grid_nan, detail, nothing)
 
 struct RateResult
     status::Symbol

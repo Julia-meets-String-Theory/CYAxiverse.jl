@@ -2,6 +2,7 @@ using Test
 using Nemo
 using SHA
 
+const CYAX252_CALLER_TMPDIR = get(ENV, "TMPDIR", "")
 include(joinpath(@__DIR__, "..", "scripts", "cyax252_step3", "step3.jl"))
 using .Cyax252Step3
 
@@ -141,14 +142,14 @@ function synthetic_table(grid, node_list)
     kernel_job = function (node, job, context)
         calls[] += 1
         carrier = node.spin * context.mu_eV * node.alpha^8 / 48
-        return KernelObservation(:ROOT_QUALIFIED, q(1, 2), 2 * carrier;
+        return KernelObservation(:ROOT_QUALIFIED,
+                                 parent(context.mu_eV)(q(1, 2)), 2 * carrier;
                                  diagnostics=(depth=job.depth, precision=job.precision,
                                               synthetic=true))
     end
     table = build_r_table(node_list, grid;
         expected_identity_sha256=node_list.content_sha256,
         mass_for_node=node -> q(1),
-        mu_for_node=node -> q(1, 100),
         threshold_for_node=node -> q(1, 1000),
         kernel_job,
         builder_identity=repeat("a", 64),
@@ -156,8 +157,60 @@ function synthetic_table(grid, node_list)
     return table, calls
 end
 
+function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
+                        r=nothing, j=nothing)
+    map = S3.superrad_y(coordinate.alpha, coordinate.spin)
+    omega_h = isnothing(O) ? map.omega_h : O
+    rg = coordinate.rg_eV_inverse
+    fits = S3.SuperRadFits(zeros(3, 4), zeros(4, 3), zeros(4, 3))
+    fit_operands = S3._superrad_fit_operands(
+        coordinate.alpha, coordinate.spin, fits)
+    fit_valid = !isnothing(fit_operands)
+    grid_domain = coordinate.alpha >= 0.05 &&
+                  0.6 <= coordinate.spin <= 0.995
+    branch = grid_domain ? :grid : :fit
+    beyond = grid_domain && map.y > 1
+    real_ordinate = grid_domain && !beyond ?
+                     (isnothing(r) ? coordinate.alpha * I_r : r) : nothing
+    imaginary_growth = grid_domain && !beyond ?
+                       (isnothing(j) ? exp(I_i) * (omega_h - real_ordinate) : j) :
+                       nothing
+    grid_real = !grid_domain ? nothing : beyond ? NaN : I_r
+    grid_imaginary = !grid_domain ? nothing : beyond ? NaN : I_i
+    return (y=map.y, L=map.L, O=omega_h, I_r=grid_real,
+        I_i=grid_imaginary, r=real_ordinate, j=imaginary_growth,
+        omega_r_eV=isnothing(real_ordinate) ? nothing : real_ordinate / rg,
+        w_eV=isnothing(imaginary_growth) ? nothing : imaginary_growth / rg,
+        fit_real_eV=fit_valid ? fit_operands.r_fit / rg : NaN,
+        fit_imaginary_eV=fit_valid ? fit_operands.j_fit / rg : NaN,
+        map_operands=map.map_operands, fit_operands, fit_valid, branch,
+        status=beyond ? :NON_SUPERRADIANT : :FINITE,
+        saturation_strip=beyond ? nothing : false,
+        non_superradiant=beyond,
+        domain_status=beyond ? :outside_y_gt_one :
+            grid_domain ? :inside_grid : :outside_grid_domain,
+        grid_domain, y_map_intact=true, expected_beyond_grid_nan=beyond)
+end
+
+arb_contains_near(value::Nemo.ArbFieldElem, target::Rational,
+                  tolerance::Rational=q(1, BigInt(10)^70)) =
+    abs(S3._arb_midpoint_rational(value) - target) +
+        S3._arb_radius_rational(value) <= tolerance
+
+module Cyax252PyCallHarnessLoadStub
+module PyCall
+struct PyObject end
+const python = :stubbed_python
+pycall(args...; kwargs...) = error("stubbed PyCall API must not be called during harness load")
+pyimport(args...; kwargs...) = error("stubbed PyCall API must not be called during harness load")
+end
+end
+
 @testset "CYAX-0252 step 3 local validation environment" begin
-    @test ENV["TMPDIR"] == CYAX252_TEST_TMPDIR
+    expected_tmpdir = isempty(CYAX252_CALLER_TMPDIR) ? CYAX252_TEST_TMPDIR :
+                      CYAX252_CALLER_TMPDIR
+    @test get(ENV, "TMPDIR", "") == expected_tmpdir
+    @test ENV["CYAX252_STEP3_TMPDIR"] == CYAX252_TEST_TMPDIR
     @test normpath(first(Base.DEPOT_PATH)) ==
           normpath(joinpath(CYAX252_TEST_TMPDIR, "depot"))
 end
@@ -181,6 +234,134 @@ end
     @test_throws Step3Error bilinear_weights(grid, q(1, 100), q(7, 10))
 end
 
+@testset "CYAX-0252 S-1 amplified growth and intermediate gating" begin
+    coordinate = (id="s1-amplified-grid", alpha=0.1, spin=0.7,
+                  mu_eV=1.0, rg_eV_inverse=0.1)
+    map = S3.superrad_y(coordinate.alpha, coordinate.spin)
+    ordinate_at_cancellation = map.omega_h / coordinate.alpha
+    ref_ordinate = ordinate_at_cancellation - 4eps(ordinate_at_cancellation)
+    julia_ordinate = ref_ordinate + eps(ref_ordinate)
+    reference = s1_test_output(coordinate; I_r=ref_ordinate, I_i=0.0)
+    julia = s1_test_output(coordinate; I_r=julia_ordinate, I_i=0.0)
+    amplified = S3.compare_superrad_batch([coordinate], _ -> julia,
+        _ -> reference; collision_guard=_ -> true)
+    @test amplified.failure_count == 0
+    j_check = only(filter(check -> check.field === :j,
+                          amplified.results[1].s1_checks))
+    @test j_check.status === :PASSED
+    @test amplified.results[1].relative_errors[:j] > 0.1
+
+    ordinary_ordinate = 1.0e-3
+    displaced_ordinate = ordinary_ordinate + 40eps(ordinary_ordinate)
+    ref_r = coordinate.alpha * ordinary_ordinate
+    julia_r = coordinate.alpha * displaced_ordinate
+    ref_i = 0.2
+    ref_j = exp(ref_i) * (map.omega_h - ref_r)
+    julia_i = log(ref_j / (map.omega_h - julia_r))
+    gated_reference = s1_test_output(coordinate; I_r=ordinary_ordinate,
+        I_i=ref_i, r=ref_r, j=ref_j)
+    gated_julia = s1_test_output(coordinate; I_r=displaced_ordinate,
+        I_i=julia_i, r=julia_r)
+    gated = S3.compare_superrad_batch([coordinate], _ -> gated_julia,
+        _ -> gated_reference; collision_guard=_ -> true)
+    @test gated.failure_count > 0
+    @test any(failure -> failure.field === :I_r,
+              gated.results[1].failures)
+    @test only(filter(check -> check.field === :j,
+                      gated.results[1].s1_checks)).status === :PASSED
+    @test only(filter(check -> check.field === :w_eV,
+                      gated.results[1].s1_checks)).status === :PASSED
+
+    boundary_coordinate = merge(coordinate,
+        (id="map-boundary-synthetic-split",))
+    inside = merge(s1_test_output(boundary_coordinate), (y=1.0,))
+    outside = merge(s1_test_output(boundary_coordinate),
+        (y=nextfloat(1.0), I_r=NaN, I_i=NaN, r=nothing, j=nothing,
+         omega_r_eV=nothing, w_eV=nothing, status=:NON_SUPERRADIANT,
+         saturation_strip=nothing, non_superradiant=true,
+         domain_status=:outside_y_gt_one, expected_beyond_grid_nan=true))
+    split = S3._s1_compare_outputs(inside, outside, boundary_coordinate,
+                                   Dict{Symbol,Float64}())
+    @test isempty(split.failures)
+    @test split.boundary_split !== nothing
+    @test only(filter(check -> check.field === :r, split.checks)).status ===
+          :NOT_APPLICABLE
+end
+
+@testset "CYAX-0252 PyCall 1.96.4 static API and load order" begin
+    harness_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
+                            "superrad_pycall_harness.jl")
+    harness_source = read(harness_path, String)
+    pycall_names = Set(String(match.captures[1]) for match in
+        eachmatch(r"PyCall[.]([A-Za-z_][A-Za-z_0-9]*)", harness_source))
+    pinned_api_names = Set(("PyObject", "python", "pycall", "pyimport"))
+    @test !isempty(pycall_names)
+    @test isempty(setdiff(pycall_names, pinned_api_names))
+    @test !occursin("PyCall.pygetattr", harness_source)
+    @test !occursin("PyCall.pyconvert", harness_source)
+
+    Base.include(Cyax252PyCallHarnessLoadStub, harness_path)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :SUPERRAD_VALIDATION_OUTPUT_FIELDS)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_runtime_identity)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_reference_session_factory)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_validation_output)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_julia_validation_output)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_scratch_writers)
+    @test Cyax252PyCallHarnessLoadStub.PyCall.python === :stubbed_python
+    @test S3.SUPERRAD_SCIPY_SOURCE_RECEIPT_SHA256 ==
+          "db644d36380ae3ccbf53ac4aa7708d08e4d4d52c4766a009ca32694948a88bd4"
+    @test S3.SUPERRAD_SCIPY_INTERPND_SHA256 ==
+          "7db9df321a186c0230039fd535297cc2c11b32a14461a1db213b0262eb682bc5"
+    @test S3.SUPERRAD_SCIPY_QHULL_SOURCE_SHA256 ==
+          "61690c3333cfbac03714446c6c5d58e6fa895e5c9f8d251b8c9d2cee653e6c7a"
+    mktempdir(CYAX252_TEST_TMPDIR) do directory
+        extension = joinpath(directory, "_qhull.synthetic.so")
+        license = joinpath(directory, "COPYING_QHULL.txt")
+        write(extension, UInt8[0x00; codeunits(
+            "qhull_r 8.0.2 (2020.2.r 2020/08/31)"); 0x00])
+        write(license, "synthetic Qhull license identity")
+        identity = Cyax252PyCallHarnessLoadStub._superrad_qhull_artifact_identity(
+            extension, license)
+        @test identity.classification == "INFERENCE"
+        @test occursin("8.0.2 (2020.2.r 2020/08/31)", identity.version)
+        @test identity.extension_sha256 == bytes2hex(SHA.sha256(read(extension)))
+        @test identity.license_sha256 == bytes2hex(SHA.sha256(read(license)))
+    end
+end
+
+@testset "CYAX-0252 step 3 private immutable session writers" begin
+    harness = Cyax252PyCallHarnessLoadStub
+    mktempdir(CYAX252_TEST_TMPDIR) do directory
+        writers = harness.superrad_pycall_scratch_writers(directory)
+        payload = Vector{UInt8}(codeunits("synthetic geometry"))
+        digest = bytes2hex(SHA.sha256(payload))
+        copies = writers.asset_writer(:wr, payload, digest, digest)
+        @test copies isa NamedTuple
+        @test copies.ledger != copies.code
+        @test writers.asset_reader(copies.ledger) == payload
+        @test writers.asset_reader(copies.code) == payload
+        @test bytes2hex(SHA.sha256(read(copies.ledger))) == digest
+        @test bytes2hex(SHA.sha256(read(copies.code))) == digest
+
+        body = (schema="cyax252-superrad-session-stage-v1", sequence=1,
+                stage="synthetic", status="PASSED",
+                predecessor_sha256=repeat("0", 64),
+                payload=(fixture="synthetic",))
+        record_sha256 = bytes2hex(SHA.sha256(S3._canonical_json_bytes(body)))
+        record = merge(body, (record_sha256=record_sha256,))
+        record_bytes = S3._canonical_json_bytes(record)
+        writers.stage_writer(record, record_bytes)
+        stage_path = joinpath(writers.stage_directory, "0001-synthetic.json")
+        @test read(stage_path) == record_bytes
+        @test_throws harness.Cyax252Step3.Step3Error writers.stage_writer(record, record_bytes)
+        mktempdir(dirname(directory)) do outside_directory
+            outside = joinpath(outside_directory, "outside-synthetic.bytes")
+            write(outside, payload)
+            @test_throws harness.Cyax252Step3.Step3Error writers.asset_reader(outside)
+        end
+    end
+end
+
 @testset "CYAX-0252 erratum-1 pair threshold" begin
     @test S3.PAIR_THRESHOLD_ERRATUM_SHA256 ==
           "ad38a2166031906d6060cc70d53e3cae4bc07838d5e5c91175e7541b0d849e82"
@@ -198,21 +379,45 @@ end
     @test S3._finite_positive(threshold)
     @test Nemo.contains_zero(threshold - expected_threshold)
 
+    input_mass = q(1)
+    input_alpha = q(1, 50)
+    input_rg = S3.WP.c13_g_ev_inverse_per_msun() * input_mass
+    mu_exact = input_alpha / input_rg
+    mu_key = S3.MuKey(mu_exact^25, ["synthetic"], 1)
+    mu_field = Nemo.ArbField(192)
+    rate_input = S3.rate_input_from_mu_key(
+        input_alpha, q(1, 2), mu_field(Nemo.QQ(mu_exact)), mu_key, 1,
+        mu_field(1), mu_field(1); mass_msun=input_mass)
+    @test rate_input.alpha25 == mu_key.mu25_eV25 * input_rg^25
+    @test rate_input.alpha25 == input_alpha^25
+    @test_throws ArgumentError S3.rate_input_from_mu_key(
+        input_alpha, q(1, 2), mu_field(Nemo.QQ(mu_exact)), mu_key, 1,
+        mu_field(1), mu_field(1))
+    @test_throws ArgumentError S3.rate_input_from_mu_key(
+        q(1, 25), q(1, 2), mu_field(Nemo.QQ(mu_exact)), mu_key, 1,
+        mu_field(1), mu_field(1); mass_msun=input_mass)
+
     grid, node_list = synthetic_grid(BR[q(1, 50), q(1, 25)],
                                      BR[q(3, 5), q(4, 5)])
     contexts = NamedTuple[]
     kernel_job = function (node, job, context)
-        push!(contexts, context)
+        push!(contexts, (node=node, context=context))
         return KernelObservation(:ROOT_QUALIFIED, q(1), q(1, 100))
     end
     table = build_r_table(node_list, grid;
-        mu_for_node=node -> q(1, 100), kernel_job,
+        kernel_job,
         builder_identity=repeat("c", 64), kernel_config_identity=repeat("d", 64))
     @test length(contexts) == length(node_list.nodes) * length(S3.KERNEL_JOBS)
     @test all(row -> row.mass_msun == S3.PREREGISTERED_NODE_MASS_MSUN, table.rows)
     @test all(row -> Nemo.overlaps(row.threshold_eV,
                                   S3.pair_threshold_eV(parent(row.threshold_eV))),
               table.rows)
+    @test all(record -> Nemo.contains_zero(
+                      record.context.mu_eV - S3._node_mu_eV(record.node,
+                          record.context.mass_msun, 402)), contexts)
+    @test_throws Step3Error build_r_table(node_list, grid;
+        mu_for_node=node -> q(1, 100), kernel_job,
+        builder_identity=repeat("c", 64), kernel_config_identity=repeat("d", 64))
 end
 
 @testset "CYAX-0252 step 3 synthetic R table build and hash-before-use" begin
@@ -221,13 +426,14 @@ end
     @test calls[] == 4 * length(node_list.nodes)
     @test all(row -> row.status == :QUALIFIED, table.rows)
     @test all(row -> row.mass_msun == q(1), table.rows)
-    @test all(row -> row.mu_eV == q(1, 100), table.rows)
+    @test all(row -> Nemo.contains_zero(row.mu_eV -
+        S3._node_mu_eV(row.node, row.mass_msun, 402)), table.rows)
     @test all(row -> row.threshold_eV == q(1, 1000), table.rows)
-    @test all(row -> Nemo.contains_zero(row.r_value - parent(row.r_value)(2)), table.rows)
+    @test all(row -> arb_contains_near(row.r_value, q(2)), table.rows)
     @test verify_table(table) == table.sha256
 
     interpolated = interpolate_r(table, q(3, 100), q(7, 10))
-    @test Nemo.contains_zero(interpolated.r - parent(interpolated.r)(2))
+    @test arb_contains_near(interpolated.r, q(2))
     @test Nemo.contains_zero(interpolated.margin)
     @test length(interpolated.vertices) == 4
 
@@ -289,6 +495,7 @@ end
                               (id="K2-D", alpha=q(33, 1000), spin=q(73, 100)),
                               (id="K2-E", alpha=q(57, 1000), spin=q(83, 100)))
         field = Nemo.ArbField(402)
+        runtime_identity = S3.WP.runtime_identity()
         rg_exact = S3.WP.c13_g_ev_inverse_per_msun() * mass
         threshold = S3.pair_threshold_eV(field; mass_msun=mass)
         repo_root = normpath(joinpath(@__DIR__, ".."))
@@ -308,8 +515,24 @@ end
                 "- kernel.jl SHA-256: `", kernel_sha256, "`\n",
                 "- core.jl SHA-256: `", core_sha256, "`\n",
                 "- test/cyax252_step3.jl SHA-256: `", test_sha256, "`\n",
-                "- Exact invocation: `", replace(invocation, "`" => "\\`"), "`"),
-            "Synthetic only: M=1 M_sun. K2-A/B/C retain the original negative controls at a=0.50 and alpha={0.016,0.012,0.009}; K2-D/E are the preselected interior controls (alpha,a)=(0.033,0.73),(0.057,0.83). No candidate point, census value, or real evaluation was loaded.",
+                "- Julia executable: `", runtime_identity["julia_binary_path"], "` SHA-256 `",
+                runtime_identity["julia_binary_sha256"], "`\n",
+                "- Julia Manifest.toml SHA-256: `", runtime_identity["manifest_toml_sha256"], "`\n",
+                "- Nemo: `", runtime_identity["provider_version"], "` tree `",
+                runtime_identity["provider_tree_sha1"], "`\n",
+                "- FLINT_jll: `", runtime_identity["flint_jll_version"], "` tree `",
+                runtime_identity["flint_jll_tree_sha1"], "`; loaded FLINT SHA-256 `",
+                runtime_identity["flint_library_sha256"], "`\n",
+                "- Loaded package caches SHA-256: `",
+                runtime_identity["loaded_package_caches_sha256"], "`\n",
+                "- Exact invocation: `", replace(invocation, "`" => "\\`"), "`\n",
+                "- TMPDIR: `", get(ENV, "TMPDIR", ""), "`; CYAX252_STEP3_TMPDIR: `",
+                get(ENV, "CYAX252_STEP3_TMPDIR", ""), "`\n",
+                "- JULIA_DEPOT_PATH: `", get(ENV, "JULIA_DEPOT_PATH", ""),
+                "`; JULIA_PKG_OFFLINE: `", get(ENV, "JULIA_PKG_OFFLINE", ""),
+                "`; CYAX252_RUN_SYNTHETIC_KERNEL_MATRIX: `",
+                get(ENV, "CYAX252_RUN_SYNTHETIC_KERNEL_MATRIX", ""), "`"),
+            "Synthetic only: M=1 M_sun. K2-A/B/C retain the original negative controls at a=0.50 and alpha={0.016,0.012,0.009}. K2-D/E were chosen after K2-A/B/C were inspected, only as software-path checks; they provide no convergence evidence and do not change a threshold. No candidate point, census value, or real evaluation was loaded.",
             "K-2 depth pairs use preregistration v4 line-41: relative W <= 1e-4 OR |2 Delta(W/mu)|/(T/mu) <= 1e-6. K-1 precision pairs retain relative W <= 1e-8. All pairs require real-part relative <= 1e-8, matching nonzero signs.",
             "Erratum-2 S-1 amplification terms apply only to SuperRad j=exp(I_i)(O-r) comparisons and are not applicable to continued-fraction kernel depth pairs."]
         total = 0
@@ -334,6 +557,13 @@ end
                     @test S3.KERNEL_OPERATION_ORDER == result.diagnostics.operation_order
                     @test result.diagnostics.tail_inputs.depth == job.depth
                     @test Nemo.contains_zero(result.diagnostics.gamma_eV - 2 * result.w_eV)
+                    @test all(Nemo.isfinite, (
+                        result.diagnostics.w_over_mu,
+                        result.diagnostics.gamma_eV,
+                        result.diagnostics.real_asymptotic,
+                        result.diagnostics.growth_carrier_ratio))
+                    @test result.diagnostics.backend_identity.julia_version ==
+                          runtime_identity["julia_version"]
                     rg = Nemo.ArbField(job.bits)(Nemo.QQ(rg_exact))
                     @test Nemo.contains_zero(result.diagnostics.omega_dimensionless -
                                               rg * result.omega_eV)
@@ -362,9 +592,13 @@ end
                 job_line = if result.status === :ROOT_QUALIFIED
                     string("status=ROOT_QUALIFIED; omega_eV=",
                            S3.canonical_scalar(result.omega_eV),
-                           "; W_eV=", S3.canonical_scalar(result.w_eV), ".")
+                           "; W_eV=", S3.canonical_scalar(result.w_eV),
+                           "; small-alpha diagnostics=",
+                           S3._canonical_diagnostics(result.diagnostics), ".")
                 else
-                    string("status=", result.status, "; failure=", result.failure, ".")
+                    string("status=", result.status, "; failure=", result.failure,
+                           "; diagnostics=",
+                           S3._canonical_diagnostics(result.diagnostics), ".")
                 end
                 push!(record_sections, string(
                     "### ", control.id, " job ", job_index,
@@ -709,7 +943,8 @@ end
         input = rate_input_from_mu_key(q(1, 100), q(3, 5),
             Nemo.ArbField(128)(Nemo.QQ(q(1, 100))), key, 7,
             Nemo.ArbField(128)(Nemo.QQ(q(1, 2))),
-            Nemo.ArbField(128)(Nemo.QQ(q(1, 1000))))
+            Nemo.ArbField(128)(Nemo.QQ(q(1, 1000)));
+            alpha25_eV25=q(1, 100)^25)
         @test input.mu_origins == ("synthetic-a",)
         @test input.mu25_eV25 == q(3, 10)
         @test_throws Step3Error load_w_bindings_json(run_path, results_path, mu_keys;
@@ -857,6 +1092,62 @@ end
     @test unresolved.status == :unresolved
 end
 
+@testset "CYAX-0252 step 3 production overload uses Julia SuperRad data" begin
+    rgrid, node_list = synthetic_grid(BR[q(1, 50), q(1, 25)],
+                                      BR[q(3, 5), q(4, 5)])
+    table, _ = synthetic_table(rgrid, node_list)
+    field = Nemo.ArbField(160)
+    mu = field(Nemo.QQ(q(1, 100)))
+    omega_h = field(Nemo.QQ(q(1, 400)))
+    threshold = field(Nemo.QQ(q(1, 10000)))
+    no_lookup = (key, row) -> error("frozen w lookup is not used by this fixture")
+    fits = S3.SuperRadFits(zeros(3, 4), zeros(4, 3), zeros(4, 3))
+    fit_data = S3.SuperRadFitData(fits, repeat("a", 64),
+        S3._superrad_float_arrays_sha256(fits.amat1, fits.bmat1, fits.cmat1))
+
+    points = Float64[0.0 0.6; 1.0 0.6; 0.0 0.995; 1.0 0.995]
+    simplices = Int64[0 1 3; 0 3 2]
+    wr_bytes = S3.encode_superrad_triangulation(:wr, points, simplices)
+    wi_bytes = S3.encode_superrad_triangulation(:wi, points, simplices)
+    y = [0.0, 1.0, 0.0, 1.0]
+    spin_values = [0.6, 0.6, 0.995, 0.995]
+    wr_values = [1.0, 2.0, 1.0, 2.0]
+    wi_values = [-2.0, -3.0, -2.0, -3.0]
+    order_sha = S3._ordered_superrad_grid_sha256(y, spin_values,
+                                                  wr_values, wi_values)
+    synthetic_superrad_grid = S3.SuperRadGridData(
+        y, spin_values, wr_values, wi_values, repeat("b", 64), order_sha,
+        (320, 320))
+    # Rebind both role payloads to the same four-point synthetic grid.
+    wr = S3.bind_superrad_triangulation(
+        S3.parse_superrad_triangulation(wr_bytes; expected_role=:wr),
+        synthetic_superrad_grid)
+    wi = S3.bind_superrad_triangulation(
+        S3.parse_superrad_triangulation(wi_bytes; expected_role=:wi),
+        synthetic_superrad_grid)
+    geometry = S3.SuperRadTriangulationSet(wr, wi; boundary_binding=:shared_hull)
+
+    grid_input = RateInput(q(1, 20), q(4, 5), mu, q(1, 100)^25, 1,
+                           omega_h, threshold)
+    grid_rate = production_rate(grid_input, table, synthetic_superrad_grid,
+        geometry, fit_data; w_lookup=no_lookup, seam_discrepancy=nothing)
+    @test grid_rate.status == :finite
+    @test grid_rate.source == :superrad_grid
+    @test grid_rate.w_eV > 0
+
+    low_grid, low_nodes = synthetic_grid(BR[q(1, 50), q(1, 25)],
+                                         BR[q(3, 5), q(4, 5)])
+    low_table, _ = synthetic_table(low_grid, low_nodes)
+    low_input = RateInput(q(3, 100), q(4, 5), mu, q(1, 100)^25, 2,
+                          omega_h, threshold)
+    low_rate = production_rate(low_input, low_table, synthetic_superrad_grid,
+        geometry, fit_data; w_lookup=no_lookup,
+        seam_discrepancy=field(Nemo.QQ(q(1, 1000))))
+    @test low_rate.status == :finite
+    @test low_rate.source == :low_table
+    @test low_rate.omega_r_eV > 0
+end
+
 @testset "CYAX-0252 step 3 synthetic table-to-rate success path" begin
     grid, node_list = synthetic_grid(BR[q(1, 50), q(1, 25)], BR[q(3, 5), q(4, 5)])
     table, calls = synthetic_table(grid, node_list)
@@ -940,6 +1231,36 @@ end
     @test_throws KernelFailure S3._continued_fraction_coefficients(
         R(q(1, 100)), R(q(1, 2)), R(1), Cfield(R(q(9, 100)), R(q(1, 10)^20));
         sqrt_fn=wrong_branch)
+
+    field = Nemo.ArbField(128)
+    complex_field = Nemo.AcbField(128)
+    unit_coefficients = (A=n -> zero(complex_field),
+                         B=n -> one(complex_field),
+                         C=n -> one(complex_field),
+                         b0=one(complex_field))
+    unit_evaluation = S3.FractionEvaluation(one(complex_field),
+        zero(complex_field), one(complex_field), unit_coefficients)
+    log_branch_error = try
+        S3._evaluate_forward(unit_evaluation, 1;
+            log_fn=z -> log(z) + complex_field(0, 7))
+        nothing
+    catch err
+        err
+    end
+    @test log_branch_error isa KernelFailure
+    @test log_branch_error.category == :DOMAIN_REJECTED
+    @test log_branch_error.operation == :forward_log_branch
+
+    nonfinite_log_error = try
+        S3._evaluate_forward(unit_evaluation, 1;
+            log_fn=z -> complex_field(field(Inf), field(0)))
+        nothing
+    catch err
+        err
+    end
+    @test nonfinite_log_error isa KernelFailure
+    @test nonfinite_log_error.category == :NONFINITE
+    @test nonfinite_log_error.operation == :forward_log_branch
 end
 
 @testset "CYAX-0252 step 3 safeguarded Newton controls" begin
@@ -1082,7 +1403,8 @@ end
 @testset "CYAX-0252 step 3 hash-bound SuperRad resource adapters" begin
     fits = SuperRadFits(zeros(3, 4), zeros(4, 3), zeros(4, 3))
     fits_bytes = test_npz_archive((amat1=fits.amat1, bmat1=fits.bmat1,
-                                  cmat1=fits.cmat1))
+                                  cmat1=fits.cmat1, amat2=zeros(3, 4),
+                                  bmat2=zeros(3, 11), cmat2=zeros(11)))
     fits_sha = bytes2hex(SHA.sha256(fits_bytes))
     n = prod(S3.SUPERRAD_GRID_SHAPE)
     y = reshape(Float64.(1:n), S3.SUPERRAD_GRID_SHAPE)
@@ -1103,6 +1425,8 @@ end
             fits_path, grid_path; fits_sha256=fits_sha, grid_sha256=grid_sha)
         @test frozen_preflight.fits.source_sha256 == fits_sha
         @test frozen_preflight.grid.source_sha256 == grid_sha
+        @test frozen_preflight.duplicate_points.count == 0
+        @test size(frozen_preflight.duplicate_points.rows) == (0, 2)
         @test Set(keys(frozen_preflight.grid.members)) ==
               Set(("y", "a", "alpha", "wr", "wi"))
         @test all(member -> member.shape == (320, 320) &&
@@ -1116,16 +1440,35 @@ end
             expected_members=Dict(
                 "amat1" => (shape=(3, 4), descriptor="<f8"),
                 "bmat1" => (shape=(4, 3), descriptor="<f8"),
-                "cmat1" => (shape=(4, 3), descriptor="<f8")))
+                "cmat1" => (shape=(4, 3), descriptor="<f8"),
+                "amat2" => (shape=(3, 4), descriptor="<f8"),
+                "bmat2" => (shape=(3, 11), descriptor="<f8"),
+                "cmat2" => (shape=(11,), descriptor="<f8")))
         @test fits_preflight.source_sha256 == fits_sha
         @test fits_preflight.members["amat1"] ==
               (shape=(3, 4), descriptor="<f8", fortran_order=false)
+        @test fits_preflight.members["amat2"].shape == (3, 4)
+        @test fits_preflight.members["bmat2"].shape == (3, 11)
+        @test fits_preflight.members["cmat2"].shape == (11,)
         @test !hasproperty(fits_preflight, :arrays)
         @test_throws Step3Error S3.preflight_superrad_npz(fits_path;
             expected_sha256=fits_sha,
             expected_members=Dict("amat1" => (shape=(4, 3), descriptor="<f8"),
                                   "bmat1" => (shape=(4, 3), descriptor="<f8"),
                                   "cmat1" => (shape=(4, 3), descriptor="<f8")))
+
+        duplicate_y = copy(y)
+        duplicate_y[2] = duplicate_y[1]
+        duplicate_grid_path = joinpath(directory, "duplicate-coordinate-grid.synthetic.npz")
+        duplicate_grid_bytes = test_npz_archive((y=duplicate_y, a=spin, alpha=alpha,
+                                                 wr=wr, wi=wi))
+        write(duplicate_grid_path, duplicate_grid_bytes)
+        duplicate_grid_sha = bytes2hex(SHA.sha256(duplicate_grid_bytes))
+        duplicate_grid_preflight = S3.preflight_superrad_archives(
+            fits_path, duplicate_grid_path; fits_sha256=fits_sha,
+            grid_sha256=duplicate_grid_sha)
+        @test duplicate_grid_preflight.duplicate_points.count == 1
+        @test duplicate_grid_preflight.duplicate_points.rows == Int64[321 1]
 
         duplicate_bytes = test_npz_archive([
             "same" => zeros(1), "same" => ones(1)])
@@ -1400,38 +1743,83 @@ end
     manifest = S3.superrad_validation_manifest(collision_guard=coordinates -> true)
     guard_record = test_superrad_guard_record(manifest)
     grid = S3.SuperRadGridData(Float64[], Float64[], Float64[], Float64[],
-                               "synthetic-grid", "synthetic-order", (0, 0))
-    output = (y=1.0, L=0.5, O=0.25, omega_r_eV=0.2, w_eV=0.1,
-              fit_real_eV=0.03, fit_imaginary_eV=0.01, fit_valid=true,
-              branch=:fit, status=:FINITE, saturation_strip=false,
-              non_superradiant=false, domain_status=:inside)
-
+                               "synthetic-grid",
+                               S3._ordered_superrad_grid_sha256(Float64[], Float64[],
+                                                               Float64[], Float64[]),
+                               (320, 320))
     function callbacks(reference_evaluator)
-        counts = (preflight=Ref(0), factory=Ref(0), identity=Ref(0), geometry=Ref(0))
+        counts = (preflight=Ref(0), factory=Ref(0), identity=Ref(0),
+                  geometry=Ref(0), fail_geometry=Ref(false))
+        stages = NamedTuple[]
         reference_session_factory = () -> begin
             counts.factory[] += 1
-            (instance=:stub_reference, evaluator=reference_evaluator)
+            (instance=:stub_reference, forced_fit_instance=:stub_forced_fit,
+             evaluator=reference_evaluator)
         end
         preflight = () -> (counts.preflight[] += 1)
         reference_instance_check = instance -> instance === :stub_reference
         runtime_identity = () -> begin
             counts.identity[] += 1
-            (adapter=:synthetic_stub,)
+            (superrad_version="0.3.0", source_sha256=repeat("a", 64),
+             package_manifest_sha256=repeat("b", 64),
+             resource_manifest_sha256=repeat("c", 64),
+             python_version="synthetic", numpy_version="synthetic",
+             scipy_version="1.18.0", qhull_version="synthetic",
+             qhull_identity=(classification="INFERENCE", source="synthetic",
+                 version="synthetic", version_matches=(),
+                 extension_sha256=repeat("d", 64), extension_bytes=1,
+                 license_sha256=repeat("e", 64), license_bytes=1),
+             qhull_options=(state="NOT_READ_FROM_LIVE_OBJECT",
+                 classification="INFERENCE", source="synthetic",
+                 options=("Qbb", "Qc", "Qz", "Q12", "Qt")),
+             module_paths=(superrad_package="synthetic", rel_sca_cloud="synthetic",
+                           numpy="synthetic", scipy="synthetic"),
+             runtime_files=(), runtime_manifest_sha256=repeat("f", 64),
+             scipy_source_receipt=(receipt_sha256=repeat("1", 64),
+                 sdist_sha256=repeat("2", 64), interpnd_sha256=repeat("3", 64),
+                 qhull_source_sha256=repeat("4", 64),
+                 interpnd_locators="synthetic", qhull_locators="synthetic"),
+             launcher_identity=(wheel_sha256=repeat("5", 64),
+                 package_root="synthetic", pythonpath_before_sha256=repeat("6", 64),
+                 pythonpath_after_sha256=repeat("7", 64),
+                 pythonpath_prepend="synthetic"))
         end
         prepare_geometry = function (instance, geometry_grid, identity;
                                      boundary_binding, boundary_evidence,
-                                     boundary_interpolators=nothing)
+                                     boundary_interpolators=nothing,
+                                     record_stage)
             counts.geometry[] += 1
             @test instance === :stub_reference
             @test geometry_grid === grid
-            @test identity.adapter === :synthetic_stub
+            @test identity.superrad_version == "0.3.0"
             @test boundary_binding === :shared_hull
             @test boundary_evidence == "synthetic boundary fixture"
             @test isnothing(boundary_interpolators)
-            return (triangulations=:stub_triangulations,)
+            record_stage(:synthetic_inventory,
+                         (role="wr", inventory_sha256=repeat("a", 64)))
+            counts.fail_geometry[] && error("synthetic geometry failure")
+            geometry_identity = (content_sha256=repeat("a", 64),
+                point_count=4, simplex_count=2, inventory_sha256=repeat("b", 64),
+                qhull_object_inventory_sha256=repeat("c", 64),
+                coplanar_count=0, duplicate_point_count=0,
+                nonincident_point_count=0, ledger_sha256=repeat("d", 64),
+                code_sha256=repeat("d", 64))
+            return (triangulations=:stub_triangulations,
+                    boundary=(binding=:shared_hull,),
+                    identities=Dict(:wr => geometry_identity))
         end
-        return (; counts, reference_session_factory, preflight,
-                reference_instance_check, runtime_identity, prepare_geometry)
+        reference_instance_check = session -> session.instance === :stub_reference &&
+                                              session.forced_fit_instance === :stub_forced_fit
+        stage_writer = (record, bytes) -> begin
+            @test bytes isa Vector{UInt8}
+            @test bytes2hex(SHA.sha256(S3._canonical_json_bytes(
+                Base.structdiff(record, (record_sha256=record.record_sha256,))))) ==
+                  record.record_sha256
+            push!(stages, record)
+        end
+        return (; counts, stages, reference_session_factory, preflight,
+                reference_instance_check, runtime_identity, prepare_geometry,
+                stage_writer)
     end
 
     function run_driver(driver, run_manifest=manifest, run_guard=guard_record;
@@ -1443,34 +1831,57 @@ end
             runtime_identity=driver.runtime_identity,
             prepare_geometry=driver.prepare_geometry,
             boundary_binding=:shared_hull,
-            boundary_evidence="synthetic boundary fixture")
+            boundary_evidence="synthetic boundary fixture",
+            stage_writer=driver.stage_writer)
     end
 
-    success_driver = callbacks(coordinate -> output)
-    success = run_driver(success_driver)
+    success_driver = callbacks(s1_test_output)
+    success = run_driver(success_driver; julia_evaluator=
+        ((coordinate, geometry_grid, triangulations) -> s1_test_output(coordinate)))
     @test success.point_count == 22
     @test length(success.comparisons) == 22
     @test success.failure_count == 0
+    @test success.status == :COMPLETE
     @test all(isempty(record.failures) for record in success.comparisons)
     @test success_driver.counts.preflight[] == 1
     @test success_driver.counts.factory[] == 1
     @test success_driver.counts.identity[] == 1
     @test success_driver.counts.geometry[] == 1
+    stage_names = String[record.stage for record in success_driver.stages]
+    @test findfirst(==("runtime_identity"), stage_names) <
+          findfirst(==("reference_factory"), stage_names)
+    @test "synthetic_inventory" in stage_names
+    @test all(success_driver.stages[index].predecessor_sha256 ==
+              success_driver.stages[index - 1].record_sha256
+              for index in 2:length(success_driver.stages))
+
+    geometry_failure_driver = callbacks(s1_test_output)
+    geometry_failure_driver.counts.fail_geometry[] = true
+    geometry_failure = run_driver(geometry_failure_driver)
+    @test geometry_failure.status == :FAILED
+    @test geometry_failure.failed_stage == "geometry"
+    @test any(record -> record.stage == "synthetic_inventory",
+              geometry_failure.stage_records)
+    @test last(geometry_failure.stage_records).status == "FAILED"
 
     failing_coordinate = manifest.coordinates[6]
     exception_driver = callbacks(coordinate -> begin
         coordinate.id == failing_coordinate.id && error("stub reference failure")
-        output
+        s1_test_output(coordinate)
     end)
-    exception_result = run_driver(exception_driver)
+    exception_result = run_driver(exception_driver; julia_evaluator=
+        ((coordinate, geometry_grid, triangulations) -> s1_test_output(coordinate)))
     @test length(exception_result.comparisons) == 22
     @test exception_result.failure_count == 1
     @test only(exception_result.comparisons[6].failures).category == :REFERENCE_UNAVAILABLE
 
     mismatch_driver = callbacks(coordinate ->
         coordinate.id == first(manifest.coordinates).id ?
-            merge(output, (omega_r_eV=0.201,)) : output)
-    mismatch_result = run_driver(mismatch_driver)
+            merge(s1_test_output(coordinate),
+                  (fit_real_eV=s1_test_output(coordinate).fit_real_eV + 0.001,)) :
+            s1_test_output(coordinate))
+    mismatch_result = run_driver(mismatch_driver; julia_evaluator=
+        ((coordinate, geometry_grid, triangulations) -> s1_test_output(coordinate)))
     @test length(mismatch_result.comparisons) == 22
     @test mismatch_result.failure_count == 1
     @test only(mismatch_result.comparisons[1].failures).category == :VALUE_MISMATCH
@@ -1483,14 +1894,18 @@ end
                                                  Float64(sqrt(1.0 / 2.0)))
     altered_manifest = merge(manifest, (coordinates=altered_coordinates,
         bytes=altered_bytes, sha256=bytes2hex(SHA.sha256(altered_bytes))))
-    guard_driver = callbacks(coordinate -> output)
-    @test_throws Step3Error run_driver(
+    guard_driver = callbacks(s1_test_output)
+    guard_failure = run_driver(
         guard_driver, manifest, merge(guard_record, (status="COLLISION",)))
+    @test guard_failure.status == :FAILED
+    @test guard_failure.failed_stage == "preentry_guard"
     @test guard_driver.counts.factory[] == 0
     @test guard_driver.counts.preflight[] == 0
 
     manifest_driver = callbacks(coordinate -> output)
-    @test_throws Step3Error run_driver(manifest_driver, altered_manifest, guard_record)
+    manifest_failure = run_driver(manifest_driver, altered_manifest, guard_record)
+    @test manifest_failure.status == :FAILED
+    @test manifest_failure.failed_stage == "manifest"
     @test manifest_driver.counts.factory[] == 0
     @test manifest_driver.counts.preflight[] == 0
 end
@@ -1561,7 +1976,9 @@ end
     @test S3.interpolate_superrad_grid(grid, triangulations, 0.0, 0.0).wr == 0.0
     @test isnan(S3.interpolate_superrad_grid(grid, triangulations, -1e-12, 0.5).wr)
     @test isfinite(S3.interpolate_superrad_grid(
-        grid, triangulations, -eps(Float64) / 2, 0.5).wr)
+        grid, triangulations, -S3.SUPERRAD_FIND_SIMPLEX_TOLERANCE / 2, 0.5).wr)
+    @test isnan(S3.interpolate_superrad_grid(
+        grid, triangulations, -2 * S3.SUPERRAD_FIND_SIMPLEX_TOLERANCE, 0.5).wr)
     test_spin = 0.7
     test_map = superrad_y(0.05, test_spin)
     test_alpha = 0.05 + 0.5 * (test_map.L - 0.05)
@@ -1591,9 +2008,9 @@ end
     # face must be found through the valid neighboring row using the broad
     # opposite-face tolerance, while an unusable seed must fall back to source
     # row order. The unreferenced point at the center exercises that fallback.
-    invalid_points = Float64[0 0; 1 0; 1 1; 0 1; 0 0.5]
+    invalid_points = Float64[0 0; 1 0; 0 1; 1 1; 0.5 0.5]
     invalid_bytes = S3.encode_superrad_triangulation(
-        :wr, invalid_points, Int64[0 3 4; 0 2 3])
+        :wr, invalid_points, Int64[0 3 4; 0 1 3])
     invalid = S3.parse_superrad_triangulation(invalid_bytes; expected_role=:wr)
     @test invalid.zero_area_simplices == [1]
     @test invalid.invalid_transform_simplices == [1]
@@ -1609,9 +2026,16 @@ end
     @test_throws Step3Error S3.verify_superrad_reference_inventory(invalid,
         S3.SuperRadReferenceInventory(:wr, Int64[], Int64[], invalid.simplices,
             zeros(Int64, 0, 3), inventory_metadata))
-    invalid_location = S3._locate_superrad_simplex(invalid, -50eps(Float64), 0.5)
+    broad_probe = 0.5 * S3.SUPERRAD_BROAD_SIMPLEX_TOLERANCE
+    invalid_location = S3._locate_superrad_simplex(
+        invalid, 0.5 - broad_probe / 2, 0.5 + broad_probe / 2)
     @test invalid_location !== nothing
     @test invalid_location.simplex == 2
+    @test invalid_location.weights[2] < -S3.SUPERRAD_FIND_SIMPLEX_TOLERANCE
+    @test invalid_location.weights[2] >= -S3.SUPERRAD_BROAD_SIMPLEX_TOLERANCE
+    @test S3._locate_superrad_simplex(
+        invalid, 0.5 - 1.5 * broad_probe,
+        0.5 + 1.5 * broad_probe) === nothing
     @test S3._locate_superrad_simplex(invalid, -1e-12, 0.5) === nothing
 
     orphan_points = Float64[points; 0.5 0.5]

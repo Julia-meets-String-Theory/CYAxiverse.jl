@@ -126,7 +126,13 @@ _kmul(left, right) = _point_round(left * right)
 _kdiv(left, right) = _point_round(left / right)
 _kpow(value, exponent) = _point_round(value^exponent)
 _ksqrt(function_, value) = _point_round(function_(value))
-_klog(function_, value) = _point_round(function_(value))
+function _klog(function_, value, operation::Symbol=:log_branch)
+    observed = function_(value)
+    Nemo.isfinite(observed) ||
+        _kernel_fail(:NONFINITE, operation,
+                     "logarithm callback returned a nonfinite value")
+    return _point_round(observed)
+end
 _kabs(value) = _point_round(abs(value))
 _katan(value) = _point_round(atan(value))
 
@@ -327,7 +333,7 @@ function _evaluate_forward(evaluation::FractionEvaluation, depth::Integer;
     Nemo.is_positive(real(qf)) ||
         _kernel_fail(:DOMAIN_REJECTED, :forward_log_branch,
                      "Q_f must have a certified positive real part")
-    ff = _klog(log_fn, qf)
+    ff = _klog(log_fn, qf, :forward_log_branch)
     _require_kernel_finite(ff, :forward_log_branch, "F_f")
     pi_half = _kmul(2, _katan(parent(real(qf))(1)))
     Nemo.is_positive(_ksub(pi_half, _kabs(imag(ff)))) ||
@@ -684,7 +690,7 @@ function build_production_r_table(node_list::FrozenNodeList, grid::GridSpec;
                                   builder_identity::AbstractString,
                                   kernel_config_identity::AbstractString,
                                   mass_for_node::Function=node -> PREREGISTERED_NODE_MASS_MSUN,
-                                  mu_for_node::Function,
+                                  mu_for_node::Union{Nothing,Function}=nothing,
                                   threshold_for_node::Union{Nothing,Function}=nothing,
                                   comparison_bits::Integer=402,
                                   kernel_options::NamedTuple=NamedTuple())
