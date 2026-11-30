@@ -19,7 +19,24 @@ const SUPERRAD_FITS_SHA256 = "ec64b6fbdeb13abee2dff73833dc06bfea8a6338b37d51aa02
 const SUPERRAD_SOURCE_SHA256 = "72804b94fcf0b5419977e04d3b19e19393f3806c52741a22553e7db4722ccdd9"
 const SUPERRAD_PACKAGE_MANIFEST_SHA256 = "005f084eb07858fc45f27066c0d0ee4b3e42744fc4d50fdc38b8d6bcdcb7de52"
 const SUPERRAD_RESOURCE_MANIFEST_SHA256 = "7d79302367a0bd0d40def46414da1b3872533746a327feb6620cfaee17d35981"
+const SUPERRAD_M2_RESOURCE_SHA256 = "bae7b0085588b1e3301c3d4a9bbd10963ffb986b56a7d94ee0454d264d8191c6"
+const SUPERRAD_FREQSHIFT_RESOURCE_SHA256 = "d9bf8934546c4cf33f18574e6554f1e4e0bc08085f12de5b1ce93e3553dd9c26"
+const SUPERRAD_SATURATION_RESOURCE_SHA256 = "93e86d4cca36dc451f4947c3a13f9ade7439858578220589c79586dec072d2e2"
+const SUPERRAD_SCIPY_VERSION = "1.18.0"
+const SUPERRAD_PUBLIC_SAMPLE_SHA256 = "d2e2f88abcdbd6a545f4c20d071df844b253fefbadcd20bd601734bacbdf1318"
+const SUPERRAD_PUBLIC_SAMPLE_ROW_COUNT = 1838
+const SUPERRAD_FROZEN_REFERENCE_COUNT = 177
+const SUPERRAD_NAMED_EXCLUSION_COUNT = 7
+const SUPERRAD_RUNTIME_FILE_SHA256 = (
+    "rel_sca_cloud.py" => SUPERRAD_SOURCE_SHA256,
+    "data/m1_sc_mds.npz" => SUPERRAD_GRID_SHA256,
+    "data/sc_fits.npz" => SUPERRAD_FITS_SHA256,
+    "data/m2_sc_mds.npz" => SUPERRAD_M2_RESOURCE_SHA256,
+    "data/scalar_freqshift_m1_interp.npz" => SUPERRAD_FREQSHIFT_RESOURCE_SHA256,
+    "data/sc_sat_gw.npz" => SUPERRAD_SATURATION_RESOURCE_SHA256)
 const SUPERRAD_GRID_SHAPE = (320, 320)
+const SUPERRAD_ILL_CONDITIONED_RCOND = 1000 * eps(Float64)
+const SUPERRAD_BROAD_SIMPLEX_TOLERANCE = 100 * eps(Float64)
 
 struct SuperRadFitData
     fits::SuperRadFits
@@ -147,18 +164,118 @@ struct SuperRadTriangulation
     first_incident::Vector{Int64}
     origins::Matrix{Float64}
     inverse_transforms::Array{Float64,3}
+    valid_transform_mask::BitVector
+    zero_area_simplices::Vector{Int64}
+    ill_conditioned_simplices::Vector{Int64}
+    invalid_transform_simplices::Vector{Int64}
+    nonincident_points::Vector{Int64}
     ordinate_indices::Vector{Int64} # one-based indices in C-order grid arrays
     content_sha256::String
     compressed_sha256::String
     derived_state_sha256::String
 end
 
+struct SuperRadReferenceInventory
+    role::Symbol
+    nan_transform_simplices::Vector{Int64} # one-based source simplex rows
+    nonincident_points::Vector{Int64} # one-based source point rows
+    simplex_vertices::Matrix{UInt64} # zero-based source simplex order
+    coplanar_rows::Matrix{Int64} # raw SciPy point/facet/nearest-vertex indices
+    metadata::NamedTuple
+end
+
+function SuperRadReferenceInventory(role::Symbol, nan_transform_simplices,
+                                    nonincident_points, simplex_vertices,
+                                    coplanar_rows, metadata::NamedTuple)
+    required = (:source_sha256, :python_version, :numpy_version,
+                :scipy_version, :qhull_version, :qhull_options)
+    all(key -> haskey(metadata, key) && !isempty(string(getproperty(metadata, key))),
+        required) ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "inventory needs source, environment and Qhull identity"))
+    occursin(r"^[0-9a-f]{64}$", string(metadata.source_sha256)) ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "inventory source identity must be SHA-256"))
+    nan_rows = Int64.(collect(nan_transform_simplices))
+    nonincident = Int64.(collect(nonincident_points))
+    issorted(nan_rows) && allunique(nan_rows) && all(>(0), nan_rows) ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "NaN-transform simplex indices must be ordered one-based rows"))
+    issorted(nonincident) && allunique(nonincident) && all(>(0), nonincident) ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "nonincident point indices must be ordered one-based rows"))
+    vertices = Matrix{UInt64}(simplex_vertices)
+    size(vertices, 2) == 3 ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "inventory simplex incidence must have three vertices"))
+    rows = Matrix{Int64}(coplanar_rows)
+    size(rows, 2) == 3 ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "coplanar inventory rows must have point/facet/nearest-vertex columns"))
+    return SuperRadReferenceInventory(role, nan_rows, nonincident, vertices,
+                                      rows, metadata)
+end
+
+function verify_superrad_reference_inventory(data::SuperRadTriangulation,
+                                             inventory::SuperRadReferenceInventory)
+    inventory.role === data.role ||
+        throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                         "reference inventory role differs from the triangulation"))
+    inventory.simplex_vertices == data.simplices ||
+        throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
+                         "reference and Julia simplex vertex incidence differs"))
+    inventory.nan_transform_simplices == data.invalid_transform_simplices ||
+        throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
+                         "reference NaN-transform rows differ from Julia invalid transforms"))
+    inventory.nonincident_points == data.nonincident_points ||
+        throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
+                         "reference and Julia nonincident point sets differ"))
+    npoints, nsimplices = size(data.points, 1), size(data.simplices, 1)
+    for row in axes(inventory.coplanar_rows, 1)
+        point, facet, nearest = inventory.coplanar_rows[row, :]
+        (0 <= point < npoints && 0 <= facet < nsimplices &&
+         0 <= nearest < npoints) ||
+            throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                             "coplanar row index is outside the source point/simplex arrays"))
+    end
+    io = IOBuffer()
+    print(io, "cyax252-superrad-reference-inventory-v1\n", data.role, '\n')
+    for key in keys(inventory.metadata)
+        print(io, key, '=', getproperty(inventory.metadata, key), '\n')
+    end
+    for (label, values) in (("nan", inventory.nan_transform_simplices),
+                            ("nonincident", inventory.nonincident_points),
+                            ("vertices", inventory.simplex_vertices),
+                            ("coplanar", inventory.coplanar_rows))
+        print(io, label, ':', size(values), '\n')
+        write(io, reinterpret(UInt8, vec(values)))
+    end
+    return bytes2hex(SHA.sha256(take!(io)))
+end
+
+function superrad_triangulation_inventory(data::SuperRadTriangulation)
+    return (role=data.role,
+            nan_transform_simplices=copy(data.invalid_transform_simplices),
+            zero_area_simplices=copy(data.zero_area_simplices),
+            ill_conditioned_simplices=copy(data.ill_conditioned_simplices),
+            invalid_transform_simplices=copy(data.invalid_transform_simplices),
+            nonincident_points=copy(data.nonincident_points),
+            coplanar_count=0,
+            coplanar_rows=zeros(Int64, 0, 3),
+            transforms_persisted=false)
+end
+
 function _triangulation_derived_sha256(neighbors, first_incident, origins,
-                                       inverse_transforms, ordinate_indices)
+                                       inverse_transforms, valid_transform_mask,
+                                       zero_area_simplices, ill_conditioned_simplices,
+                                       invalid_transform_simplices, nonincident_points,
+                                       ordinate_indices)
     io = IOBuffer()
     print(io, "cyax252-superrad-triangulation-derived-v1\n")
     for array in (neighbors, first_incident, origins, inverse_transforms,
-                  ordinate_indices)
+                  valid_transform_mask, zero_area_simplices,
+                  ill_conditioned_simplices, invalid_transform_simplices,
+                  nonincident_points, ordinate_indices)
         print(io, size(array), '\n')
         write(io, reinterpret(UInt8, vec(array)))
     end
@@ -184,6 +301,11 @@ function _build_superrad_triangulation(role::Symbol, points::Matrix{Float64},
     first_incident = zeros(Int64, npoints)
     origins = Matrix{Float64}(undef, nsimplices, 2)
     inverse_transforms = Array{Float64,3}(undef, 2, 2, nsimplices)
+    fill!(inverse_transforms, NaN)
+    valid_transform_mask = falses(nsimplices)
+    zero_area_simplices = Int64[]
+    ill_conditioned_simplices = Int64[]
+    invalid_transform_simplices = Int64[]
     edge_owner = Dict{Tuple{UInt64,UInt64},Tuple{Int64,Int64}}()
     simplex_keys = Set{NTuple{3,UInt64}}()
 
@@ -200,18 +322,41 @@ function _build_superrad_triangulation(role::Symbol, points::Matrix{Float64},
 
         p1, p2, p3 = Int(i1) + 1, Int(i2) + 1, Int(i3) + 1
         x1, y1 = points[p1, 1], points[p1, 2]
-        dx2, dy2 = points[p2, 1] - x1, points[p2, 2] - y1
-        dx3, dy3 = points[p3, 1] - x1, points[p3, 2] - y1
-        determinant = dx2 * dy3 - dx3 * dy2
-        isfinite(determinant) && !iszero(determinant) ||
-            throw(Step3Error(:INVALID_TRIANGULATION, "simplex is collinear or numerically invalid"))
-        origins[triangle, 1], origins[triangle, 2] = x1, y1
-        inverse_transforms[1, 1, triangle] = dy3 / determinant
-        inverse_transforms[1, 2, triangle] = -dx3 / determinant
-        inverse_transforms[2, 1, triangle] = -dy2 / determinant
-        inverse_transforms[2, 2, triangle] = dx2 / determinant
-        all(isfinite, view(inverse_transforms, :, :, triangle)) ||
-            throw(Step3Error(:INVALID_TRIANGULATION, "simplex transform is nonfinite"))
+        x2, y2 = points[p2, 1], points[p2, 2]
+        x3, y3 = points[p3, 1], points[p3, 2]
+        dx1, dy1 = x1 - x3, y1 - y3
+        dx2, dy2 = x2 - x3, y2 - y3
+        determinant = dx1 * dy2 - dx2 * dy1
+        origins[triangle, 1], origins[triangle, 2] = x3, y3
+        if !isfinite(determinant)
+            push!(invalid_transform_simplices, triangle)
+        elseif iszero(determinant)
+            push!(zero_area_simplices, triangle)
+            push!(invalid_transform_simplices, triangle)
+        else
+            inverse = (dy2 / determinant, -dx2 / determinant,
+                       -dy1 / determinant, dx1 / determinant)
+            if all(isfinite, inverse)
+                matrix_norm = max(abs(dx1) + abs(dx2), abs(dy1) + abs(dy2))
+                inverse_norm = max(abs(inverse[1]) + abs(inverse[2]),
+                                   abs(inverse[3]) + abs(inverse[4]))
+                reciprocal_condition = inv(matrix_norm * inverse_norm)
+                if isfinite(reciprocal_condition) &&
+                   reciprocal_condition >= SUPERRAD_ILL_CONDITIONED_RCOND
+                    inverse_transforms[1, 1, triangle] = inverse[1]
+                    inverse_transforms[1, 2, triangle] = inverse[2]
+                    inverse_transforms[2, 1, triangle] = inverse[3]
+                    inverse_transforms[2, 2, triangle] = inverse[4]
+                    valid_transform_mask[triangle] = true
+                else
+                    push!(ill_conditioned_simplices, triangle)
+                    push!(invalid_transform_simplices, triangle)
+                end
+            else
+                push!(ill_conditioned_simplices, triangle)
+                push!(invalid_transform_simplices, triangle)
+            end
+        end
 
         for (vertex, point_index) in enumerate((i1, i2, i3))
             first_incident[Int(point_index) + 1] == 0 &&
@@ -232,10 +377,16 @@ function _build_superrad_triangulation(role::Symbol, points::Matrix{Float64},
         end
     end
 
-    state_sha256 = _triangulation_derived_sha256(neighbors, first_incident, origins,
-                                                 inverse_transforms, ordinate_indices)
+    nonincident_points = Int64.(findall(iszero, first_incident))
+    state_sha256 = _triangulation_derived_sha256(
+        neighbors, first_incident, origins, inverse_transforms,
+        valid_transform_mask, zero_area_simplices, ill_conditioned_simplices,
+        invalid_transform_simplices, nonincident_points, ordinate_indices)
     return SuperRadTriangulation(role, points, simplices, neighbors, first_incident,
-                                 origins, inverse_transforms, ordinate_indices,
+                                 origins, inverse_transforms, valid_transform_mask,
+                                 zero_area_simplices, ill_conditioned_simplices,
+                                 invalid_transform_simplices, nonincident_points,
+                                 ordinate_indices,
                                  content_sha256, compressed_sha256, state_sha256)
 end
 
@@ -296,8 +447,11 @@ function verify_superrad_triangulation(data::SuperRadTriangulation)
     content = encode_superrad_triangulation(data.role, data.points, data.simplices)
     bytes2hex(SHA.sha256(content)) == data.content_sha256 ||
         throw(Step3Error(:SUPERRAD_DATA_MUTATED, "bound triangulation points or simplices changed"))
-    _triangulation_derived_sha256(data.neighbors, data.first_incident, data.origins,
-                                 data.inverse_transforms, data.ordinate_indices) ==
+    _triangulation_derived_sha256(
+        data.neighbors, data.first_incident, data.origins, data.inverse_transforms,
+        data.valid_transform_mask, data.zero_area_simplices,
+        data.ill_conditioned_simplices, data.invalid_transform_simplices,
+        data.nonincident_points, data.ordinate_indices) ==
         data.derived_state_sha256 ||
         throw(Step3Error(:SUPERRAD_DATA_MUTATED, "derived triangulation lookup data changed"))
     return data.content_sha256
@@ -338,9 +492,12 @@ function load_superrad_triangulation(path::AbstractString;
 end
 
 function bind_superrad_triangulation(data::SuperRadTriangulation,
-                                     grid::SuperRadGridData)
+                                     grid::SuperRadGridData;
+                                     reference_inventory::Union{Nothing,SuperRadReferenceInventory}=nothing)
     verify_superrad_grid_data(grid)
     verify_superrad_triangulation(data)
+    inventory_sha256 = isnothing(reference_inventory) ? nothing :
+        verify_superrad_reference_inventory(data, reference_inventory)
     point_lookup = Dict{Tuple{UInt64,UInt64},Int64}()
     for index in eachindex(grid.y)
         isfinite(grid.y[index]) && isfinite(grid.spin[index]) ||
@@ -363,7 +520,61 @@ function bind_superrad_triangulation(data::SuperRadTriangulation,
     bound = _build_superrad_triangulation(data.role, data.points, data.simplices,
                                           data.content_sha256, data.compressed_sha256;
                                           ordinate_indices)
+    verify_superrad_ordinate_binding(bound, grid)
+    isnothing(inventory_sha256) ||
+        verify_superrad_reference_inventory(bound, reference_inventory)
     return bound
+end
+
+"""Verify the bitwise point-to-ordinate map against a frozen C-order grid."""
+function verify_superrad_ordinate_binding(data::SuperRadTriangulation,
+                                          grid::SuperRadGridData;
+                                          verify_integrity::Bool=true)
+    if verify_integrity
+        verify_superrad_grid_data(grid)
+        verify_superrad_triangulation(data)
+    end
+    length(data.ordinate_indices) == size(data.points, 1) ||
+        throw(Step3Error(:UNBOUND_TRIANGULATION,
+                         "triangulation point-to-ordinate map is incomplete"))
+    for point in axes(data.points, 1)
+        ordinate = data.ordinate_indices[point]
+        1 <= ordinate <= length(grid.y) ||
+            throw(Step3Error(:UNBOUND_TRIANGULATION,
+                             "triangulation point maps outside the flattened grid"))
+        reinterpret(UInt64, data.points[point, 1]) ==
+            reinterpret(UInt64, grid.y[ordinate]) &&
+        reinterpret(UInt64, data.points[point, 2]) ==
+            reinterpret(UInt64, grid.spin[ordinate]) ||
+            throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                             "triangulation point-to-ordinate map differs bitwise from the grid"))
+    end
+    return data.ordinate_indices
+end
+
+"""Require the reference point rows to use the frozen grid's C-order indices."""
+function verify_superrad_ordinate_identity(data::SuperRadTriangulation)
+    expected = Int64.(1:size(data.points, 1))
+    data.ordinate_indices == expected ||
+        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                         "triangulation ordinate indices are not the C-order identity map"))
+    return true
+end
+
+"""Compare imported interpolation ordinates to Julia's flattened array bitwise."""
+function verify_superrad_ordinate_values(values::AbstractVector{Float64},
+                                         expected::AbstractVector{Float64};
+                                         role::Symbol)
+    role in (:wr, :wi, :wr_boundary, :wi_boundary) ||
+        throw(Step3Error(:INVALID_TRIANGULATION_ROLE,
+                         "unknown ordinate role"))
+    length(values) == length(expected) ||
+        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                         "reference and Julia ordinate counts differ"))
+    reinterpret(UInt64, values) == reinterpret(UInt64, expected) ||
+        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                         "reference and Julia C-order ordinate bits differ"))
+    return bytes2hex(SHA.sha256(reinterpret(UInt8, values)))
 end
 
 struct SuperRadTriangulationSet
@@ -431,17 +642,58 @@ end
 
 function _simplex_weights(data::SuperRadTriangulation, simplex::Int,
                           y::Float64, spin::Float64)
+    data.valid_transform_mask[simplex] ||
+        throw(Step3Error(:INVALID_SIMPLEX_TRANSFORM,
+                         "simplex has no usable barycentric transform"))
     dx, da = y - data.origins[simplex, 1], spin - data.origins[simplex, 2]
-    λ2 = data.inverse_transforms[1, 1, simplex] * dx +
+    λ1 = data.inverse_transforms[1, 1, simplex] * dx +
          data.inverse_transforms[1, 2, simplex] * da
-    λ3 = data.inverse_transforms[2, 1, simplex] * dx +
+    λ2 = data.inverse_transforms[2, 1, simplex] * dx +
          data.inverse_transforms[2, 2, simplex] * da
-    return (1.0 - λ2 - λ3, λ2, λ3)
+    λ3 = 1.0 - λ1 - λ2
+    return (λ1, λ2, λ3)
 end
 
 _simplex_contains(weights::NTuple{3,Float64}) =
-    all(weight -> -SUPERRAD_FIND_SIMPLEX_TOLERANCE <= weight <=
-                   1.0 + SUPERRAD_FIND_SIMPLEX_TOLERANCE, weights)
+    all(weight -> -eps(Float64) <= weight <= 1.0 + eps(Float64), weights)
+
+function _broad_shared_face_contains(weights::NTuple{3,Float64},
+                                     shared_face_opposite::Int)
+    all(index -> -SUPERRAD_BROAD_SIMPLEX_TOLERANCE <= weights[index] <=
+                 1.0 + eps(Float64), 1:3) &&
+    all(index -> index == shared_face_opposite || weights[index] >= -eps(Float64),
+        1:3)
+end
+
+function _valid_neighbor_across_invalid(data::SuperRadTriangulation,
+                                        invalid_simplex::Int,
+                                        y::Float64, spin::Float64)
+    for opposite in 1:3
+        neighbor = data.neighbors[invalid_simplex, opposite]
+        (neighbor != 0 && data.valid_transform_mask[neighbor]) || continue
+        shared_face_opposite = findfirst(==(invalid_simplex),
+                                         view(data.neighbors, neighbor, :))
+        isnothing(shared_face_opposite) && continue
+        weights = _simplex_weights(data, neighbor, y, spin)
+        _broad_shared_face_contains(weights, shared_face_opposite) &&
+            return (simplex=neighbor, weights=weights)
+    end
+    return nothing
+end
+
+function _ordered_superrad_scan(data::SuperRadTriangulation,
+                                y::Float64, spin::Float64)
+    for simplex in axes(data.simplices, 1)
+        if data.valid_transform_mask[simplex]
+            weights = _simplex_weights(data, simplex, y, spin)
+            _simplex_contains(weights) && return (simplex=simplex, weights=weights)
+        else
+            neighbor = _valid_neighbor_across_invalid(data, simplex, y, spin)
+            isnothing(neighbor) || return neighbor
+        end
+    end
+    return nothing
+end
 
 function _locate_superrad_simplex(data::SuperRadTriangulation,
                                   y::Float64, spin::Float64)
@@ -456,28 +708,26 @@ function _locate_superrad_simplex(data::SuperRadTriangulation,
         end
         if iszero(dy) && iszero(da)
             simplex = data.first_incident[point]
-            simplex != 0 &&
+            (simplex != 0 && data.valid_transform_mask[simplex]) &&
                 return (simplex=simplex, weights=_simplex_weights(data, simplex, y, spin))
         end
     end
-    nearest != 0 || return nothing
-    simplex = data.first_incident[nearest]
-    simplex != 0 || return nothing
-    for _ in 1:size(data.simplices, 1)
-        weights = _simplex_weights(data, simplex, y, spin)
-        _simplex_contains(weights) && return (simplex=simplex, weights=weights)
-        opposite = argmin(weights)
-        neighbor = data.neighbors[simplex, opposite]
-        neighbor == 0 && return nothing
-        simplex = neighbor
+    if nearest != 0
+        simplex = data.first_incident[nearest]
+        if simplex != 0 && data.valid_transform_mask[simplex]
+            for _ in 1:size(data.simplices, 1)
+                weights = _simplex_weights(data, simplex, y, spin)
+                _simplex_contains(weights) && return (simplex=simplex, weights=weights)
+                opposite = argmin(weights)
+                neighbor = data.neighbors[simplex, opposite]
+                (neighbor == 0 || !data.valid_transform_mask[neighbor]) && break
+                simplex = neighbor
+            end
+        end
     end
-    # Numerical degeneracy in a walk is rare; an ordered scan is the exact
-    # fallback and retains the source simplex order for edge ties.
-    for candidate in axes(data.simplices, 1)
-        weights = _simplex_weights(data, candidate, y, spin)
-        _simplex_contains(weights) && return (simplex=candidate, weights=weights)
-    end
-    return nothing
+    # This reproduces the reference's ordered scan when a query has no usable
+    # incident seed or the neighbor walk reaches an invalid simplex.
+    return _ordered_superrad_scan(data, y, spin)
 end
 
 function interpolate_superrad_triangulation(data::SuperRadTriangulation,
@@ -514,6 +764,8 @@ function interpolate_superrad_grid(data::SuperRadGridData,
     else
         wr_geometry, wi_geometry = triangulations.wr, triangulations.wi
     end
+    verify_superrad_ordinate_binding(wr_geometry, data; verify_integrity=false)
+    verify_superrad_ordinate_binding(wi_geometry, data; verify_integrity=false)
     wr = interpolate_superrad_triangulation(wr_geometry, data.wr, y, spin)
     wi = interpolate_superrad_triangulation(wi_geometry, data.wi, y, spin)
     return (wr=wr, wi=wi)
@@ -593,6 +845,24 @@ function load_superrad_grid(path::AbstractString;
     order_sha = _ordered_superrad_grid_sha256(y, spin, wr, wi)
     return SuperRadGridData(y, spin, wr, wi, archive.source_sha256, order_sha,
                             SUPERRAD_GRID_SHAPE)
+end
+
+"""Preflight the frozen SuperRad fit/grid archive schemas without decoding values."""
+function preflight_superrad_archives(fits_path::AbstractString,
+                                     grid_path::AbstractString;
+                                     fits_sha256::AbstractString=SUPERRAD_FITS_SHA256,
+                                     grid_sha256::AbstractString=SUPERRAD_GRID_SHA256)
+    fits_members = Dict(
+        "amat1" => (shape=(3, 4), descriptor="<f8"),
+        "bmat1" => (shape=(4, 3), descriptor="<f8"),
+        "cmat1" => (shape=(4, 3), descriptor="<f8"))
+    grid_members = Dict(key => (shape=SUPERRAD_GRID_SHAPE, descriptor="<f8")
+                        for key in ("y", "a", "alpha", "wr", "wi"))
+    fits = preflight_superrad_npz(fits_path; expected_sha256=fits_sha256,
+                                  expected_members=fits_members)
+    grid = preflight_superrad_npz(grid_path; expected_sha256=grid_sha256,
+                                  expected_members=grid_members)
+    return (fits=fits, grid=grid)
 end
 
 fit_real(alpha::Real, spin::Real, data::SuperRadFitData) =
@@ -777,6 +1047,268 @@ function superrad_validation_coordinates()
     return coordinates
 end
 
+function _superrad_identity_pair(row, label::AbstractString)
+    (row isa Vector && length(row) == 2) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " must be a two-string alpha/spin pair")))
+    alpha = _fixed_decimal_rational(row[1], string(label, " alpha"))
+    spin = _fixed_decimal_rational(row[2], string(label, " spin"))
+    return (alpha=alpha, spin=spin)
+end
+
+function _superrad_decimal_rational(value, label::AbstractString)
+    value isa AbstractString ||
+        throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                         string(label, " must be an original decimal token")))
+    text = String(value)
+    matched = match(r"^([+-]?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$",
+                    text)
+    isnothing(matched) &&
+        throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                         string(label, " is not a finite decimal token")))
+    exponent = isnothing(matched.captures[4]) ? 0 : parse(Int, matched.captures[4])
+    abs(exponent) <= 1000 ||
+        throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                         string(label, " exponent exceeds the exact parser bound")))
+    fraction = something(matched.captures[3], "")
+    numerator_value = parse(BigInt, string(matched.captures[2], fraction))
+    matched.captures[1] == "-" && (numerator_value = -numerator_value)
+    scale = exponent - length(fraction)
+    return scale >= 0 ? BigRational(numerator_value * BigInt(10)^scale) :
+                        BigRational(numerator_value, BigInt(10)^(-scale))
+end
+
+"""Verify the pinned public sample bytes and retain only original spin tokens."""
+function parse_superrad_public_sample_spins(bytes::AbstractVector{UInt8};
+        expected_sha256::AbstractString=SUPERRAD_PUBLIC_SAMPLE_SHA256,
+        expected_row_count::Integer=SUPERRAD_PUBLIC_SAMPLE_ROW_COUNT)
+    source_sha256 = bytes2hex(SHA.sha256(bytes))
+    occursin(r"^[0-9a-f]{64}$", expected_sha256) &&
+        source_sha256 == expected_sha256 ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "public sample bytes differ from the pinned source"))
+    text = String(copy(bytes))
+    isvalid(text) ||
+        throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                         "public sample source is not valid UTF-8"))
+    spins = String[]
+    for line in split(text, '\n')
+        row = strip(line)
+        (isempty(row) || startswith(row, "#")) && continue
+        fields = split(row)
+        length(fields) == 2 ||
+            throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                             "each public sample data row must contain mass and spin columns"))
+        mass = Float64(_superrad_decimal_rational(fields[1], "public sample mass"))
+        isfinite(mass) ||
+            throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                             "public sample mass is not finite in Float64"))
+        spin = String(fields[2])
+        value = Float64(_superrad_decimal_rational(spin, "public sample spin"))
+        isfinite(value) && 0 < value < 1 ||
+            throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                             "public sample spin is outside the finite physical domain"))
+        push!(spins, spin)
+    end
+    length(spins) == expected_row_count ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "public sample data-row count differs from the frozen count"))
+    return (bytes=Vector{UInt8}(bytes), source_sha256, row_count=length(spins),
+            spin_decimals=spins)
+end
+
+"""Read the frozen coordinate and named-exclusion lists from compressed identity bytes."""
+function load_superrad_collision_lists(compressed_identity::AbstractVector{UInt8};
+                                       decompress_zstd::Function)
+    compressed_identity_sha256 = bytes2hex(SHA.sha256(compressed_identity))
+    identity_bytes = decompress_zstd(compressed_identity)
+    identity_bytes isa AbstractVector{UInt8} ||
+        throw(Step3Error(:INVALID_IDENTITY,
+                         "selection identity decompressor must return bytes"))
+    identity_sha256 = bytes2hex(SHA.sha256(identity_bytes))
+    identity_sha256 == FROZEN_IDENTITY_SHA256 ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "decompressed selection identity differs from its frozen digest"))
+    document = _json_object(parse_step3_json(identity_bytes), "selection identity")
+    required = ("nodes", "held_out", "blind", "excluded_named")
+    all(key -> haskey(document, key), required) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "selection identity omits a frozen collision-guard list"))
+
+    node_list = load_frozen_nodes_json(identity_bytes;
+        source_path="compressed frozen selection identity",
+        expected_content_sha256=FROZEN_IDENTITY_SHA256,
+        expected_projection_sha256=FROZEN_NODE_PROJECTION_SHA256)
+    length(node_list.nodes) == 77 ||
+        throw(Step3Error(:NODE_COUNT_MISMATCH,
+                         "frozen selection node count must be 77"))
+
+    held_raw = document["held_out"]
+    held_raw isa Vector && length(held_raw) == 60 ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "frozen held-out list must contain exactly 60 coordinates"))
+    held = [_superrad_identity_pair(row, "held-out coordinate") for row in held_raw]
+    allunique([(point.alpha, point.spin) for point in held]) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "frozen held-out coordinates must be unique"))
+
+    blind = _superrad_identity_pair(document["blind"], "blind coordinate")
+
+    exclusions_raw = document["excluded_named"]
+    exclusions_raw isa Vector && length(exclusions_raw) == SUPERRAD_NAMED_EXCLUSION_COUNT ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "frozen named-exclusion list must contain exactly seven rows"))
+    exclusions = NamedTuple[]
+    for row in exclusions_raw
+        (row isa Vector && length(row) == 3) ||
+            throw(Step3Error(:INVALID_JSON_SCHEMA,
+                             "each named exclusion must contain ID, alpha and spin"))
+        name = _json_string_value(row[1], "named exclusion ID")
+        point = _superrad_identity_pair(row[2:3], "named exclusion")
+        push!(exclusions, (name=name, alpha=point.alpha, spin=point.spin))
+    end
+    allunique(getproperty.(exclusions, :name)) &&
+        allunique([(point.alpha, point.spin) for point in exclusions]) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "named exclusion IDs and coordinate pairs must be unique"))
+
+    coordinates = Set{Tuple{BigRational,BigRational}}()
+    for point in node_list.nodes
+        push!(coordinates, (point.alpha, point.spin))
+    end
+    for point in held
+        push!(coordinates, (point.alpha, point.spin))
+    end
+    push!(coordinates, (blind.alpha, blind.spin))
+
+    seam_alpha = BigRational[BigInt(n)//BigInt(1000) for n in (50, 60, 70)]
+    seam_spin = BigRational[BigInt(n)//BigInt(100) for n in (63, 69, 75, 81, 87, 93)]
+    for alpha in seam_alpha, spin in seam_spin
+        push!(coordinates, (alpha, spin))
+    end
+    grid_alpha = BigRational[BigInt(n)//BigInt(1000) for n in (50, 60, 70, 80, 90, 100)]
+    for alpha in grid_alpha, spin in FROZEN_SPIN_AXIS
+        push!(coordinates, (alpha, spin))
+    end
+    length(coordinates) == SUPERRAD_FROZEN_REFERENCE_COUNT ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "frozen collision-coordinate union must contain exactly 177 pairs"))
+    return (; identity_sha256, compressed_identity_sha256,
+            reference_coordinates=sort!(collect(coordinates)),
+            named_exclusions=exclusions,
+            reference_count=length(coordinates),
+            exclusion_count=length(exclusions))
+end
+
+function _superrad_float_pair_bits(alpha, spin)
+    alpha64, spin64 = Float64(alpha), Float64(spin)
+    all(isfinite, (alpha64, spin64)) && alpha64 > 0 && 0 < spin64 < 1 ||
+        throw(Step3Error(:INVALID_COMPARISON_COORDINATE,
+                         "collision guard coordinate is outside its finite domain"))
+    return (reinterpret(UInt64, alpha64), reinterpret(UInt64, spin64))
+end
+
+"""Fail closed unless a synthetic batch misses frozen, excluded and public spins."""
+function verify_superrad_collision_guard(batch::AbstractVector,
+                                         frozen_lists::NamedTuple,
+                                         public_sample::NamedTuple;
+                                         expected_public_sample_sha256::AbstractString=SUPERRAD_PUBLIC_SAMPLE_SHA256,
+                                         expected_public_row_count::Integer=SUPERRAD_PUBLIC_SAMPLE_ROW_COUNT)
+    frozen_lists.reference_count == SUPERRAD_FROZEN_REFERENCE_COUNT &&
+        length(frozen_lists.reference_coordinates) == SUPERRAD_FROZEN_REFERENCE_COUNT ||
+        throw(Step3Error(:INVALID_COLLISION_GUARD,
+                         "collision guard requires all 177 frozen coordinates"))
+    frozen_lists.exclusion_count == SUPERRAD_NAMED_EXCLUSION_COUNT &&
+        length(frozen_lists.named_exclusions) == SUPERRAD_NAMED_EXCLUSION_COUNT ||
+        throw(Step3Error(:INVALID_COLLISION_GUARD,
+                         "collision guard requires all seven named exclusions"))
+    required_sample_fields = (:bytes, :source_sha256, :row_count, :spin_decimals)
+    all(key -> haskey(public_sample, key), required_sample_fields) &&
+        public_sample.bytes isa AbstractVector{UInt8} &&
+        public_sample.spin_decimals isa AbstractVector ||
+        throw(Step3Error(:INVALID_PUBLIC_SAMPLE,
+                         "public sample spin source is incomplete"))
+    public_sample_sha256 = bytes2hex(SHA.sha256(public_sample.bytes))
+    occursin(r"^[0-9a-f]{64}$", expected_public_sample_sha256) &&
+        public_sample_sha256 == expected_public_sample_sha256 &&
+        public_sample.source_sha256 == public_sample_sha256 ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "public sample source digest differs from the frozen source"))
+    public_spin_decimals = public_sample.spin_decimals
+    public_row_count = length(public_spin_decimals)
+    public_sample.row_count == public_row_count ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "public sample parser row count differs from its original spin tokens"))
+    public_row_count == expected_public_row_count ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "public sample must contribute its frozen 1,838 spin decimals"))
+
+    frozen_bits = Set(_superrad_float_pair_bits(alpha, spin)
+                      for (alpha, spin) in frozen_lists.reference_coordinates)
+    exclusion_bits = Set(_superrad_float_pair_bits(point.alpha, point.spin)
+                         for point in frozen_lists.named_exclusions)
+    allunique([_superrad_float_pair_bits(alpha, spin)
+               for (alpha, spin) in frozen_lists.reference_coordinates]) ||
+        throw(Step3Error(:INVALID_COLLISION_GUARD,
+                         "frozen coordinate list contains duplicate Float64 bit pairs"))
+
+    batch_records = NamedTuple[]
+    seen_batch = Set{Tuple{UInt64,UInt64}}()
+    for coordinate in batch
+        (hasproperty(coordinate, :id) && hasproperty(coordinate, :alpha) &&
+         hasproperty(coordinate, :spin)) ||
+            throw(Step3Error(:INVALID_COMPARISON_COORDINATE,
+                             "each guard coordinate must carry ID, alpha and spin"))
+        bits = _superrad_float_pair_bits(coordinate.alpha, coordinate.spin)
+        bits in frozen_bits &&
+            throw(Step3Error(:SYNTHETIC_COORDINATE_COLLISION,
+                             "synthetic coordinate matches a frozen reference pair"))
+        bits in exclusion_bits &&
+            throw(Step3Error(:SYNTHETIC_COORDINATE_COLLISION,
+                             "synthetic coordinate matches a named exclusion"))
+        bits in seen_batch &&
+            throw(Step3Error(:INVALID_COMPARISON_COORDINATE,
+                             "synthetic comparison batch contains duplicate bit pairs"))
+        push!(seen_batch, bits)
+        push!(batch_records, (id=String(coordinate.id),
+                              alpha_bits=string(bits[1], base=16, pad=16),
+                              spin_bits=string(bits[2], base=16, pad=16)))
+    end
+
+    public_spin_bits = UInt64[]
+    for spin_text in public_spin_decimals
+        spin = Float64(_superrad_decimal_rational(spin_text, "public sample spin"))
+        isfinite(spin) && 0 < spin < 1 ||
+            throw(Step3Error(:INVALID_COLLISION_GUARD,
+                             "public sample spin is outside the finite physical domain"))
+        push!(public_spin_bits, reinterpret(UInt64, spin))
+    end
+    spin_match_counts = NamedTuple[]
+    for coordinate in batch
+        spin_bits = reinterpret(UInt64, Float64(coordinate.spin))
+        matches = count(==(spin_bits), public_spin_bits)
+        matches == 0 ||
+            throw(Step3Error(:SYNTHETIC_COORDINATE_COLLISION,
+                             "synthetic batch spin matches a public/census sample spin"))
+        push!(spin_match_counts, (id=String(coordinate.id),
+                                  spin_bits=string(spin_bits, base=16, pad=16),
+                                  public_match_count=matches))
+    end
+    body = (schema="cyax252-superrad-preentry-guard-v1",
+            status="PASSED",
+            frozen_identity_sha256=String(frozen_lists.identity_sha256),
+            compressed_identity_sha256=String(frozen_lists.compressed_identity_sha256),
+            frozen_reference_count=SUPERRAD_FROZEN_REFERENCE_COUNT,
+            named_exclusion_count=SUPERRAD_NAMED_EXCLUSION_COUNT,
+            public_sample_sha256=String(public_sample_sha256),
+            public_sample_row_count=Int(public_row_count),
+            batch_coordinates=batch_records,
+            public_spin_match_counts=spin_match_counts)
+    bytes = _canonical_json_bytes(body)
+    return merge(body, (bytes=bytes, sha256=bytes2hex(SHA.sha256(bytes)),
+                        manifest=body))
+end
+
 function _superrad_manifest_bytes(coordinates::AbstractVector, boundary_spin::Float64)
     lines = String["cyax252-superrad-validation-v1"]
     for coordinate in coordinates
@@ -821,45 +1353,133 @@ function superrad_validation_manifest(; collision_guard::Function)
                               nextfloat(superrad_y(0.05, boundary_spin).L))))
 end
 
+"""Verify a session manifest is the exact predeclared synthetic coordinate batch."""
+function verify_superrad_validation_manifest(manifest::NamedTuple)
+    required = (:coordinates, :bytes, :sha256)
+    all(key -> haskey(manifest, key), required) &&
+        manifest.coordinates isa AbstractVector &&
+        manifest.bytes isa AbstractVector{UInt8} ||
+        throw(Step3Error(:MANIFEST_IDENTITY_MISMATCH,
+                         "validation manifest is incomplete"))
+    boundary_spin = Float64(sqrt(1.0 / 2.0))
+    expected_coordinates = superrad_validation_coordinates()
+    expected_bytes = _superrad_manifest_bytes(expected_coordinates, boundary_spin)
+    observed_bytes = _superrad_manifest_bytes(manifest.coordinates, boundary_spin)
+    observed_bytes == manifest.bytes &&
+        bytes2hex(SHA.sha256(observed_bytes)) == manifest.sha256 &&
+        observed_bytes == expected_bytes ||
+        throw(Step3Error(:MANIFEST_IDENTITY_MISMATCH,
+                         "validation manifest differs from the predeclared synthetic batch"))
+    return (; coordinates=expected_coordinates, bytes=expected_bytes,
+            sha256=bytes2hex(SHA.sha256(expected_bytes)))
+end
+
+const SUPERRAD_VALIDATION_OUTPUT_FIELDS =
+    (:y, :L, :O, :omega_r_eV, :w_eV, :fit_real_eV, :fit_imaginary_eV,
+     :fit_valid, :branch, :status, :saturation_strip,
+     :non_superradiant, :domain_status)
+
+function _superrad_validation_output(result)
+    result isa NamedTuple && keys(result) == SUPERRAD_VALIDATION_OUTPUT_FIELDS ||
+        throw(Step3Error(:COMPARISON_FIELD_MISMATCH,
+                         "validation evaluators must report every frozen SuperRad field in order"))
+    return result
+end
+
+"""Validate a previously generated pure-Julia pre-entry guard record."""
+function verify_superrad_preentry_guard_record(manifest::NamedTuple,
+                                               guard_record::NamedTuple)
+    verify_superrad_validation_manifest(manifest)
+    required_guard_fields = (:schema, :status, :frozen_identity_sha256,
+                             :compressed_identity_sha256,
+                             :frozen_reference_count, :named_exclusion_count,
+                             :public_sample_sha256, :public_sample_row_count,
+                             :batch_coordinates, :public_spin_match_counts,
+                             :manifest, :bytes, :sha256)
+    all(key -> haskey(guard_record, key), required_guard_fields) &&
+        guard_record.schema == "cyax252-superrad-preentry-guard-v1" &&
+        guard_record.status == "PASSED" &&
+        guard_record.frozen_identity_sha256 == FROZEN_IDENTITY_SHA256 &&
+        guard_record.frozen_reference_count == SUPERRAD_FROZEN_REFERENCE_COUNT &&
+        guard_record.named_exclusion_count == SUPERRAD_NAMED_EXCLUSION_COUNT &&
+        guard_record.public_sample_sha256 == SUPERRAD_PUBLIC_SAMPLE_SHA256 &&
+        guard_record.public_sample_row_count == SUPERRAD_PUBLIC_SAMPLE_ROW_COUNT ||
+        throw(Step3Error(:SYNTHETIC_COORDINATE_COLLISION,
+                         "pre-entry guard is missing, unverified, or differs from the frozen collision contract"))
+    expected_guard_bytes = _canonical_json_bytes(guard_record.manifest)
+    expected_guard_batch = [(id=String(coordinate.id),
+        alpha_bits=string(reinterpret(UInt64, Float64(coordinate.alpha)), base=16, pad=16),
+        spin_bits=string(reinterpret(UInt64, Float64(coordinate.spin)), base=16, pad=16))
+        for coordinate in manifest.coordinates]
+    expected_guard_bytes == guard_record.bytes &&
+        bytes2hex(SHA.sha256(expected_guard_bytes)) == guard_record.sha256 &&
+        guard_record.batch_coordinates == expected_guard_batch &&
+        guard_record.manifest.batch_coordinates == expected_guard_batch &&
+        guard_record.manifest.compressed_identity_sha256 ==
+            guard_record.compressed_identity_sha256 &&
+        length(guard_record.public_spin_match_counts) == length(manifest.coordinates) &&
+        all(record -> record.public_match_count == 0,
+            guard_record.public_spin_match_counts) ||
+        throw(Step3Error(:MANIFEST_IDENTITY_MISMATCH,
+                         "pre-entry guard record does not bind the declared synthetic batch"))
+    return guard_record
+end
+
 function _compare_value(key::Symbol, x, y, relative_tolerance::Float64, errors)
     if x isa Bool || y isa Bool
-        (x isa Bool && y isa Bool && x == y) ||
-            throw(Step3Error(:COMPARISON_LABEL_MISMATCH,
-                             "Julia and reference boolean labels differ for $(key)"))
-        return nothing
+        return x isa Bool && y isa Bool && x == y ? nothing :
+            (field=key, category=:COMPARISON_LABEL_MISMATCH)
     end
     if x isa Real && y isa Real
         left, right = Float64(x), Float64(y)
         (isnan(left) == isnan(right) && isfinite(left) == isfinite(right)) ||
-            throw(Step3Error(:FINITE_MASK_MISMATCH,
-                             "Julia and reference finite masks differ for $(key)"))
+            return (field=key, category=:FINITE_MASK_MISMATCH)
         (isfinite(left) || isnan(left)) ||
-            throw(Step3Error(:UNEXPECTED_INFINITY,
-                             "comparison output $(key) is infinite"))
+            return (field=key, category=:UNEXPECTED_INFINITY)
         if isfinite(left)
+            if iszero(left) && iszero(right)
+                return nothing
+            end
             signbit(left) == signbit(right) ||
-                throw(Step3Error(:SIGN_MISMATCH,
-                                 "Julia and reference signs differ for $(key)"))
-            if !iszero(left) && !iszero(right)
+                return (field=key, category=:SIGN_MISMATCH)
+            if !iszero(left) || !iszero(right)
                 error = abs(left - right) / max(abs(left), abs(right))
-                error <= relative_tolerance ||
-                    throw(Step3Error(:VALUE_MISMATCH,
-                                     "relative error exceeds the frozen comparison bound for $(key)"))
                 errors[key] = error
-            elseif left != right
-                throw(Step3Error(:ZERO_MISMATCH,
-                                 "exact-zero agreement failed for $(key)"))
+                error <= relative_tolerance ||
+                    return (field=key, category=:VALUE_MISMATCH)
             end
         end
         return nothing
     end
-    isequal(x, y) ||
-        throw(Step3Error(:COMPARISON_LABEL_MISMATCH,
-                         "Julia and reference labels differ for $(key)"))
-    return nothing
+    return isequal(x, y) ? nothing :
+        (field=key, category=:COMPARISON_LABEL_MISMATCH)
 end
 
-"""Compare two predeclared callback outputs without invoking either source."""
+function _superrad_call_record(evaluator::Function, coordinate, side::Symbol)
+    try
+        value = evaluator(coordinate)
+        value isa NamedTuple ||
+            return (value=nothing, failure=(category=:INVALID_COMPARISON_RESULT,
+                                             detail="callback did not return a named tuple"))
+        return (value=value, failure=nothing)
+    catch err
+        return (value=nothing,
+                failure=(category=side === :reference ? :REFERENCE_UNAVAILABLE :
+                                                            :JULIA_UNAVAILABLE,
+                         detail=string(nameof(typeof(err)), ": ", sprint(showerror, err))))
+    end
+end
+
+_superrad_field_identities(values::NamedTuple) =
+    NamedTuple{keys(values)}(Tuple(value isa AbstractFloat ? bitstring(value) : value
+                                   for value in values))
+
+_superrad_field_mask(values::NamedTuple) =
+    NamedTuple{keys(values)}(Tuple(value isa Bool ? nothing :
+                                   value isa Real ? isfinite(value) : nothing
+                                   for value in values))
+
+"""Compare every declared point, retaining per-field mismatches and unavailable calls."""
 function compare_superrad_batch(coordinates::AbstractVector,
                                julia_evaluator::Function,
                                reference_evaluator::Function;
@@ -872,23 +1492,56 @@ function compare_superrad_batch(coordinates::AbstractVector,
         throw(Step3Error(:SYNTHETIC_COORDINATE_COLLISION,
                          "batch intersects a frozen coordinate or exclusion"))
     results = NamedTuple[]
+    maximum_relative_errors = Dict{Symbol,Float64}()
+    failure_count = 0
     for coordinate in coordinates
-        j = julia_evaluator(coordinate)
-        r = reference_evaluator(coordinate)
-        (j isa NamedTuple && r isa NamedTuple) ||
-            throw(Step3Error(:INVALID_COMPARISON_RESULT,
-                             "comparison callbacks must return named tuples"))
-        keys(j) == keys(r) ||
-            throw(Step3Error(:COMPARISON_FIELD_MISMATCH,
-                             "comparison fields differ"))
+        julia_call = _superrad_call_record(julia_evaluator, coordinate, :julia)
+        reference_call = _superrad_call_record(reference_evaluator, coordinate, :reference)
         errors = Dict{Symbol,Float64}()
-        for key in keys(j)
-            _compare_value(key, j[key], r[key], relative_tolerance, errors)
+        failures = NamedTuple[]
+        if !isnothing(julia_call.failure)
+            push!(failures, merge((side=:julia,), julia_call.failure))
         end
-        push!(results, (coordinate=coordinate, values=j,
-                        reference_values=r, relative_errors=errors))
+        if !isnothing(reference_call.failure)
+            push!(failures, merge((side=:reference,), reference_call.failure))
+        end
+        j, r = julia_call.value, reference_call.value
+        if !isnothing(j) && !isnothing(r)
+            if keys(j) != keys(r)
+                push!(failures, (side=:comparison,
+                                 category=:COMPARISON_FIELD_MISMATCH,
+                                 detail="callback field keys or order differ"))
+            else
+                for key in keys(j)
+                    field_error = _compare_value(key, j[key], r[key],
+                                                 relative_tolerance, errors)
+                    isnothing(field_error) || push!(failures,
+                        (side=:comparison, category=field_error.category,
+                         field=field_error.field,
+                         detail=string("field ", field_error.field,
+                                       " failed ", field_error.category)))
+                end
+            end
+        end
+        for (field, error) in errors
+            maximum_relative_errors[field] =
+                max(get(maximum_relative_errors, field, 0.0), error)
+        end
+        failure_count += length(failures)
+        push!(results, (
+            coordinate=coordinate,
+            values=j,
+            reference_values=r,
+            julia_output_identities=isnothing(j) ? nothing : _superrad_field_identities(j),
+            reference_output_identities=isnothing(r) ? nothing : _superrad_field_identities(r),
+            julia_finite_mask=isnothing(j) ? nothing : _superrad_field_mask(j),
+            reference_finite_mask=isnothing(r) ? nothing : _superrad_field_mask(r),
+            relative_errors=errors,
+            failures=Tuple(failures),
+            status=isempty(failures) ? :COMPARED : :UNAVAILABLE_OR_MISMATCH))
     end
-    return results
+    return (results=results, maximum_relative_errors=maximum_relative_errors,
+            failure_count, point_count=length(coordinates))
 end
 
 function compare_superrad_manifest(manifest::NamedTuple,
@@ -900,7 +1553,91 @@ function compare_superrad_manifest(manifest::NamedTuple,
     expected == manifest.bytes && bytes2hex(SHA.sha256(expected)) == manifest.sha256 ||
         throw(Step3Error(:MANIFEST_IDENTITY_MISMATCH,
                          "comparison manifest differs from its frozen bytes"))
-    return compare_superrad_batch(manifest.coordinates, julia_evaluator,
-                                  reference_evaluator; collision_guard,
-                                  relative_tolerance)
+    comparison = compare_superrad_batch(manifest.coordinates, julia_evaluator,
+                                        reference_evaluator; collision_guard,
+                                        relative_tolerance)
+    return merge(comparison, (manifest_sha256=manifest.sha256,))
+end
+
+"""Run the frozen session workflow through injected runtime adapters.
+
+This orchestration layer has no PyCall dependency. The optional PyCall harness
+provides the preflight, instance check, live identity, and geometry preparation
+callbacks; tests can exercise the complete ordering and comparison behavior
+with synthetic stubs.
+"""
+function run_superrad_pycall_triangulation_validation(
+        reference_session_factory::Function,
+        grid::SuperRadGridData,
+        manifest::NamedTuple,
+        julia_evaluator::Function;
+        guard_record::NamedTuple,
+        preflight::Function,
+        reference_instance_check::Function,
+        runtime_identity::Function,
+        prepare_geometry::Function,
+        boundary_binding::Symbol,
+        boundary_evidence::AbstractString,
+        boundary_interpolators=nothing)
+    verify_superrad_preentry_guard_record(manifest, guard_record)
+    boundary_binding in (:shared_hull, :separate_triangulations) ||
+        throw(Step3Error(:INVALID_TRIANGULATION_ROLE,
+                         "boundary geometry inventory is required"))
+    isempty(strip(boundary_evidence)) &&
+        throw(Step3Error(:INVALID_TRIANGULATION_ROLE,
+                         "boundary inventory evidence must be recorded"))
+    preflight()
+    reference_session = reference_session_factory()
+    (reference_session isa NamedTuple &&
+     haskey(reference_session, :instance) &&
+     haskey(reference_session, :evaluator) &&
+     reference_session.evaluator isa Function &&
+     reference_instance_check(reference_session.instance)) ||
+        throw(Step3Error(:INVALID_REFERENCE_INSTANCE,
+                         "reference session factory must return a verified instance and evaluator closure"))
+    reference_identity = runtime_identity()
+    reference_identity isa NamedTuple ||
+        throw(Step3Error(:INVALID_REFERENCE_IDENTITY,
+                         "runtime identity adapter must return a named tuple"))
+    verified = prepare_geometry(
+        reference_session.instance, grid, reference_identity;
+        boundary_binding, boundary_evidence, boundary_interpolators)
+    (verified isa NamedTuple && haskey(verified, :triangulations)) ||
+        throw(Step3Error(:INVALID_TRIANGULATION,
+                         "geometry adapter must return verified triangulations"))
+
+    comparison_batch = compare_superrad_manifest(
+        manifest,
+        coordinate -> _superrad_validation_output(
+            julia_evaluator(coordinate, grid, verified.triangulations)),
+        coordinate -> _superrad_validation_output(
+            reference_session.evaluator(coordinate));
+        collision_guard=(coordinates -> coordinates === manifest.coordinates))
+    records = NamedTuple[]
+    for comparison in comparison_batch.results
+        coordinate = comparison.coordinate
+        push!(records, (
+            coordinate=coordinate,
+            input_bits=(alpha=bitstring(coordinate.alpha),
+                        spin=bitstring(coordinate.spin),
+                        mu_eV=bitstring(coordinate.mu_eV),
+                        rg_eV_inverse=bitstring(coordinate.rg_eV_inverse)),
+            julia_values=comparison.values,
+            reference_values=comparison.reference_values,
+            julia_output_identities=comparison.julia_output_identities,
+            reference_output_identities=comparison.reference_output_identities,
+            julia_finite_mask=comparison.julia_finite_mask,
+            reference_finite_mask=comparison.reference_finite_mask,
+            relative_errors=comparison.relative_errors,
+            failures=comparison.failures,
+            status=comparison.status))
+    end
+    return (comparisons=records,
+            maximum_relative_errors=comparison_batch.maximum_relative_errors,
+            failure_count=comparison_batch.failure_count,
+            point_count=comparison_batch.point_count,
+            preentry_guard=guard_record,
+            verified_geometry=verified,
+            reference_identity,
+            synthetic_manifest_sha256=manifest.sha256)
 end

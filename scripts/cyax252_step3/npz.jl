@@ -201,7 +201,7 @@ function _npz_zip_members(bytes::Vector{UInt8})
     return members
 end
 
-function _npy_metadata(bytes::Vector{UInt8})
+function _npy_metadata(bytes::Vector{UInt8}; include_payload_sha256::Bool=true)
     length(bytes) >= 10 && bytes[1:6] == UInt8[0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59] ||
         _npz_fail("NPY magic or header is invalid")
     major, minor = bytes[7], bytes[8]
@@ -247,7 +247,8 @@ function _npy_metadata(bytes::Vector{UInt8})
     return (version="$(major).$(minor)", descriptor, shape=Tuple(shape_values),
             fortran_order=order_match.captures[1] == "True",
             little_endian, data_start, payload_bytes,
-            payload_sha256=bytes2hex(SHA.sha256(@view bytes[data_start:end])))
+            payload_sha256=include_payload_sha256 ?
+                bytes2hex(SHA.sha256(@view bytes[data_start:end])) : nothing)
 end
 
 function _decode_npy_float64(bytes::Vector{UInt8})
@@ -300,4 +301,51 @@ function read_superrad_npz(path::AbstractString;
         metadata[key] = info
     end
     return SuperRadNPZArchive(digest, arrays, metadata)
+end
+
+"""Check archive identity and array metadata without decoding numeric values.
+
+The returned member map contains only shape, dtype, and storage-order metadata.
+Duplicate NPY member names are rejected by the ZIP directory reader. The
+payload bytes are decompressed to validate each NPY boundary, but are not
+interpreted as Float64 values or returned to the caller.
+"""
+function preflight_superrad_npz(path::AbstractString;
+                                expected_sha256::AbstractString,
+                                expected_members::Union{Nothing,AbstractDict}=nothing)
+    occursin(r"^[0-9a-f]{64}$", expected_sha256) ||
+        throw(Step3Error(:INVALID_IDENTITY, "SuperRad NPZ identity is not SHA-256"))
+    isfile(path) || throw(Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
+                                     "SuperRad NPZ archive is unavailable"))
+    bytes = read(path)
+    digest = bytes2hex(SHA.sha256(bytes))
+    digest == expected_sha256 ||
+        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                         "SuperRad NPZ archive digest differs"))
+    members = _npz_zip_members(bytes)
+    metadata = Dict{String,NamedTuple}()
+    for (filename, payload) in members
+        key = filename[1:end-4]
+        info = _npy_metadata(payload; include_payload_sha256=false)
+        metadata[key] = (shape=info.shape, descriptor=info.descriptor,
+                         fortran_order=info.fortran_order)
+    end
+    if !isnothing(expected_members)
+        Set(keys(metadata)) == Set(string(key) for key in keys(expected_members)) ||
+            throw(Step3Error(:INVALID_SUPERRAD_NPZ,
+                             "NPZ member names differ from the expected metadata schema"))
+        for (key, expected) in expected_members
+            member = metadata[string(key)]
+            (expected isa NamedTuple && haskey(expected, :shape) &&
+             haskey(expected, :descriptor)) ||
+                throw(ArgumentError("expected NPZ members need shape and descriptor fields"))
+            member.shape == Tuple(expected.shape) ||
+                throw(Step3Error(:INVALID_SUPERRAD_NPZ,
+                                 "NPZ member shape differs from its expected metadata"))
+            member.descriptor == String(expected.descriptor) ||
+                throw(Step3Error(:INVALID_SUPERRAD_NPZ,
+                                 "NPZ member dtype differs from its expected metadata"))
+        end
+    end
+    return (source_sha256=digest, members=metadata)
 end

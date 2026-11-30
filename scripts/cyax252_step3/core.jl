@@ -12,6 +12,9 @@ const FROZEN_ALPHA_AXIS = BigRational[BigInt(n)//BigInt(1000) for n in
 const FROZEN_SPIN_AXIS = BigRational[BigInt(n)//BigInt(100) for n in
     (60, 66, 72, 78, 84, 90, 96)]
 const FROZEN_IDENTITY_SHA256 = "9b5804fecbfc90a48c77a4a98eaea5c1634173fd8477f4dc70ab636be4a8c1ac"
+const FROZEN_NODE_PROJECTION_SHA256 = "9aeab8d8153e47084279f10e7f73dba9f03cd9a5e213b53b1921a1a8165b844d"
+const FROZEN_MU_KEYS_SHA256 = "539524a998ca050c21733802804da4d33292051085addc2bf2de7c813d103a9c"
+const FROZEN_MU_KEY_COUNT = 111
 const FROZEN_NODE_COUNT = length(FROZEN_ALPHA_AXIS) * length(FROZEN_SPIN_AXIS)
 const PAIR_THRESHOLD_ERRATUM_SHA256 = "ad38a2166031906d6060cc70d53e3cae4bc07838d5e5c91175e7541b0d849e82"
 const PREREGISTERED_NODE_MASS_MSUN = BigInt(1095393879)//BigInt(100000000)
@@ -80,6 +83,18 @@ struct FrozenNodeList
     content_sha256::String
     compressed_sha256::Union{Nothing,String}
     canonical_sha256::String
+    source_path::String
+end
+
+struct MuKey
+    mu25_eV25::BigRational
+    origins::Vector{String}
+    ordinal::Int
+end
+
+struct FrozenMuKeyList
+    entries::Vector{MuKey}
+    content_sha256::String
     source_path::String
 end
 
@@ -153,6 +168,143 @@ function validate_node_list(node_list::FrozenNodeList, grid::GridSpec;
     return nothing
 end
 
+function _json_require_keys(object::Dict{String,Any}, expected, label::AbstractString)
+    Set(keys(object)) == Set(String.(expected)) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " has unexpected or missing fields")))
+    return object
+end
+
+function _fixed_decimal_rational(value, label::AbstractString)
+    text = _json_string_value(value, label)
+    matched = match(r"^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$", text)
+    isnothing(matched) &&
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " must be a fixed-point decimal string")))
+    sign = matched.captures[1] == "-" ? -1 : 1
+    whole = matched.captures[2]
+    fractional = something(matched.captures[3], "")
+    digits = string(whole, fractional)
+    numerator_value = BigInt(sign) * parse(BigInt, digits)
+    denominator_value = BigInt(10)^length(fractional)
+    return BigRational(numerator_value, denominator_value)
+end
+
+function load_frozen_nodes_json(bytes::AbstractVector{UInt8};
+                                source_path::AbstractString="synthetic://frozen-node-json",
+                                expected_content_sha256::AbstractString=FROZEN_IDENTITY_SHA256,
+                                expected_projection_sha256::AbstractString=FROZEN_NODE_PROJECTION_SHA256,
+                                grid::GridSpec=FROZEN_GRID)
+    occursin(r"^[0-9a-f]{64}$", expected_content_sha256) &&
+        occursin(r"^[0-9a-f]{64}$", expected_projection_sha256) ||
+        throw(Step3Error(:INVALID_IDENTITY, "node-list identity must be SHA-256"))
+    content_sha256 = bytes2hex(SHA.sha256(bytes))
+    content_sha256 == expected_content_sha256 ||
+        throw(Step3Error(:IDENTITY_MISMATCH,
+                         "selection identity content digest differs"))
+    document = _json_object(parse_step3_json(bytes), "selection identity")
+    haskey(document, "nodes") ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA, "selection identity has no node array"))
+    raw_nodes = document["nodes"]
+    raw_nodes isa Vector ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA, "selection identity nodes must be an array"))
+    length(raw_nodes) == grid.expected_node_count ||
+        throw(Step3Error(:NODE_COUNT_MISMATCH,
+                         "selection identity does not contain the frozen number of nodes"))
+    nodes = TensorNode[]
+    for (ordinal, row) in enumerate(raw_nodes)
+        (row isa Vector && length(row) == 2) ||
+            throw(Step3Error(:INVALID_JSON_SCHEMA,
+                             "each selection node must be an alpha/spin pair"))
+        alpha = _fixed_decimal_rational(row[1], "node alpha")
+        spin = _fixed_decimal_rational(row[2], "node spin")
+        push!(nodes, TensorNode(string("n", ordinal), alpha, spin))
+    end
+    canonical_sha256 = bytes2hex(SHA.sha256(codeunits(canonical_node_bytes(nodes))))
+    canonical_sha256 == expected_projection_sha256 ||
+        throw(Step3Error(:NODE_PROJECTION_MISMATCH,
+                         "derived node IDs or canonical projection differ"))
+    node_list = FrozenNodeList(nodes, content_sha256, nothing,
+                               canonical_sha256, String(source_path))
+    validate_node_list(node_list, grid; expected_identity_sha256=expected_content_sha256)
+    return node_list
+end
+
+function load_frozen_nodes_json(path::AbstractString;
+                                expected_content_sha256::AbstractString=FROZEN_IDENTITY_SHA256,
+                                expected_projection_sha256::AbstractString=FROZEN_NODE_PROJECTION_SHA256,
+                                grid::GridSpec=FROZEN_GRID)
+    isfile(path) || throw(Step3Error(:INPUT_UNAVAILABLE,
+                                     "frozen selection identity is unavailable"))
+    return load_frozen_nodes_json(read(path); source_path=String(path),
+                                  expected_content_sha256,
+                                  expected_projection_sha256, grid)
+end
+
+function _canonical_positive_bigint(value, label::AbstractString)
+    text = _json_string_value(value, label)
+    occursin(r"^[1-9][0-9]*$", text) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " must be a canonical positive integer string")))
+    return parse(BigInt, text)
+end
+
+function _mu_key_from_json(value, ordinal::Int)
+    object = _json_object(value, "mu key")
+    _json_require_keys(object, ("mu25_eV25", "origins"), "mu key")
+    fraction = _json_object(object["mu25_eV25"], "mu^25 rational")
+    _json_require_keys(fraction, ("denominator", "numerator"), "mu^25 rational")
+    denominator_value = _canonical_positive_bigint(fraction["denominator"],
+                                                    "mu^25 denominator")
+    numerator_value = _canonical_positive_bigint(fraction["numerator"],
+                                                  "mu^25 numerator")
+    gcd(numerator_value, denominator_value) == 1 ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "mu^25 rational must be reduced"))
+    origins_raw = object["origins"]
+    origins_raw isa Vector ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA, "mu origins must be an array"))
+    origins = String[_json_string_value(origin, "mu origin") for origin in origins_raw]
+    issorted(origins) && allunique(origins) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "mu origins must be unique and lexicographically ordered"))
+    return MuKey(BigRational(numerator_value, denominator_value), origins, ordinal)
+end
+
+function load_mu_keys_json(path::AbstractString;
+                           expected_content_sha256::AbstractString=FROZEN_MU_KEYS_SHA256,
+                           expected_count::Integer=FROZEN_MU_KEY_COUNT)
+    occursin(r"^[0-9a-f]{64}$", expected_content_sha256) ||
+        throw(Step3Error(:INVALID_IDENTITY, "mu-key identity must be SHA-256"))
+    isfile(path) || throw(Step3Error(:INPUT_UNAVAILABLE,
+                                     "frozen mu-key file is unavailable"))
+    bytes = read(path)
+    content_sha256 = bytes2hex(SHA.sha256(bytes))
+    content_sha256 == expected_content_sha256 ||
+        throw(Step3Error(:IDENTITY_MISMATCH, "mu-key content digest differs"))
+    raw_entries = parse_step3_json(bytes)
+    raw_entries isa Vector ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA, "mu-key root must be an array"))
+    length(raw_entries) == expected_count ||
+        throw(Step3Error(:MU_KEY_COUNT_MISMATCH,
+                         "mu-key entry count differs from the frozen count"))
+    entries = MuKey[_mu_key_from_json(entry, index)
+                    for (index, entry) in enumerate(raw_entries)]
+    all(entries[index].mu25_eV25 < entries[index + 1].mu25_eV25
+        for index in 1:(length(entries) - 1)) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         "mu keys must be strictly increasing by exact rational value"))
+    return FrozenMuKeyList(entries, content_sha256, String(path))
+end
+
+function mu_key_for(list::FrozenMuKeyList, value::Rational)
+    key = BigRational(BigInt(numerator(value)), BigInt(denominator(value)))
+    index = searchsortedfirst(getfield.(list.entries, :mu25_eV25), key)
+    index <= length(list.entries) && list.entries[index].mu25_eV25 == key ||
+        throw(Step3Error(:MISSING_MU_KEY, "mu^25 value is absent from the frozen key list"))
+    return list.entries[index]
+end
+
 """Return positive-weight vertices in the unique closed-grid bilinear cell."""
 function bilinear_weights(grid::GridSpec, alpha::Rational, spin::Rational)
     a = BigRational(BigInt(numerator(alpha)), BigInt(denominator(alpha)))
@@ -173,6 +325,63 @@ function bilinear_weights(grid::GridSpec, alpha::Rational, spin::Rational)
                   (ia + 1, is + 1, ta * ts))
     return [(grid.alpha_axis[i], grid.spin_axis[j], weight)
             for (i, j, weight) in candidates if weight > 0]
+end
+
+function _arb_compare_rational(value::Nemo.ArbFieldElem, target::Rational)
+    difference = value - parent(value)(Nemo.QQ(target))
+    Nemo.is_positive(difference) && return 1
+    Nemo.is_negative(difference) && return -1
+    Nemo.is_zero(difference) && return 0
+    throw(Step3Error(:ALPHA_CELL_AMBIGUOUS,
+                     "Arb alpha enclosure crosses a frozen grid boundary"))
+end
+
+function bilinear_weights(grid::GridSpec, alpha::Nemo.ArbFieldElem,
+                          spin::Rational)
+    Nemo.isfinite(alpha) && Nemo.is_positive(alpha) ||
+        throw(Step3Error(:INVALID_QUERY, "Arb alpha must be finite and positive"))
+    s = BigRational(BigInt(numerator(spin)), BigInt(denominator(spin)))
+    first(grid.alpha_axis) <= last(grid.alpha_axis) ||
+        throw(Step3Error(:INVALID_GRID, "alpha axis is empty"))
+    _arb_compare_rational(alpha, first(grid.alpha_axis)) < 0 &&
+        throw(Step3Error(:OUTSIDE_GRID, "alpha lies outside the closed interpolation grid"))
+    _arb_compare_rational(alpha, last(grid.alpha_axis)) > 0 &&
+        throw(Step3Error(:OUTSIDE_GRID, "alpha lies outside the closed interpolation grid"))
+    (first(grid.spin_axis) <= s <= last(grid.spin_axis)) ||
+        throw(Step3Error(:OUTSIDE_GRID, "spin lies outside the closed interpolation grid"))
+
+    ia = 0
+    for index in eachindex(grid.alpha_axis)
+        comparison = _arb_compare_rational(alpha, grid.alpha_axis[index])
+        comparison < 0 && break
+        ia = index
+    end
+    ia == 0 && throw(Step3Error(:OUTSIDE_GRID, "alpha lies below the interpolation grid"))
+    ia == length(grid.alpha_axis) && (ia -= 1)
+    is = searchsortedlast(grid.spin_axis, s)
+    is == length(grid.spin_axis) && (is -= 1)
+    ta0, ta1 = grid.alpha_axis[ia], grid.alpha_axis[ia + 1]
+    ts0, ts1 = grid.spin_axis[is], grid.spin_axis[is + 1]
+    R = parent(alpha)
+    ta = (alpha - R(Nemo.QQ(ta0))) / R(Nemo.QQ(ta1 - ta0))
+    ts = R(Nemo.QQ((s - ts0) / (ts1 - ts0)))
+    candidates = ((ia, is, (R(1) - ta) * (R(1) - ts)),
+                  (ia + 1, is, ta * (R(1) - ts)),
+                  (ia, is + 1, (R(1) - ta) * ts),
+                  (ia + 1, is + 1, ta * ts))
+    weights = Tuple{BigRational,BigRational,Nemo.ArbFieldElem}[]
+    for (alpha_index, spin_index, weight) in candidates
+        if Nemo.is_zero(weight)
+            continue
+        elseif Nemo.is_positive(weight)
+            push!(weights, (grid.alpha_axis[alpha_index],
+                            grid.spin_axis[spin_index], weight))
+        else
+            throw(Step3Error(:AMBIGUOUS_INTERPOLATION_WEIGHT,
+                             "Arb interpolation weight is not certified positive or zero"))
+        end
+    end
+    return weights
 end
 
 struct KernelJob
@@ -492,13 +701,129 @@ function _dyadic_text(q::Rational)
     return string(n, "p", exponent)
 end
 
-function canonical_scalar(x::Nemo.ArbFieldElem)
-    bits = Nemo.precision(parent(x))
-    midpoint = Nemo.midpoint(x)
-    radius = Nemo.radius(x)
-    return string(_dyadic_text(_exact_bigfloat(midpoint, bits)), "+/-",
-                  _dyadic_text(_exact_bigfloat(radius, bits)))
+const _FLINT_MAG_BITS = 30
+
+function _arb_midpoint_rational(value::Nemo.ArbFieldElem)
+    Nemo.isfinite(value) ||
+        throw(Step3Error(:NONFINITE_SERIALIZATION,
+                         "nonfinite Arb diagnostics require an explicit failure status"))
+    exact = Nemo.QQ(0)
+    midpoint = Nemo._mid_ptr(value)
+    GC.@preserve value exact midpoint begin
+        @ccall Nemo.libflint.arf_get_fmpq(
+            exact::Ref{Nemo.QQFieldElem},
+            midpoint::Ptr{Nemo.arf_struct})::Nothing
+    end
+    return BigRational(BigInt(numerator(exact)), BigInt(denominator(exact)))
 end
+
+function _arb_radius_rational(value::Nemo.ArbFieldElem)
+    radius = unsafe_load(Nemo._rad_ptr(value))
+    mantissa = BigInt(radius.man)
+    iszero(mantissa) && return BigInt(0)//BigInt(1)
+    lower_normalized = BigInt(1) << (_FLINT_MAG_BITS - 1)
+    upper_normalized = (BigInt(1) << _FLINT_MAG_BITS) - 1
+    lower_normalized <= mantissa <= upper_normalized ||
+        throw(Step3Error(:INVALID_ARB_MAGNITUDE,
+                         "Arb radius mantissa differs from the frozen FLINT mag layout"))
+    exponent = radius.exp - _FLINT_MAG_BITS
+    return exponent >= 0 ? (mantissa << exponent)//BigInt(1) :
+                           mantissa//(BigInt(1) << (-exponent))
+end
+
+function canonical_scalar(x::Nemo.ArbFieldElem)
+    return string(_dyadic_text(_arb_midpoint_rational(x)), "+/-",
+                  _dyadic_text(_arb_radius_rational(x)))
+end
+
+"""Encode a finite Acb value as exact real and imaginary Arb balls."""
+function canonical_scalar(x::Nemo.AcbFieldElem)
+    Nemo.isfinite(x) ||
+        throw(Step3Error(:NONFINITE_SERIALIZATION,
+                         "nonfinite Acb diagnostics require an explicit failure status"))
+    return string("acb(", canonical_scalar(real(x)), ";",
+                  canonical_scalar(imag(x)), ")")
+end
+
+function _parse_dyadic_rational(text::AbstractString)
+    token = String(text)
+    occursin(r"^-?(?:0|[1-9][0-9]*)p-?(?:0|[1-9][0-9]*)$", token) ||
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "dyadic token is outside the canonical grammar"))
+    parts = split(token, 'p'; limit=2)
+    length(parts[1]) <= 4096 ||
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "dyadic significand exceeds the parser bound"))
+    significand = parse(BigInt, parts[1])
+    exponent = parse(Int, parts[2])
+    abs(exponent) <= 1_000_000 ||
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "dyadic exponent exceeds the parser bound"))
+    significand == 0 && return BigInt(0)//BigInt(1)
+    return exponent >= 0 ? (significand * (BigInt(2)^exponent))//BigInt(1) :
+                           significand//(BigInt(2)^(-exponent))
+end
+
+function _parse_canonical_arb(text::AbstractString, field::Nemo.ArbField)
+    match_result = match(r"^(-?(?:0|[1-9][0-9]*)p-?(?:0|[1-9][0-9]*))\+/-((?:0|[1-9][0-9]*)p-?(?:0|[1-9][0-9]*))$",
+                         String(text))
+    isnothing(match_result) &&
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "Arb component is outside the canonical grammar"))
+    midpoint_q = _parse_dyadic_rational(match_result.captures[1])
+    radius_q = _parse_dyadic_rational(match_result.captures[2])
+    radius_q >= 0 ||
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "Arb radius must be nonnegative"))
+    midpoint = field(Nemo.QQ(midpoint_q))
+    Nemo.is_exact(midpoint) ||
+        throw(Step3Error(:INEXACT_SERIALIZATION,
+                         "dyadic midpoint does not fit the requested Arb precision"))
+    if !iszero(radius_q)
+        numerator_value = BigInt(numerator(radius_q))
+        denominator_value = BigInt(denominator(radius_q))
+        ispow2(denominator_value) ||
+            throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                             "Arb radius must be a nonnegative dyadic"))
+        isodd(numerator_value) ||
+            throw(Step3Error(:NONCANONICAL_NUMBER,
+                             "Arb radius significand must be odd"))
+        significant_bits = ndigits(numerator_value, base=2)
+        significant_bits <= _FLINT_MAG_BITS ||
+            throw(Step3Error(:INEXACT_SERIALIZATION,
+                             "Arb radius does not fit the frozen FLINT mag precision"))
+        binary_exponent = -(ndigits(denominator_value, base=2) - 1)
+        magnitude_exponent = binary_exponent + significant_bits
+        mag_mantissa = numerator_value << (_FLINT_MAG_BITS - significant_bits)
+        (typemin(Int) < magnitude_exponent < typemax(Int)) ||
+            throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                             "Arb radius exponent is outside the supported range"))
+        # Nemo.ball(mid, rad) re-rounds the radius upward. The canonical C-2
+        # representation needs the original Arb midpoint and exact mag radius,
+        # so set FLINT's pinned 30-bit mag fields directly after exact parsing.
+        midpoint.rad_exp = Int(magnitude_exponent)
+        midpoint.rad_man = UInt(mag_mantissa)
+    end
+    return midpoint
+end
+
+"""Decode `acb(<real>;<imag>)` at the original Arb precision."""
+function parse_canonical_acb(text::AbstractString; bits::Integer)
+    bits > 0 || throw(ArgumentError("Acb precision must be positive"))
+    match_result = match(r"^acb\((.*);(.*)\)$", String(text))
+    isnothing(match_result) &&
+        throw(Step3Error(:INVALID_CANONICAL_NUMBER,
+                         "Acb value is outside the canonical grammar"))
+    real_field = Nemo.ArbField(Int(bits))
+    real_part = _parse_canonical_arb(match_result.captures[1], real_field)
+    imag_part = _parse_canonical_arb(match_result.captures[2], real_field)
+    value = Nemo.AcbField(Int(bits))(real_part, imag_part)
+    canonical_scalar(value) == text ||
+        throw(Step3Error(:NONCANONICAL_NUMBER,
+                         "Acb encoding is not normalized at the declared precision"))
+    return value
+end
+
 canonical_scalar(x::Rational) = rational_text(x)
 canonical_scalar(x::Integer) = string(x)
 canonical_scalar(x::AbstractFloat) = string("f64:", bitstring(Float64(x)))
@@ -507,6 +832,24 @@ canonical_scalar(x::Symbol) = String(x)
 canonical_scalar(::Nothing) = "null"
 canonical_scalar(x::AbstractString) = escape_field(x)
 canonical_scalar(x) = escape_field(string(x))
+
+_canonical_field(text::AbstractString) = string(ncodeunits(text), ":", text)
+canonical_scalar(x::Pair) = string("pair[", _canonical_field(canonical_scalar(first(x))),
+                                 _canonical_field(canonical_scalar(last(x))), "]")
+canonical_scalar(x::Tuple) = string("tuple[",
+    join((_canonical_field(canonical_scalar(value)) for value in x)), "]")
+canonical_scalar(x::NamedTuple) = string("named[",
+    join((_canonical_field(String(name)) *
+          _canonical_field(canonical_scalar(getproperty(x, name))) for name in keys(x))), "]")
+function canonical_scalar(x::AbstractDict)
+    entries = [(canonical_scalar(key), canonical_scalar(value)) for (key, value) in x]
+    sort!(entries; by=first)
+    return string("dict[", join((_canonical_field(key) * _canonical_field(value)
+                                 for (key, value) in entries)), "]")
+end
+canonical_scalar(x::AbstractArray) = string("array<",
+    canonical_scalar(size(x)), ">[",
+    join((_canonical_field(canonical_scalar(value)) for value in x)), "]")
 
 function escape_field(x::AbstractString)
     return replace(String(x), "%" => "%25", "\t" => "%09",
@@ -588,7 +931,7 @@ function _node_row_map(table::RTable)
     return Dict((row.node.alpha, row.node.spin) => row for row in table.rows)
 end
 
-function interpolate_r(table::RTable, alpha::Rational, spin::Rational)
+function interpolate_r(table::RTable, alpha, spin::Rational)
     verify_table(table)
     weights = bilinear_weights(table.grid, alpha, spin)
     rows = _node_row_map(table)
@@ -613,25 +956,88 @@ function interpolate_r(table::RTable, alpha::Rational, spin::Rational)
     return (r=total, margin=maximum(margin_values), vertices=weights)
 end
 
-struct RateInput{T}
-    alpha::BigRational
+function _perfect_integer_root(value::BigInt, degree::Int)
+    value >= 0 || return nothing
+    value <= 1 && return value
+    low = BigInt(0)
+    high = BigInt(1) << cld(ndigits(value, base=2), degree)
+    while low <= high
+        middle = (low + high) >> 1
+        powered = middle^degree
+        powered == value && return middle
+        powered < value ? (low = middle + 1) : (high = middle - 1)
+    end
+    return nothing
+end
+
+function _rational_25th_root(value::Rational)
+    value > 0 || return nothing
+    numerator_root = _perfect_integer_root(BigInt(numerator(value)), 25)
+    denominator_root = _perfect_integer_root(BigInt(denominator(value)), 25)
+    (isnothing(numerator_root) || isnothing(denominator_root)) && return nothing
+    return BigRational(numerator_root, denominator_root)
+end
+
+struct RateInput{A,T}
+    alpha::A
+    alpha25::BigRational
     spin::BigRational
     mu_eV::T
     mu25_eV25::BigRational
     row_id::Int
     omega_h_eV::T
     threshold_gamma_eV::T
-    function RateInput(alpha::Rational, spin::Rational, mu_eV::T,
+    mu_origins::Tuple{Vararg{String}}
+    function RateInput(alpha, spin::Rational, mu_eV::T,
                        mu25_eV25::Rational, row_id::Integer,
-                       omega_h_eV::T, threshold_gamma_eV::T) where {T}
-        a = BigRational(BigInt(numerator(alpha)), BigInt(denominator(alpha)))
+                       omega_h_eV::T, threshold_gamma_eV::T;
+                       alpha25_eV25=nothing, mu_origins=()) where {T}
+        a = if alpha isa Rational
+            BigRational(BigInt(numerator(alpha)), BigInt(denominator(alpha)))
+        elseif alpha isa Nemo.ArbFieldElem
+            Nemo.isfinite(alpha) && Nemo.is_positive(alpha) ||
+                throw(ArgumentError("alpha ball must be finite and certified positive"))
+            isnothing(alpha25_eV25) &&
+                throw(ArgumentError("an Arb alpha requires its exact alpha^25 identity"))
+            root = _rational_25th_root(alpha25_eV25)
+            if !isnothing(root)
+                Nemo.contains_zero(alpha - parent(alpha)(Nemo.QQ(root))) ||
+                    throw(ArgumentError("alpha ball differs from its exact alpha^25 root"))
+                root
+            else
+                alpha_power = alpha^25
+                expected_power = parent(alpha)(Nemo.QQ(alpha25_eV25))
+                Nemo.contains_zero(alpha_power - expected_power) ||
+                    throw(ArgumentError("alpha ball does not enclose its exact alpha^25 identity"))
+                alpha
+            end
+        else
+            throw(ArgumentError("alpha must be an exact rational or an Arb ball"))
+        end
+        alpha25 = if isnothing(alpha25_eV25)
+            a isa Rational || throw(ArgumentError("alpha^25 identity is required"))
+            a^25
+        else
+            value = BigRational(BigInt(numerator(alpha25_eV25)),
+                                BigInt(denominator(alpha25_eV25)))
+            value > 0 || throw(ArgumentError("alpha^25 identity must be positive"))
+            value
+        end
+        a isa Rational && a^25 != alpha25 &&
+            throw(ArgumentError("exact alpha differs from the supplied alpha^25 identity"))
         s = BigRational(BigInt(numerator(spin)), BigInt(denominator(spin)))
         key = BigRational(BigInt(numerator(mu25_eV25)), BigInt(denominator(mu25_eV25)))
-        a > 0 || throw(ArgumentError("alpha must be positive"))
+        if a isa Rational
+            a > 0 || throw(ArgumentError("alpha must be positive"))
+        end
         0 < s < 1 || throw(ArgumentError("spin must lie strictly between zero and one"))
         key > 0 || throw(ArgumentError("mu^25 identity must be positive"))
         row_id > 0 || throw(ArgumentError("row_id must be a positive original row index"))
-        new{T}(a, s, mu_eV, key, Int(row_id), omega_h_eV, threshold_gamma_eV)
+        origins = Tuple(String.(collect(mu_origins)))
+        issorted(origins) && allunique(origins) ||
+            throw(ArgumentError("mu origins must be unique and lexicographically ordered"))
+        new{typeof(a),T}(a, alpha25, s, mu_eV, key, Int(row_id),
+                         omega_h_eV, threshold_gamma_eV, origins)
     end
 end
 
@@ -644,6 +1050,7 @@ struct WBinding
     status::Symbol
     mu25_eV25::BigRational
     row_id::Int
+    mu_origins::Tuple{Vararg{String}}
     w_dimensionless::Any
     precision_bits::Int
     run_record_content_sha256::String
@@ -659,8 +1066,25 @@ function WBinding(status::Symbol, mu25_eV25::Rational, row_id::Integer,
                   results_content_sha256::AbstractString,
                   results_compressed_sha256::AbstractString)
     key = BigRational(BigInt(numerator(mu25_eV25)), BigInt(denominator(mu25_eV25)))
-    return WBinding(status, key, Int(row_id), w_dimensionless, Int(precision_bits),
+    return WBinding(status, key, Int(row_id), (), w_dimensionless, Int(precision_bits),
                     String(run_record_content_sha256),
+                    String(run_record_compressed_sha256),
+                    String(results_content_sha256), String(results_compressed_sha256))
+end
+
+function WBinding(status::Symbol, mu25_eV25::Rational, row_id::Integer,
+                  origins, w_dimensionless, precision_bits::Integer,
+                  run_record_content_sha256::AbstractString,
+                  run_record_compressed_sha256::AbstractString,
+                  results_content_sha256::AbstractString,
+                  results_compressed_sha256::AbstractString)
+    key = BigRational(BigInt(numerator(mu25_eV25)), BigInt(denominator(mu25_eV25)))
+    sorted_origins = Tuple(String.(collect(origins)))
+    issorted(sorted_origins) && allunique(sorted_origins) ||
+        throw(Step3Error(:INVALID_W_BINDING,
+                         "w binding origins must be unique and lexicographically ordered"))
+    return WBinding(status, key, Int(row_id), sorted_origins, w_dimensionless,
+                    Int(precision_bits), String(run_record_content_sha256),
                     String(run_record_compressed_sha256),
                     String(results_content_sha256), String(results_compressed_sha256))
 end
@@ -743,6 +1167,195 @@ function load_w_binding(run_record_path::AbstractString, results_path::AbstractS
                     results_content_sha, results_compressed_sha)
 end
 
+struct FrozenWBindingIndex
+    entries::Dict{Tuple{BigRational,Int},WBinding}
+    run_record_content_sha256::String
+    results_content_sha256::String
+    run_record_compressed_sha256::String
+    results_compressed_sha256::String
+    selected_count::Int
+end
+
+function _json_fraction(value, label::AbstractString)
+    object = _json_object(value, label)
+    _json_require_keys(object, ("denominator", "numerator"), label)
+    numerator_value = _canonical_positive_bigint(object["numerator"],
+                                                  string(label, " numerator"))
+    denominator_value = _canonical_positive_bigint(object["denominator"],
+                                                    string(label, " denominator"))
+    gcd(numerator_value, denominator_value) == 1 ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " must be a reduced rational")))
+    return BigRational(numerator_value, denominator_value)
+end
+
+function _json_dyadic(value, label::AbstractString)
+    object = _json_object(value, label)
+    _json_require_keys(object, ("significand", "exponent2"), label)
+    token = _json_string_value(object["significand"], string(label, " significand"))
+    occursin(r"^(?:0|-?[1-9][0-9]*)$", token) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " significand is not canonical")))
+    significand = parse(BigInt, token)
+    exponent_value = _json_integer(object["exponent2"], string(label, " exponent"))
+    abs(exponent_value) <= 1_000_000 ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " exponent exceeds the frozen bound")))
+    if iszero(significand)
+        (token == "0" && iszero(exponent_value)) ||
+            throw(Step3Error(:INVALID_JSON_SCHEMA,
+                             string(label, " zero encoding must be (0,0)")))
+        return BigInt(0)//BigInt(1)
+    end
+    isodd(significand) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " nonzero significand must be odd")))
+    exponent = Int(exponent_value)
+    return exponent >= 0 ?
+        (significand * (BigInt(2)^exponent))//BigInt(1) :
+        significand//(BigInt(2)^(-exponent))
+end
+
+function _mu_origin_vector(value, label::AbstractString)
+    value isa Vector ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA, string(label, " must be an array")))
+    origins = String[_json_string_value(item, label) for item in value]
+    issorted(origins) && allunique(origins) ||
+        throw(Step3Error(:INVALID_JSON_SCHEMA,
+                         string(label, " must be unique and lexicographically ordered")))
+    return origins
+end
+
+function load_w_bindings_json(run_record_path::AbstractString,
+                              results_path::AbstractString,
+                              mu_keys::FrozenMuKeyList;
+                              expected_identity::NamedTuple=FROZEN_W_IDENTITIES,
+                              expected_mu_keys_sha256::AbstractString=FROZEN_MU_KEYS_SHA256,
+                              expected_count::Integer=FROZEN_W_SELECTED_COUNT,
+                              field::Nemo.ArbField=Nemo.ArbField(402))
+    Nemo.precision(field) == 402 ||
+        throw(Step3Error(:W_PRECISION_MISMATCH,
+                         "released w data must be decoded at 402 bits"))
+    mu_keys.content_sha256 == expected_mu_keys_sha256 ||
+        throw(Step3Error(:W_IDENTITY_MISMATCH,
+                         "w reader was not given the frozen mu-key list"))
+    for identity_key in (:run_record_content_sha256,
+                         :run_record_compressed_sha256,
+                         :results_content_sha256,
+                         :results_compressed_sha256)
+        haskey(expected_identity, identity_key) &&
+            occursin(r"^[0-9a-f]{64}$", getproperty(expected_identity, identity_key)) ||
+            throw(Step3Error(:INVALID_IDENTITY,
+                             "w artifact identity must contain four SHA-256 digests"))
+    end
+    isfile(run_record_path) && isfile(results_path) ||
+        throw(Step3Error(:INPUT_UNAVAILABLE, "released plain w files are unavailable"))
+    run_bytes = read(run_record_path)
+    results_bytes = read(results_path)
+    run_content_sha = bytes2hex(SHA.sha256(run_bytes))
+    results_content_sha = bytes2hex(SHA.sha256(results_bytes))
+    run_content_sha == expected_identity.run_record_content_sha256 ||
+        throw(Step3Error(:W_IDENTITY_MISMATCH, "run-record content digest differs"))
+    results_content_sha == expected_identity.results_content_sha256 ||
+        throw(Step3Error(:W_IDENTITY_MISMATCH, "results content digest differs"))
+    run_record = _json_object(parse_step3_json(run_bytes), "w run record")
+    get(run_record, "schema", nothing) == "cyax-0252-step2a-w-run-v2" ||
+        throw(Step3Error(:INVALID_W_RUN_RECORD, "w run schema differs"))
+    (get(run_record, "status", nothing) == "COMPLETE" &&
+     get(run_record, "precision_bits", nothing) == 402 &&
+     get(run_record, "selected_count", nothing) == expected_count &&
+     get(run_record, "completed_count", nothing) == expected_count &&
+     get(run_record, "output_file", nothing) == "w-results.jsonl" &&
+     get(run_record, "output_sha256", nothing) == results_content_sha) ||
+        throw(Step3Error(:INVALID_W_RUN_RECORD,
+                         "w run is incomplete or does not bind the JSONL content"))
+    (!isempty(results_bytes) && last(results_bytes) == UInt8('\n')) ||
+        throw(Step3Error(:INVALID_W_RESULTS, "w JSONL must end with LF"))
+    text = try
+        String(results_bytes)
+    catch
+        throw(Step3Error(:INVALID_W_RESULTS, "w JSONL is not valid UTF-8"))
+    end
+    isvalid(text) || throw(Step3Error(:INVALID_W_RESULTS, "w JSONL is not valid UTF-8"))
+    lines = split(chop(text; tail=1), '\n'; keepempty=true)
+    length(lines) == expected_count ||
+        throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                         "w JSONL record count differs from the complete run"))
+    key_index = Dict(entry.mu25_eV25 => entry for entry in mu_keys.entries)
+    entries = Dict{Tuple{BigRational,Int},WBinding}()
+    for (line_number, line) in enumerate(lines)
+        isempty(line) && throw(Step3Error(:INVALID_W_RESULTS,
+                                          "w JSONL contains an empty record"))
+        record = _json_object(parse_step3_json(codeunits(line)), "w result")
+        _json_require_keys(record,
+            ("mu_id", "row_id", "a_star", "alpha", "alpha_low",
+             "alpha_boundary_used", "ratio_at_alpha", "ratio_at_alpha_low", "w", "status"),
+            "w result")
+        record["status"] == "COMPLETE" ||
+            throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                             "released w JSONL contains a non-COMPLETE result"))
+        mu_id = _json_object(record["mu_id"], "w mu_id")
+        _json_require_keys(mu_id, ("mu25_eV25", "origins"), "w mu_id")
+        key = _json_fraction(mu_id["mu25_eV25"], "w mu^25")
+        origins = _mu_origin_vector(mu_id["origins"], "w origins")
+        expected_key = get(key_index, key, nothing)
+        isnothing(expected_key) &&
+            throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                             "w result contains a mu^25 key outside the frozen key list"))
+        origins == expected_key.origins ||
+            throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                             "w result origins differ from the frozen mu-key entry"))
+        row_big = _json_integer(record["row_id"], "w row_id")
+        1 <= row_big <= typemax(Int) ||
+            throw(Step3Error(:INVALID_W_RESULTS, "w row_id is outside the supported range"))
+        row_id = Int(row_big)
+        a_star = _json_fraction(record["a_star"], "w spin")
+        0 < a_star < 1 ||
+            throw(Step3Error(:INVALID_W_RESULTS, "w spin is outside (0,1)"))
+        for field_name in ("alpha", "alpha_boundary_used",
+                           "ratio_at_alpha", "ratio_at_alpha_low")
+            _json_dyadic(record[field_name], string("w ", field_name))
+        end
+        alpha_low = _json_fraction(record["alpha_low"], "w alpha_low")
+        alpha_low == ALPHA_LOW ||
+            throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                             "w result alpha_low differs from the frozen cutoff"))
+        w_exact = _json_dyadic(record["w"], "w value")
+        w_exact >= 0 ||
+            throw(Step3Error(:INVALID_W_VALUE, "dimensionless w must be nonnegative"))
+        pair_key = (key, row_id)
+        haskey(entries, pair_key) &&
+            throw(Step3Error(:W_BINDING_INTEGRITY_FAILURE,
+                             "w results contain a duplicate mu^25/original-row pair"))
+        w_value = field(Nemo.QQ(w_exact))
+        entries[pair_key] = WBinding(:COMPLETE, key, row_id, Tuple(origins),
+            w_value, 402, run_content_sha, expected_identity.run_record_compressed_sha256,
+            results_content_sha, expected_identity.results_compressed_sha256)
+    end
+    return FrozenWBindingIndex(entries, run_content_sha, results_content_sha,
+        expected_identity.run_record_compressed_sha256,
+        expected_identity.results_compressed_sha256, Int(expected_count))
+end
+
+function w_binding_for(index::FrozenWBindingIndex, mu25_eV25::Rational,
+                       row_id::Integer)
+    key = BigRational(BigInt(numerator(mu25_eV25)), BigInt(denominator(mu25_eV25)))
+    return get(index.entries, (key, Int(row_id)), nothing)
+end
+
+function production_w_lookup(index::FrozenWBindingIndex)
+    return (mu25_eV25, row_id) -> w_binding_for(index, mu25_eV25, row_id)
+end
+
+function rate_input_from_mu_key(alpha, spin::Rational, mu_eV,
+                                mu_key::MuKey, row_id::Integer,
+                                omega_h_eV, threshold_gamma_eV;
+                                alpha25_eV25=nothing)
+    return RateInput(alpha, spin, mu_eV, mu_key.mu25_eV25, row_id,
+                     omega_h_eV, threshold_gamma_eV;
+                     alpha25_eV25, mu_origins=mu_key.origins)
+end
+
 struct SuperRadPoint
     status::Symbol
     omega_r_eV::Any
@@ -811,6 +1424,7 @@ function _valid_w_binding(entry, input::RateInput)
     entry.status == :COMPLETE || return false
     entry.mu25_eV25 == input.mu25_eV25 || return false
     entry.row_id == input.row_id || return false
+    entry.mu_origins == input.mu_origins || return false
     entry.precision_bits == 402 || return false
     entry.run_record_content_sha256 == FROZEN_W_IDENTITIES.run_record_content_sha256 || return false
     entry.run_record_compressed_sha256 == FROZEN_W_IDENTITIES.run_record_compressed_sha256 || return false
@@ -835,11 +1449,11 @@ function production_rate(input::RateInput, table::RTable;
                          alpha_low::Rational=ALPHA_LOW)
     alpha_low == ALPHA_LOW ||
         throw(Step3Error(:ALPHA_LOW_MISMATCH, "production dispatch requires frozen alpha_low=1/50"))
-    if input.alpha < GRID_SWITCH
+    if input.alpha25 < GRID_SWITCH^25
         isnothing(seam_discrepancy) &&
             return RateResult(:unresolved, :low_table, nothing, nothing, nothing,
                               nothing, nothing, nothing, nothing, :seam_bound_unavailable)
-        projected_alpha = max(input.alpha, alpha_low)
+        projected_alpha = input.alpha25 < BigRational(alpha_low)^25 ? alpha_low : input.alpha
         interp = try
             interpolate_r(table, projected_alpha, input.spin)
         catch err
@@ -857,7 +1471,7 @@ function production_rate(input::RateInput, table::RTable;
                                    _arb(parent(h), seam_discrepancy))
         w_width = nothing
         delta = base_delta
-        if input.alpha < alpha_low
+        if input.alpha25 < BigRational(alpha_low)^25
             entry = w_lookup(input.mu25_eV25, input.row_id)
             if !_valid_w_binding(entry, input)
                 return RateResult(:unresolved, :low_table, nothing, nothing, nothing,
@@ -880,13 +1494,13 @@ function production_rate(input::RateInput, table::RTable;
                               nothing, nothing, w_width, nothing, :invalid_horizon_frequency)
         return RateResult(:finite, :low_table, w_production, gamma_low, gamma_high,
                           omega_r, delta, w_width, saturation, :ok;
-                          w_run_record_content_sha256=input.alpha < alpha_low ?
+                          w_run_record_content_sha256=input.alpha25 < BigRational(alpha_low)^25 ?
                               FROZEN_W_IDENTITIES.run_record_content_sha256 : nothing,
-                          w_run_record_compressed_sha256=input.alpha < alpha_low ?
+                          w_run_record_compressed_sha256=input.alpha25 < BigRational(alpha_low)^25 ?
                               FROZEN_W_IDENTITIES.run_record_compressed_sha256 : nothing,
-                          w_results_content_sha256=input.alpha < alpha_low ?
+                          w_results_content_sha256=input.alpha25 < BigRational(alpha_low)^25 ?
                               FROZEN_W_IDENTITIES.results_content_sha256 : nothing,
-                          w_results_compressed_sha256=input.alpha < alpha_low ?
+                          w_results_compressed_sha256=input.alpha25 < BigRational(alpha_low)^25 ?
                               FROZEN_W_IDENTITIES.results_compressed_sha256 : nothing)
     end
 
