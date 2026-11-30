@@ -191,13 +191,15 @@ struct SuperRadReferenceInventory
     duplicate_point_pairs::Matrix{Int64} # one-based repeated-row/first-row pairs
     simplex_vertices::Matrix{UInt64} # zero-based source simplex order
     coplanar_rows::Matrix{Int64} # raw SciPy point/facet/nearest-vertex indices
+    neighbors::Union{Nothing,Matrix{Int64}} # raw SciPy -1/zero-based neighbor indices
     metadata::NamedTuple
 end
 
 function SuperRadReferenceInventory(role::Symbol, nan_transform_simplices,
                                     nonincident_points, simplex_vertices,
                                     coplanar_rows, metadata::NamedTuple;
-                                    duplicate_point_pairs=zeros(Int64, 0, 2))
+                                    duplicate_point_pairs=zeros(Int64, 0, 2),
+                                    neighbors=nothing)
     required = (:source_sha256, :python_version, :numpy_version,
                 :scipy_version, :qhull_version, :qhull_options)
     all(key -> haskey(metadata, key) && !isempty(string(getproperty(metadata, key))),
@@ -231,8 +233,15 @@ function SuperRadReferenceInventory(role::Symbol, nan_transform_simplices,
         issorted(collect(eachrow(duplicates)); by=first) ||
         throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
                          "duplicate point rows must be ordered one-based repeated/first pairs"))
+    reference_neighbors = isnothing(neighbors) ? nothing : Matrix{Int64}(neighbors)
+    if !isnothing(reference_neighbors)
+        size(reference_neighbors) == (size(vertices, 1), 3) &&
+            all(index -> -1 <= index < size(vertices, 1), reference_neighbors) ||
+            throw(Step3Error(:INVALID_REFERENCE_INVENTORY,
+                             "SciPy neighbor rows must use -1 or zero-based simplex indices"))
+    end
     return SuperRadReferenceInventory(role, nan_rows, nonincident, duplicates,
-                                      vertices, rows, metadata)
+                                      vertices, rows, reference_neighbors, metadata)
 end
 
 function _superrad_duplicate_coordinate_pairs(points::AbstractMatrix{Float64})
@@ -267,6 +276,13 @@ function verify_superrad_reference_inventory(data::SuperRadTriangulation,
     inventory.simplex_vertices == data.simplices ||
         throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
                          "reference and Julia simplex vertex incidence differs"))
+    if !isnothing(inventory.neighbors)
+        normalized_neighbors = map(index -> index < 0 ? 0 : index + 1,
+                                   inventory.neighbors)
+        normalized_neighbors == data.neighbors ||
+            throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
+                             "reference SciPy and reconstructed Julia neighbors differ"))
+    end
     inventory.duplicate_point_pairs == _superrad_duplicate_coordinate_pairs(data.points) ||
         throw(Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
                          "reference and Julia duplicate point rows differ"))
@@ -293,7 +309,9 @@ function verify_superrad_reference_inventory(data::SuperRadTriangulation,
                             ("nonincident", inventory.nonincident_points),
                             ("duplicate-pairs", inventory.duplicate_point_pairs),
                             ("vertices", inventory.simplex_vertices),
-                            ("coplanar", inventory.coplanar_rows))
+                            ("coplanar", inventory.coplanar_rows),
+                            ("neighbors", isnothing(inventory.neighbors) ?
+                                zeros(Int64, 0, 3) : inventory.neighbors))
         print(io, label, ':', size(values), '\n')
         write(io, reinterpret(UInt8, vec(values)))
     end
@@ -303,6 +321,8 @@ end
 function superrad_triangulation_inventory(data::SuperRadTriangulation)
     duplicate_point_pairs = _superrad_duplicate_coordinate_pairs(data.points)
     return (role=data.role,
+            simplex_vertices=copy(data.simplices),
+            neighbors=copy(data.neighbors),
             nan_transform_simplices=copy(data.invalid_transform_simplices),
             zero_area_simplices=copy(data.zero_area_simplices),
             ill_conditioned_simplices=copy(data.ill_conditioned_simplices),
@@ -503,38 +523,35 @@ function verify_superrad_triangulation(data::SuperRadTriangulation)
     return data.content_sha256
 end
 
-"""Hash-before-decode reader for a fixed schema-v1 Qhull geometry asset.
+"""Read and verify a plain role-bound geometry asset before decoding it.
 
-The uncompressed payload is the `CYAX252-SR-TRI` binary format documented by
+The payload uses the `CYAX252-SR-TRI` binary format documented by
 `encode_superrad_triangulation`: an ordered point table followed by ordered
-zero-based simplex rows. The compressed and content SHA-256 values bind each
-role-specific file. `decompress_zstd` is only the compression adapter; the
-port validates and consumes the bound points and simplices directly.
+zero-based simplex rows. Its schema, role and content SHA-256 are checked
+before decoding.
 """
+function read_superrad_triangulation_asset(bytes::AbstractVector{UInt8};
+        expected_role::Symbol, expected_schema_version::Integer,
+        expected_content_sha256::AbstractString)
+    occursin(r"^[0-9a-f]{64}$", expected_content_sha256) ||
+        throw(Step3Error(:INVALID_IDENTITY, "triangulation content identity is not SHA-256"))
+    expected_schema_version == SUPERRAD_TRIANGULATION_VERSION ||
+        throw(Step3Error(:INVALID_TRIANGULATION,
+                         "geometry manifest schema version is unsupported"))
+    bytes2hex(SHA.sha256(bytes)) == expected_content_sha256 ||
+        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                         "plain triangulation content digest differs"))
+    return parse_superrad_triangulation(bytes; expected_role)
+end
+
+"""Read a plain geometry asset using its role, schema and content identities."""
 function load_superrad_triangulation(path::AbstractString;
-                                     decompress_zstd::Function,
-                                     expected_role::Symbol,
-                                     expected_content_sha256::AbstractString,
-                                     expected_compressed_sha256::AbstractString)
-    for digest in (expected_content_sha256, expected_compressed_sha256)
-        occursin(r"^[0-9a-f]{64}$", digest) ||
-            throw(Step3Error(:INVALID_IDENTITY, "triangulation identity is not SHA-256"))
-    end
+        expected_role::Symbol, expected_schema_version::Integer,
+        expected_content_sha256::AbstractString)
     isfile(path) || throw(Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
-                                     "bound SuperRad triangulation file is unavailable"))
-    compressed = read(path)
-    compressed_digest = bytes2hex(SHA.sha256(compressed))
-    compressed_digest == expected_compressed_sha256 ||
-        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
-                         "compressed triangulation digest differs"))
-    content = decompress_zstd(compressed)
-    content isa AbstractVector{UInt8} ||
-        throw(Step3Error(:INVALID_TRIANGULATION, "zstd adapter must return bytes"))
-    bytes2hex(SHA.sha256(content)) == expected_content_sha256 ||
-        throw(Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
-                         "uncompressed triangulation digest differs"))
-    return parse_superrad_triangulation(content; expected_role,
-                                        compressed_sha256=compressed_digest)
+                                     "bound SuperRad plain geometry file is unavailable"))
+    return read_superrad_triangulation_asset(read(path); expected_role,
+        expected_schema_version, expected_content_sha256)
 end
 
 function bind_superrad_triangulation(data::SuperRadTriangulation,
@@ -754,6 +771,13 @@ function _locate_superrad_simplex(data::SuperRadTriangulation,
     min_spin, max_spin = extrema(@view data.points[:, 2])
     (y < min_y - eps_box || y > max_y + eps_box ||
      spin < min_spin - eps_box || spin > max_spin + eps_box) && return nothing
+    # This port is intentionally not a literal SciPy walk: the source begins
+    # its lifted-facet walk at simplex zero and crosses the first negative
+    # barycentric coordinate; this local locator seeds from the nearest vertex
+    # and crosses argmin(weights). Its transforms use the fixed 2×2 adjugate
+    # formula rather than SciPy's LU solve. The ordered scan below is the
+    # fail-closed fallback; the frozen boundary and neighbor inventories bind
+    # the outcomes that this alternate search can affect.
     npoints = size(data.points, 1)
     nearest, nearest_distance = 0, Inf
     for point in 1:npoints
@@ -918,7 +942,7 @@ function preflight_superrad_archives(fits_path::AbstractString,
         "bmat2" => (shape=(3, 11), descriptor="<f8"),
         "cmat2" => (shape=(11,), descriptor="<f8"))
     grid_members = Dict(key => (shape=SUPERRAD_GRID_SHAPE, descriptor="<f8")
-                        for key in ("y", "a", "alpha", "wr", "wi"))
+                        for key in ("y", "a", "alpha", "wr", "wi", "dwr"))
     fits = preflight_superrad_npz(fits_path; expected_sha256=fits_sha256,
                                   expected_members=fits_members)
     grid = preflight_superrad_npz(grid_path; expected_sha256=grid_sha256,
@@ -1553,6 +1577,62 @@ function _superrad_validation_output(result)
     return result
 end
 
+function _superrad_json_safe(value)
+    value === nothing && return nothing
+    value isa Bool && return value
+    value isa Symbol && return String(value)
+    value isa AbstractString && return String(value)
+    value isa BigFloat && return _s1_exact_text(value)
+    value isa AbstractFloat && return bitstring(value)
+    value isa Integer && return value
+    value isa Rational && return (numerator=string(numerator(value)),
+                                  denominator=string(denominator(value)))
+    value isa Complex && return (real=_superrad_json_safe(real(value)),
+                                 imag=_superrad_json_safe(imag(value)))
+    value isa NamedTuple && return NamedTuple{keys(value)}(
+        Tuple(_superrad_json_safe(getproperty(value, key)) for key in keys(value)))
+    if value isa AbstractDict
+        return Dict{String,Any}(String(key) => _superrad_json_safe(item)
+                                for (key, item) in value)
+    elseif value isa AbstractArray
+        return (shape=Tuple(Int(dimension) for dimension in size(value)),
+                linear_order="Julia column-major",
+                values=Tuple(_superrad_json_safe(item) for item in value))
+    elseif value isa Tuple
+        return Tuple(_superrad_json_safe(item) for item in value)
+    end
+    throw(ArgumentError(string("unsupported frozen comparison value: ",
+                               nameof(typeof(value)))))
+end
+
+function _superrad_comparison_stage_record(result::NamedTuple)
+    comparisons = Tuple((
+        coordinate=comparison.coordinate,
+        input_bits=(alpha=bitstring(Float64(comparison.coordinate.alpha)),
+                    spin=bitstring(Float64(comparison.coordinate.spin)),
+                    mu_eV=bitstring(Float64(comparison.coordinate.mu_eV)),
+                    rg_eV_inverse=bitstring(Float64(comparison.coordinate.rg_eV_inverse))),
+        julia_values=comparison.values,
+        reference_values=comparison.reference_values,
+        julia_output_identities=comparison.julia_output_identities,
+        reference_output_identities=comparison.reference_output_identities,
+        julia_finite_mask=comparison.julia_finite_mask,
+        reference_finite_mask=comparison.reference_finite_mask,
+        relative_errors=comparison.relative_errors,
+        s1_checks=comparison.s1_checks,
+        boundary_split=comparison.boundary_split,
+        failures=comparison.failures,
+        status=comparison.status)
+        for comparison in result.results)
+    return _superrad_json_safe((
+        schema="cyax252-superrad-comparison-record-v1",
+        manifest_sha256=result.manifest_sha256,
+        point_count=result.point_count,
+        failure_count=result.failure_count,
+        maximum_relative_errors=result.maximum_relative_errors,
+        comparisons))
+end
+
 """Validate a previously generated pure-Julia pre-entry guard record."""
 function verify_superrad_preentry_guard_record(manifest::NamedTuple,
                                                guard_record::NamedTuple)
@@ -1773,7 +1853,7 @@ function _s1_local_boundary_check!(values::NamedTuple, relation::Symbol,
     finite_grid = all(value -> value isa Real && isfinite(value),
         (values.I_r, values.I_i, values.r, values.j,
          values.omega_r_eV, values.w_eV))
-    expected_outside = relation === :above
+    expected_outside = values.expected_beyond_grid_nan
     correct = is_grid && if expected_outside
         values.status === :NON_SUPERRADIANT && values.non_superradiant &&
         values.expected_beyond_grid_nan && values.I_r isa Real &&
@@ -1789,7 +1869,8 @@ function _s1_local_boundary_check!(values::NamedTuple, relation::Symbol,
         values.domain_status === :inside_grid
     end
     push!(checks, (field=:local_boundary_decision, side,
-                   relation, expected=expected_outside ? :NON_SUPERRADIANT : :FINITE,
+                   relation, locator_expected_nan=expected_outside,
+                   expected=expected_outside ? :NON_SUPERRADIANT : :FINITE,
                    observed=values.status, finite_grid,
                    saturation_strip=values.saturation_strip,
                    status=correct ? :PASSED : :FAILED))
@@ -1797,6 +1878,79 @@ function _s1_local_boundary_check!(values::NamedTuple, relation::Symbol,
         (field=:local_boundary_decision, category=:BOUNDARY_LOCAL_DECISION_MISMATCH,
          detail="boundary control did not follow the local closed-domain/hull rule"))
     return correct
+end
+
+function _s1_fit_growth_bound(fit_j::NamedTuple, fit_r::NamedTuple)
+    u = BigFloat(32) * BigFloat(eps(Float64))
+    b = u / (1 - u)
+    delta_r = BigFloat(fit_r.O) - BigFloat(fit_r.r_fit)
+    iszero(delta_r) && return nothing
+    p_r = BigFloat(fit_r.j_fit) / delta_r
+    jfit, rfit = BigFloat(fit_j.j_fit), BigFloat(fit_r.j_fit)
+    return b * abs(p_r) * abs(delta_r) +
+           (1 + b) * abs(p_r) * b *
+               (abs(BigFloat(fit_r.O)) + abs(BigFloat(fit_r.r_fit))) +
+           u * max(abs(jfit), abs(rfit))
+end
+
+function _s1_default_fit_dispatch_checks!(julia_values::NamedTuple,
+                                          reference_values::NamedTuple,
+                                          coordinate, errors, failures)
+    checks = NamedTuple[]
+    (julia_values.branch === :fit && reference_values.branch === :fit) ||
+        return checks
+    fit_valid_agrees = julia_values.fit_valid == reference_values.fit_valid
+    push!(checks, (field=:fit_valid_observed,
+                   julia=julia_values.fit_valid,
+                   reference=reference_values.fit_valid,
+                   status=fit_valid_agrees ? :PASSED : :FAILED))
+    fit_valid_agrees || return checks
+    if !reference_values.fit_valid
+        push!(checks, (field=:default_fit_dispatch, status=:NOT_APPLICABLE,
+                       reason=:reference_fit_validity_false,
+                       observed_validity=reference_values.fit_valid))
+        return checks
+    end
+    fit_j, fit_r = julia_values.fit_operands, reference_values.fit_operands
+    (fit_j isa NamedTuple && fit_r isa NamedTuple) || begin
+        push!(failures, (field=:default_fit_dispatch,
+                         category=:MISSING_FIT_OPERANDS,
+                         detail="fit-valid default dispatch requires frozen fit operands"))
+        push!(checks, (field=:default_fit_dispatch, status=:INVALID_OPERANDS))
+        return checks
+    end
+    growth_bound = _s1_fit_growth_bound(fit_j, fit_r)
+    isnothing(growth_bound) && begin
+        push!(failures, (field=:default_fit_dispatch,
+                         category=:FIT_ZERO_DIFFERENCE_MISMATCH,
+                         detail="default fit growth bound requires nonzero reference O-r"))
+        push!(checks, (field=:default_fit_dispatch, status=:INVALID_REFERENCE_BOUND))
+        return checks
+    end
+    rg = BigFloat(coordinate.rg_eV_inverse)
+    u = BigFloat(32) * BigFloat(eps(Float64))
+    r_bound = u * max(abs(BigFloat(julia_values.r)),
+                      abs(BigFloat(reference_values.r)))
+    omega_r_bound = r_bound / rg + u * max(
+        abs(BigFloat(julia_values.omega_r_eV)),
+        abs(BigFloat(reference_values.omega_r_eV)))
+    w_bound = growth_bound / rg + u * max(
+        abs(BigFloat(julia_values.w_eV)), abs(BigFloat(reference_values.w_eV)))
+    push!(checks, _s1_metric!(:dispatch_r, julia_values.r,
+        reference_values.r, r_bound, errors, failures))
+    push!(checks, _s1_metric!(:dispatch_j, julia_values.j,
+        reference_values.j, growth_bound, errors, failures))
+    push!(checks, _s1_metric!(:dispatch_omega_r_eV, julia_values.omega_r_eV,
+        reference_values.omega_r_eV, omega_r_bound, errors, failures))
+    push!(checks, _s1_metric!(:dispatch_w_eV, julia_values.w_eV,
+        reference_values.w_eV, w_bound, errors, failures))
+    push!(checks, (field=:default_fit_growth_bound_operands, status=:RECORDED,
+        growth_bound=_s1_exact_text(growth_bound),
+        omega_r_bound=_s1_exact_text(omega_r_bound),
+        w_eV_bound=_s1_exact_text(w_bound),
+        fit_valid_observed=reference_values.fit_valid,
+        rg_eV_inverse=_superrad_value_identity(coordinate.rg_eV_inverse)))
+    return checks
 end
 
 function _s1_fit_checks!(julia_values::NamedTuple, reference_values::NamedTuple,
@@ -1817,7 +1971,6 @@ function _s1_fit_checks!(julia_values::NamedTuple, reference_values::NamedTuple,
         return checks
     end
     u = BigFloat(32) * BigFloat(eps(Float64))
-    b = u / (1 - u)
     push!(checks, _s1_relative_metric!(:fit_r, fit_j.r_fit, fit_r.r_fit,
                                        errors, failures))
     push!(checks, _s1_relative_metric!(:fit_O, fit_j.O, fit_r.O,
@@ -1840,10 +1993,7 @@ function _s1_fit_checks!(julia_values::NamedTuple, reference_values::NamedTuple,
     p_j, p_r = jfit / delta_j, rfit / delta_r
     push!(checks, _s1_relative_metric!(:fit_P_reconstructed, p_j, p_r,
                                        errors, failures))
-    bound = b * abs(p_r) * abs(delta_r) +
-            (1 + b) * abs(p_r) * b *
-                (abs(BigFloat(fit_r.O)) + abs(BigFloat(fit_r.r_fit))) +
-            u * max(abs(jfit), abs(rfit))
+    bound = _s1_fit_growth_bound(fit_j, fit_r)
     push!(checks, _s1_metric!(:fit_j, fit_j.j_fit, fit_r.j_fit,
                               bound, errors, failures))
     push!(checks, _s1_relative_metric!(:fit_real_eV,
@@ -1889,8 +2039,7 @@ function _s1_compare_outputs(julia_values::NamedTuple,
     relation_j = _superrad_relation_to_hull(julia_values.y)
     relation_r = _superrad_relation_to_hull(reference_values.y)
     boundary_control = startswith(String(coordinate.id), "map-boundary-")
-    split = boundary_control && relation_j != relation_r &&
-            (relation_j === :above || relation_r === :above)
+    split = boundary_control && relation_j != relation_r
     local_j, local_r = true, true
     if boundary_control
         local_j = _s1_local_boundary_check!(julia_values, relation_j,
@@ -1917,7 +2066,8 @@ function _s1_compare_outputs(julia_values::NamedTuple,
             reference_values.r, errors, failures))
     end
 
-    both_closed = relation_j !== :above && relation_r !== :above
+    both_closed = !julia_values.expected_beyond_grid_nan &&
+                  !reference_values.expected_beyond_grid_nan
     grid_values_applicable = julia_values.branch === :grid &&
                              reference_values.branch === :grid && both_closed
     if grid_values_applicable
@@ -1990,21 +2140,30 @@ function _s1_compare_outputs(julia_values::NamedTuple,
                 push!(failures, (field, category=:COMPARISON_LABEL_MISMATCH,
                                  detail=string(field, " classification differs")))
         end
-    elseif local_j && local_r
-        push!(checks, (field=:boundary_split, status=:RECORDED,
+    end
+    if boundary_control
+        push!(checks, (field=:boundary_split,
+            status=split ? :RECORDED : :NO_SPLIT,
             relation_julia=relation_j, relation_reference=relation_r,
+            locator_nan=(julia_values.expected_beyond_grid_nan,
+                         reference_values.expected_beyond_grid_nan),
+            local_checks_passed=(local_j, local_r),
             local_statuses=(julia_values.status, reference_values.status),
             grid_cross_comparison=grid_values_applicable ? :APPLICABLE : :INAPPLICABLE,
-            dependent_categorical_comparisons=:INAPPLICABLE,
+            dependent_categorical_comparisons=split ? :INAPPLICABLE : :APPLICABLE,
             fit_valid_comparison=:APPLICABLE,
-            reason=grid_values_applicable ? :both_queries_closed_domain :
-                                           :different_y_regimes))
+            reason=split ? :different_y_regimes : :same_y_regime))
     end
     append!(checks, _s1_fit_checks!(julia_values, reference_values,
                                     coordinate, errors, failures))
-    boundary_record = split && local_j && local_r ?
-        (relation_julia=relation_j, relation_reference=relation_r,
+    append!(checks, _s1_default_fit_dispatch_checks!(
+        julia_values, reference_values, coordinate, errors, failures))
+    boundary_record = boundary_control ?
+        (split, relation_julia=relation_j, relation_reference=relation_r,
+         local_checks_passed=(local_j, local_r),
          julia_status=julia_values.status, reference_status=reference_values.status,
+         locator_nan=(julia_values.expected_beyond_grid_nan,
+                      reference_values.expected_beyond_grid_nan),
          grid_cross_comparison=grid_values_applicable ? :APPLICABLE : :INAPPLICABLE) : nothing
     return (failures=failures, checks=Tuple(checks), boundary_split=boundary_record)
 end
@@ -2322,13 +2481,7 @@ function run_superrad_pycall_triangulation_validation(
         coordinate -> _superrad_validation_output(
             reference_session.evaluator(coordinate));
         collision_guard=(coordinates -> coordinates === manifest.coordinates)),
-        result -> (manifest_sha256=result.manifest_sha256,
-                   failure_count=result.failure_count,
-                   point_count=result.point_count,
-                   maximum_relative_errors=Tuple(
-                       (field=String(field), bits=bitstring(value))
-                       for (field, value) in sort!(collect(result.maximum_relative_errors);
-                                                   by=pair -> String(pair.first)))))
+        _superrad_comparison_stage_record)
     isnothing(comparison_stage.failure) || return failed_result(comparison_stage.failure)
     comparison_batch = comparison_stage.value
 

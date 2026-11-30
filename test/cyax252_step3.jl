@@ -170,13 +170,26 @@ function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
                   0.6 <= coordinate.spin <= 0.995
     branch = grid_domain ? :grid : :fit
     beyond = grid_domain && map.y > 1
-    real_ordinate = grid_domain && !beyond ?
-                     (isnothing(r) ? coordinate.alpha * I_r : r) : nothing
-    imaginary_growth = grid_domain && !beyond ?
-                       (isnothing(j) ? exp(I_i) * (omega_h - real_ordinate) : j) :
-                       nothing
-    grid_real = !grid_domain ? nothing : beyond ? NaN : I_r
-    grid_imaginary = !grid_domain ? nothing : beyond ? NaN : I_i
+    if grid_domain
+        real_ordinate = !beyond ?
+            (isnothing(r) ? coordinate.alpha * I_r : r) : nothing
+        imaginary_growth = !beyond ?
+            (isnothing(j) ? exp(I_i) * (omega_h - real_ordinate) : j) : nothing
+        grid_real = beyond ? NaN : I_r
+        grid_imaginary = beyond ? NaN : I_i
+        status = beyond ? :NON_SUPERRADIANT : :FINITE
+        domain_status = beyond ? :outside_y_gt_one : :inside_grid
+    else
+        real_ordinate = fit_valid ?
+            (isnothing(r) ? fit_operands.r_fit : r) : nothing
+        imaginary_growth = fit_valid ?
+            (isnothing(j) ? fit_operands.j_fit : j) : nothing
+        grid_real, grid_imaginary = nothing, nothing
+        status = fit_valid ? :FINITE : :UNRESOLVED
+        domain_status = :outside_grid_domain
+    end
+    saturation_strip = status === :FINITE ?
+        S3._saturation_strip(omega_h, real_ordinate) : nothing
     return (y=map.y, L=map.L, O=omega_h, I_r=grid_real,
         I_i=grid_imaginary, r=real_ordinate, j=imaginary_growth,
         omega_r_eV=isnothing(real_ordinate) ? nothing : real_ordinate / rg,
@@ -184,11 +197,9 @@ function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
         fit_real_eV=fit_valid ? fit_operands.r_fit / rg : NaN,
         fit_imaginary_eV=fit_valid ? fit_operands.j_fit / rg : NaN,
         map_operands=map.map_operands, fit_operands, fit_valid, branch,
-        status=beyond ? :NON_SUPERRADIANT : :FINITE,
-        saturation_strip=beyond ? nothing : false,
-        non_superradiant=beyond,
-        domain_status=beyond ? :outside_y_gt_one :
-            grid_domain ? :inside_grid : :outside_grid_domain,
+        status, saturation_strip,
+        non_superradiant=status === :NON_SUPERRADIANT,
+        domain_status,
         grid_domain, y_map_intact=true, expected_beyond_grid_nan=beyond)
 end
 
@@ -199,11 +210,115 @@ arb_contains_near(value::Nemo.ArbFieldElem, target::Rational,
 
 module Cyax252PyCallHarnessLoadStub
 module PyCall
-struct PyObject end
-const python = :stubbed_python
-pycall(args...; kwargs...) = error("stubbed PyCall API must not be called during harness load")
-pyimport(args...; kwargs...) = error("stubbed PyCall API must not be called during harness load")
+struct PyObject
+    value::Any
 end
+const python = :stubbed_python
+const imports = Dict{String,PyObject}()
+
+function _attribute(value, name::AbstractString)
+    if value isa AbstractDict
+        haskey(value, String(name)) || throw(KeyError(String(name)))
+        return value[String(name)]
+    elseif value isa AbstractArray
+        if name == "shape"
+            return size(value)
+        elseif name == "dtype"
+            element_type = eltype(value)
+            is_float = element_type <: AbstractFloat
+            is_signed = element_type <: Signed
+            return Dict{String,Any}(
+                "name" => (element_type === Float64 ? "float64" :
+                           element_type === Float32 ? "float32" :
+                           element_type === Int64 ? "int64" :
+                           element_type === Int32 ? "int32" : string(element_type)),
+                "kind" => (is_float ? "f" : is_signed ? "i" : "u"),
+                "itemsize" => sizeof(element_type))
+        elseif name == "tobytes"
+            return order -> begin
+                order == "C" || error("stub only models C-contiguous bytes")
+                ordered = ndims(value) == 1 ? vec(value) :
+                    vec(permutedims(value, reverse(1:ndims(value))))
+                Vector{UInt8}(reinterpret(UInt8, ordered))
+            end
+        end
+    end
+    if value isa NamedTuple
+        hasproperty(value, Symbol(name)) || throw(KeyError(String(name)))
+        return getproperty(value, Symbol(name))
+    end
+    return getproperty(value, Symbol(name))
+end
+
+# PyCall's Symbol form converts common Python values to PyAny; String access
+# retains a PyObject wrapper. The harness must use the latter when typed
+# PyObject methods or PyCall conversions follow.
+function Base.getproperty(object::PyObject, name::Symbol)
+    name === :value && return getfield(object, :value)
+    value = _attribute(getfield(object, :value), String(name))
+    return value isa PyObject ? getfield(value, :value) : value
+end
+function Base.getproperty(object::PyObject, name::AbstractString)
+    value = _attribute(getfield(object, :value), String(name))
+    return value isa PyObject ? value : PyObject(value)
+end
+
+Base.convert(::Type{Vector{T}}, object::PyObject) where {T} =
+    collect(T, getfield(object, :value))
+Base.convert(::Type{T}, object::PyObject) where {T} =
+    convert(T, getfield(object, :value))
+
+function pycall(callable::PyObject, ::Type{T}, args...; kwargs...) where {T}
+    raw = getfield(callable, :value)
+    raw isa Function || error("synthetic PyObject is not callable")
+    result = raw(args...; kwargs...)
+    T === PyObject && return result isa PyObject ? result : PyObject(result)
+    return convert(T, result)
+end
+
+function pyimport(name::AbstractString; kwargs...)
+    return get(imports, String(name)) do
+        error("unconfigured synthetic Python module: $(name)")
+    end
+end
+end
+end
+
+const CYAX252_PY_STUB = Cyax252PyCallHarnessLoadStub.PyCall
+
+function cyax252_pyobject(; kwargs...)
+    return CYAX252_PY_STUB.PyObject(
+        Dict{String,Any}(String(key) => value for (key, value) in kwargs))
+end
+
+function cyax252_py_unwrap(value)
+    return value isa CYAX252_PY_STUB.PyObject ? getfield(value, :value) : value
+end
+
+function cyax252_py_numpy!()
+    CYAX252_PY_STUB.imports["numpy"] = cyax252_pyobject(
+        asarray=value -> cyax252_py_unwrap(value),
+        ascontiguousarray=value -> cyax252_py_unwrap(value),
+        ravel=(value, order) -> vec(cyax252_py_unwrap(value)),
+        sqrt=sqrt)
+    return nothing
+end
+
+function cyax252_test_stage_recorder(writers)
+    sequence, predecessor = Ref(0), Ref(repeat("0", 64))
+    return function (stage::Symbol, payload::NamedTuple; status::Symbol=:PASSED)
+        sequence[] += 1
+        body = (schema="cyax252-superrad-session-stage-v1",
+                sequence=sequence[], stage=String(stage), status=String(status),
+                predecessor_sha256=predecessor[], payload)
+        body_bytes = S3._canonical_json_bytes(body)
+        digest = bytes2hex(SHA.sha256(body_bytes))
+        record = merge(body, (record_sha256=digest,))
+        record_bytes = S3._canonical_json_bytes(record)
+        writers.stage_writer(record, record_bytes)
+        predecessor[] = digest
+        return record
+    end
 end
 
 @testset "CYAX-0252 step 3 local validation environment" begin
@@ -250,6 +365,13 @@ end
                           amplified.results[1].s1_checks))
     @test j_check.status === :PASSED
     @test amplified.results[1].relative_errors[:j] > 0.1
+    comparison_record = S3._superrad_comparison_stage_record(merge(
+        amplified, (manifest_sha256=repeat("a", 64),)))
+    @test comparison_record.schema == "cyax252-superrad-comparison-record-v1"
+    @test length(comparison_record.comparisons) == 1
+    @test comparison_record.comparisons[1].julia_values.I_r ==
+          bitstring(Float64(julia.I_r))
+    @test !isempty(S3._canonical_json_bytes(comparison_record))
 
     ordinary_ordinate = 1.0e-3
     displaced_ordinate = ordinary_ordinate + 40eps(ordinary_ordinate)
@@ -286,12 +408,98 @@ end
     @test split.boundary_split !== nothing
     @test only(filter(check -> check.field === :r, split.checks)).status ===
           :NOT_APPLICABLE
+
+    fit_coordinate = (id="synthetic-fit-dispatch", alpha=0.03, spin=0.7,
+                      mu_eV=1.0, rg_eV_inverse=0.1)
+    fit_julia = s1_test_output(fit_coordinate)
+    fit_reference = s1_test_output(fit_coordinate)
+    fit_comparison = S3._s1_compare_outputs(fit_julia, fit_reference,
+        fit_coordinate, Dict{Symbol,Float64}())
+    @test isempty(fit_comparison.failures)
+    @test only(filter(check -> check.field === :fit_valid_observed,
+                      fit_comparison.checks)).reference
+    @test only(filter(check -> check.field === :dispatch_w_eV,
+                      fit_comparison.checks)).status === :PASSED
+
+    omega_h = S3.superrad_y(fit_coordinate.alpha, fit_coordinate.spin).omega_h
+    inside_strip = s1_test_output(fit_coordinate; O=omega_h, r=omega_h)
+    outside_strip = s1_test_output(fit_coordinate; O=omega_h,
+                                   r=omega_h * (1 + 2e-5))
+    @test inside_strip.saturation_strip
+    @test !outside_strip.saturation_strip
+
+    below = merge(s1_test_output(boundary_coordinate), (y=prevfloat(1.0),))
+    at = merge(s1_test_output(boundary_coordinate), (y=1.0,))
+    below_at = S3._s1_compare_outputs(below, at, boundary_coordinate,
+                                      Dict{Symbol,Float64}())
+    @test isempty(below_at.failures)
+    @test below_at.boundary_split.split
+    @test only(filter(check -> check.field === :boundary_split,
+                      below_at.checks)).status === :RECORDED
+    @test only(filter(check -> check.field === :boundary_split,
+                      below_at.checks)).grid_cross_comparison === :APPLICABLE
+
+    finite_above_one = merge(s1_test_output(boundary_coordinate),
+                             (y=nextfloat(1.0),))
+    above_check = S3._s1_local_boundary_check!(finite_above_one, :above,
+        :julia, NamedTuple[], NamedTuple[])
+    @test above_check
 end
 
 @testset "CYAX-0252 PyCall 1.96.4 static API and load order" begin
     harness_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
                             "superrad_pycall_harness.jl")
     harness_source = read(harness_path, String)
+    prepare_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
+                            "prepare_pycall_validation.jl")
+    prepare_source = read(prepare_path, String)
+    prepare_scratch_check = findfirst(
+        "isempty(strip(_CYAX252_EXPLICIT_SCRATCH))", prepare_source)
+    prepare_step3_include = findfirst("include(\"step3.jl\")", prepare_source)
+    @test prepare_scratch_check !== nothing
+    @test prepare_step3_include !== nothing
+    if !isnothing(prepare_scratch_check) && !isnothing(prepare_step3_include)
+        @test first(prepare_scratch_check) < first(prepare_step3_include)
+    end
+
+    frozen_launcher_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
+        "run_superrad_pycall_validation_frozen.jl")
+    frozen_launcher_source = read(frozen_launcher_path, String)
+    required_env_marker = findfirst("const _CYAX252_FROZEN_REQUIRED_ENV",
+                                    frozen_launcher_source)
+    required_env_loop = findfirst("for name in _CYAX252_FROZEN_REQUIRED_ENV",
+                                  frozen_launcher_source)
+    input_file_check = findfirst("isfile(ENV[name])", frozen_launcher_source)
+    candidate_scratch_check = findfirst(
+        "_cyax252_is_within(_CYAX252_FROZEN_SCRATCH_CANDIDATE",
+        frozen_launcher_source)
+    scratch_create = findfirst("mkpath(_CYAX252_FROZEN_SCRATCH_CANDIDATE)",
+                               frozen_launcher_source)
+    prepare_include = findfirst("include(\"prepare_pycall_validation.jl\")",
+                                frozen_launcher_source)
+    @test all(value -> !isnothing(value),
+        (required_env_marker, required_env_loop,
+        input_file_check, candidate_scratch_check, scratch_create, prepare_include))
+    if all(value -> !isnothing(value),
+           (required_env_marker, required_env_loop, input_file_check,
+            candidate_scratch_check, scratch_create, prepare_include))
+        @test first(required_env_marker) < first(required_env_loop) < first(prepare_include)
+        @test first(input_file_check) < first(prepare_include)
+        @test first(candidate_scratch_check) < first(scratch_create) <
+              first(prepare_include)
+    end
+    for required_name in ("CYAX252_STEP3_TMPDIR",
+                          "CYAX252_SUPERRAD_WHEEL_PATH",
+                          "CYAX252_SUPERRAD_SELECTION_IDENTITY_PATH",
+                          "CYAX252_SUPERRAD_PUBLIC_SAMPLE_PATH")
+        @test occursin(string('"', required_name, '"'), frozen_launcher_source)
+    end
+    @test occursin("boundary_binding=:shared_hull", frozen_launcher_source)
+    @test occursin("boundary_evidence=CYAX252_FROZEN_BOUNDARY_EVIDENCE",
+                   frozen_launcher_source)
+    @test occursin("decompress_zstd=_cyax252_frozen_zstd_decompress",
+                   frozen_launcher_source)
+
     pycall_names = Set(String(match.captures[1]) for match in
         eachmatch(r"PyCall[.]([A-Za-z_][A-Za-z_0-9]*)", harness_source))
     pinned_api_names = Set(("PyObject", "python", "pycall", "pyimport"))
@@ -326,6 +534,176 @@ end
         @test occursin("8.0.2 (2020.2.r 2020/08/31)", identity.version)
         @test identity.extension_sha256 == bytes2hex(SHA.sha256(read(extension)))
         @test identity.license_sha256 == bytes2hex(SHA.sha256(read(license)))
+    end
+end
+
+@testset "CYAX-0252 PyCall behavioural boundary and plain geometry custody" begin
+    harness = Cyax252PyCallHarnessLoadStub
+    bridge_s3 = harness.Cyax252Step3
+    py = harness.PyCall
+    cyax252_py_numpy!()
+
+    semantics = cyax252_pyobject(points=Float64[0 0; 1 0], shape=(2, 2))
+    @test getproperty(semantics, :points) isa Matrix{Float64}
+    raw_points = getproperty(semantics, "points")
+    @test raw_points isa py.PyObject
+    @test convert(Matrix{Float64}, raw_points) == Float64[0 0; 1 0]
+    @test convert(Vector{Int}, getproperty(semantics, "shape")) == [2, 2]
+
+    coordinate = (id="synthetic-pycall-fit", alpha=0.03, spin=0.7,
+                  mu_eV=0.003, rg_eV_inverse=10.0)
+    superrad_map = S3.superrad_y(coordinate.alpha, coordinate.spin)
+    y_function = (m, alpha, spin) ->
+        (superrad_map.y, superrad_map.L, superrad_map.omega_h)
+    omega_real = (m, alpha, spin, cloud_mass) -> 0.2
+    omega_imag = (m, alpha, spin) -> 0.05
+    default_instance = cyax252_pyobject(
+        _y=y_function, _maxalphaInterp=(m, alpha) -> alpha < 0.18,
+        omega_real=omega_real, omega_imag=omega_imag, _aswitchval=0.6)
+    forced_fit = cyax252_pyobject(
+        _y=y_function, omega_real=omega_real, omega_imag=omega_imag,
+        _bmat1=zeros(4, 3), _cmat1=zeros(4, 3), _aswitchval=1.0)
+    output = harness.superrad_pycall_validation_output(
+        default_instance, forced_fit, coordinate)
+    @test output.branch === :fit
+    @test output.fit_valid
+    @test output.r == 0.2 && output.j == 0.05
+    @test output.map_operands == superrad_map.map_operands
+    @test output.saturation_strip ==
+          S3._saturation_strip(superrad_map.omega_h, output.r)
+
+    mktempdir(CYAX252_TEST_TMPDIR) do directory
+        wheel_path = joinpath(@__DIR__, "..", "validation", "superrad-0.3.0",
+                              "superrad-0.3.0-py3-none-any.whl")
+        package_root = realpath(joinpath(@__DIR__, "..", "validation",
+            "superrad-0.3.0", "unpacked", "superrad"))
+        python_root = joinpath(directory, "python")
+        numpy_path = joinpath(python_root, "numpy", "__init__.py")
+        scipy_path = joinpath(python_root, "scipy", "__init__.py")
+        executable = joinpath(python_root, "python")
+        qhull_directory = joinpath(python_root, "scipy", "spatial", "qhull_src")
+        qhull_path = joinpath(qhull_directory, "_qhull.synthetic.so")
+        license_path = joinpath(qhull_directory, "COPYING_QHULL.txt")
+        mkpath(dirname(numpy_path))
+        mkpath(qhull_directory)
+        write(numpy_path, "synthetic numpy module")
+        write(scipy_path, "synthetic scipy module")
+        write(executable, "synthetic python executable")
+        write(qhull_path, "qhull_r 8.0.2 (2020.2.r 2020/08/31)")
+        write(license_path, "synthetic Qhull license")
+        imports = py.imports
+        imports["superrad.rel_sca_cloud"] = cyax252_pyobject(
+            __file__=joinpath(package_root, "rel_sca_cloud.py"))
+        imports["numpy"] = cyax252_pyobject(__file__=numpy_path,
+                                             __version__="2.synthetic")
+        imports["scipy"] = cyax252_pyobject(__file__=scipy_path,
+            __version__=S3.SUPERRAD_SCIPY_VERSION)
+        imports["sys"] = cyax252_pyobject(executable=executable,
+                                           version="3.11.synthetic")
+        imports["importlib.metadata"] = cyax252_pyobject(
+            version=name -> "0.3.0")
+        imports["scipy.spatial._qhull"] = cyax252_pyobject(__file__=qhull_path)
+        pythonpath = "synthetic-pythonpath-entry"
+        launcher_identity = (
+            wheel_sha256=S3.SUPERRAD_WHEEL_SHA256,
+            pythonpath_after_sha256=bytes2hex(SHA.sha256(codeunits(pythonpath))),
+            package_root)
+        runtime_identity = harness.superrad_pycall_runtime_identity(
+            pyimport_fn=name -> imports[String(name)],
+            pycall_fn=py.pycall, launcher_identity=launcher_identity,
+            pythonpath=pythonpath, wheel_path=wheel_path)
+        @test runtime_identity.superrad_version == "0.3.0"
+        @test runtime_identity.python_version == "3.11.synthetic"
+        @test runtime_identity.scipy_version == S3.SUPERRAD_SCIPY_VERSION
+        @test runtime_identity.qhull_identity.classification == "INFERENCE"
+        @test runtime_identity.launcher_identity === launcher_identity
+    end
+    cyax252_py_numpy!()
+
+    points = Float64[0 0; 1 0; 1 1; 0 1]
+    simplices = Int64[0 1 2; 0 2 3]
+    prototype = bridge_s3.parse_superrad_triangulation(
+        bridge_s3.encode_superrad_triangulation(:wr, points, simplices);
+        expected_role=:wr)
+    scipy_neighbors = map(index -> index == 0 ? -1 : index - 1,
+                          prototype.neighbors)
+    wr_values, wi_values = [0.1, 0.2, 0.3, 0.4], [-1.0, -2.0, -3.0, -4.0]
+    grid = bridge_s3.SuperRadGridData(copy(points[:, 1]), copy(points[:, 2]),
+        wr_values, wi_values, repeat("a", 64),
+        bridge_s3._ordered_superrad_grid_sha256(
+            copy(points[:, 1]), copy(points[:, 2]), wr_values, wi_values),
+        bridge_s3.SUPERRAD_GRID_SHAPE)
+
+    make_interpolator = function (ordinates; neighbors=scipy_neighbors)
+        triangulation = cyax252_pyobject(
+            points=copy(points), simplices=copy(simplices),
+            neighbors=copy(neighbors), coplanar=zeros(Int64, 0, 3),
+            transform=ones(Float64, 2, 3, 2),
+            vertex_to_simplex=Int64[0, 0, 0, 1], nsimplex=2, ndim=2)
+        return cyax252_pyobject(values=copy(ordinates), tri=triangulation)
+    end
+    instance = cyax252_pyobject(_f1wr=make_interpolator(wr_values),
+                                _f1wi=make_interpolator(wi_values))
+    reference_identity = (source_sha256=repeat("f", 64),
+        python_version="3.11.synthetic", numpy_version="2.synthetic",
+        scipy_version=S3.SUPERRAD_SCIPY_VERSION,
+        qhull_version="Qhull 8.0.2 synthetic", qhull_options="Qbb Qc Qz Q12 Qt")
+    mktempdir(CYAX252_TEST_TMPDIR) do directory
+        writers = harness.superrad_pycall_scratch_writers(directory)
+        record_stage = cyax252_test_stage_recorder(writers)
+        extracted = harness.extract_superrad_pycall_geometry(
+            instance, grid; reference_identity, boundary_binding=:shared_hull,
+            boundary_evidence="synthetic source-bound shared-hull fixture",
+            asset_writer=writers.asset_writer, asset_reader=writers.asset_reader,
+            record_stage)
+        @test extracted.triangulations.boundary_binding === :shared_hull
+        @test Set(keys(extracted.asset_copies)) == Set((:wr, :wi))
+        @test extracted.payloads.wr.inventory.neighbors == scipy_neighbors
+        @test extracted.payloads.wr.julia_inventory.neighbors ==
+              prototype.neighbors
+        plain = harness.plain_superrad_pycall_geometry(extracted)
+        verified = harness.verify_superrad_pycall_geometry_copies(
+            extracted, plain, extracted.asset_copies, grid)
+        @test Set(keys(verified.identities)) == Set((:wr, :wi))
+        @test all(payload -> payload.content_length == length(payload.bytes),
+                  values(plain))
+        stage_documents = [S3.parse_step3_json(read(joinpath(writers.stage_directory, file)))
+            for file in readdir(writers.stage_directory)]
+        @test any(document -> document["stage"] == "geometry_inventories" &&
+                             haskey(document["payload"], "reference") &&
+                             haskey(document["payload"], "julia"), stage_documents)
+        @test any(document -> document["stage"] == "geometry_asset" &&
+                             document["payload"]["content_sha256"] ==
+                                 plain[:wr].content_sha256, stage_documents)
+    end
+
+    bad_neighbors = copy(scipy_neighbors)
+    bad_neighbors[1, 1] = 0 # Valid SciPy index encoding, but wrong hull adjacency.
+    bad_instance = cyax252_pyobject(
+        _f1wr=make_interpolator(wr_values; neighbors=bad_neighbors),
+        _f1wi=make_interpolator(wi_values))
+    mktempdir(CYAX252_TEST_TMPDIR) do directory
+        writers = harness.superrad_pycall_scratch_writers(directory)
+        record_stage = cyax252_test_stage_recorder(writers)
+        failure = try
+            harness.extract_superrad_pycall_geometry(
+                bad_instance, grid; reference_identity,
+                boundary_binding=:shared_hull,
+                boundary_evidence="synthetic source-bound shared-hull fixture",
+                asset_writer=writers.asset_writer,
+                asset_reader=writers.asset_reader, record_stage)
+            nothing
+        catch err
+            err
+        end
+        @test failure isa bridge_s3.Step3Error
+        @test failure.category == :SUPERRAD_INVENTORY_MISMATCH
+        stage_files = readdir(writers.stage_directory)
+        @test any(occursin("geometry_inventories", file) for file in stage_files)
+        @test any(occursin("geometry_asset", file) for file in stage_files)
+        @test !any(occursin("inventory_verification", file) for file in stage_files)
+        @test length(readdir(writers.ledger_directory)) == 1
+        @test length(readdir(writers.code_directory)) == 1
     end
 end
 
@@ -501,9 +879,18 @@ end
         repo_root = normpath(joinpath(@__DIR__, ".."))
         head_commit = strip(read(`git -C $repo_root rev-parse HEAD`, String))
         source_sha256(path) = bytes2hex(SHA.sha256(read(joinpath(repo_root, path))))
-        kernel_sha256 = source_sha256("scripts/cyax252_step3/kernel.jl")
-        core_sha256 = source_sha256("scripts/cyax252_step3/core.jl")
-        test_sha256 = source_sha256("test/cyax252_step3.jl")
+        bound_source_paths = (
+            "scripts/cyax252_step3/kernel.jl",
+            "scripts/cyax252_step3/core.jl",
+            "scripts/cyax252_step3/superrad.jl",
+            "scripts/cyax252_step3/superrad_pycall_harness.jl",
+            "scripts/cyax252_step3/runtime_env.jl",
+            "scripts/cyax252_step3/prepare_pycall_validation.jl",
+            "scripts/cyax252_step3/step3.jl",
+            "scripts/cyax252_step2a/w_program.jl",
+            "test/cyax252_step3.jl")
+        bound_source_identities = Tuple((path, source_sha256(path))
+                                        for path in bound_source_paths)
         invocation = get(ENV, "CYAX252_K2_INVOCATION", "")
         (!isempty(strip(invocation)) && !occursin(r"[\r\n]", invocation)) ||
             error("set CYAX252_K2_INVOCATION to the exact single-line matrix command")
@@ -512,10 +899,10 @@ end
             "# CYAX-0252 K-2 synthetic depth-pair record",
             string("## Run identity\n",
                 "- HEAD commit: `", head_commit, "`\n",
-                "- kernel.jl SHA-256: `", kernel_sha256, "`\n",
-                "- core.jl SHA-256: `", core_sha256, "`\n",
-                "- test/cyax252_step3.jl SHA-256: `", test_sha256, "`\n",
-                "- Julia executable: `", runtime_identity["julia_binary_path"], "` SHA-256 `",
+                "- Bound source files (repository-relative paths):\n",
+                join((string("  - `", path, "` SHA-256 `", digest, "`")
+                      for (path, digest) in bound_source_identities), "\n"), "\n",
+                "- Julia binary SHA-256: `",
                 runtime_identity["julia_binary_sha256"], "`\n",
                 "- Julia Manifest.toml SHA-256: `", runtime_identity["manifest_toml_sha256"], "`\n",
                 "- Nemo: `", runtime_identity["provider_version"], "` tree `",
@@ -525,11 +912,9 @@ end
                 runtime_identity["flint_library_sha256"], "`\n",
                 "- Loaded package caches SHA-256: `",
                 runtime_identity["loaded_package_caches_sha256"], "`\n",
-                "- Exact invocation: `", replace(invocation, "`" => "\\`"), "`\n",
-                "- TMPDIR: `", get(ENV, "TMPDIR", ""), "`; CYAX252_STEP3_TMPDIR: `",
-                get(ENV, "CYAX252_STEP3_TMPDIR", ""), "`\n",
-                "- JULIA_DEPOT_PATH: `", get(ENV, "JULIA_DEPOT_PATH", ""),
-                "`; JULIA_PKG_OFFLINE: `", get(ENV, "JULIA_PKG_OFFLINE", ""),
+                "- Invocation SHA-256: `",
+                bytes2hex(SHA.sha256(codeunits(invocation))), "`\n",
+                "- Run flags: JULIA_PKG_OFFLINE=`", get(ENV, "JULIA_PKG_OFFLINE", ""),
                 "`; CYAX252_RUN_SYNTHETIC_KERNEL_MATRIX: `",
                 get(ENV, "CYAX252_RUN_SYNTHETIC_KERNEL_MATRIX", ""), "`"),
             "Synthetic only: M=1 M_sun. K2-A/B/C retain the original negative controls at a=0.50 and alpha={0.016,0.012,0.009}. K2-D/E were chosen after K2-A/B/C were inspected, only as software-path checks; they provide no convergence evidence and do not change a threshold. No candidate point, census value, or real evaluation was loaded.",
@@ -568,6 +953,8 @@ end
                     @test Nemo.contains_zero(result.diagnostics.omega_dimensionless -
                                               rg * result.omega_eV)
                     kernel_alpha = Nemo.ArbField(job.bits)(Nemo.QQ(alpha))
+                    @test Nemo.contains_zero(result.diagnostics.w_over_mu -
+                        imag(result.diagnostics.omega_dimensionless) / kernel_alpha)
                     kernel_spin = Nemo.ArbField(job.bits)(Nemo.QQ(spin))
                     kernel_mu = kernel_alpha / rg
                     carrier = kernel_spin * kernel_mu * kernel_alpha^8 / 48
@@ -739,6 +1126,31 @@ end
         @test unavailable.status == :SEED_UNAVAILABLE
         @test unavailable.failure == :SEED_UNAVAILABLE
         @test unavailable.diagnostics.operation == :nlo_seed
+    end
+end
+
+@testset "CYAX-0252 synthetic kernel mass-rescaling invariance" begin
+    control = (alpha=q(57, 1000), spin=q(83, 100))
+    mass = q(1)
+    job = first(S3.KERNEL_JOBS)
+    base = S3.solve_kernel_job(
+        S3.KernelInput(mass, control.alpha, control.spin), job)
+    rescaled = S3.solve_kernel_job(
+        S3.KernelInput(2 * mass, control.alpha, control.spin), job)
+    @test base.status === :ROOT_QUALIFIED
+    @test rescaled.status === :ROOT_QUALIFIED
+    if base.status === :ROOT_QUALIFIED && rescaled.status === :ROOT_QUALIFIED
+        alpha = Nemo.ArbField(job.bits)(Nemo.QQ(control.alpha))
+        @test Nemo.contains_zero(base.diagnostics.w_over_mu -
+            imag(base.diagnostics.omega_dimensionless) / alpha)
+        @test Nemo.contains_zero(rescaled.diagnostics.w_over_mu -
+            imag(rescaled.diagnostics.omega_dimensionless) / alpha)
+        @test Nemo.contains_zero(base.diagnostics.omega_dimensionless -
+                                 rescaled.diagnostics.omega_dimensionless)
+        @test Nemo.contains_zero(base.diagnostics.w_over_mu -
+                                 rescaled.diagnostics.w_over_mu)
+        @test Nemo.contains_zero(2 * rescaled.omega_eV - base.omega_eV)
+        @test Nemo.contains_zero(2 * rescaled.w_eV - base.w_eV)
     end
 end
 
@@ -1413,7 +1825,9 @@ end
     wr = fill(0.98, S3.SUPERRAD_GRID_SHAPE)
     wi = fill(-10.0, S3.SUPERRAD_GRID_SHAPE)
     wr[1, 1] = NaN
-    grid_bytes = test_npz_archive((y=y, a=spin, alpha=alpha, wr=wr, wi=wi))
+    dwr = zeros(S3.SUPERRAD_GRID_SHAPE)
+    grid_bytes = test_npz_archive((y=y, a=spin, alpha=alpha, wr=wr, wi=wi,
+                                   dwr=dwr))
     grid_sha = bytes2hex(SHA.sha256(grid_bytes))
 
     mktempdir(CYAX252_TEST_TMPDIR) do directory
@@ -1428,10 +1842,11 @@ end
         @test frozen_preflight.duplicate_points.count == 0
         @test size(frozen_preflight.duplicate_points.rows) == (0, 2)
         @test Set(keys(frozen_preflight.grid.members)) ==
-              Set(("y", "a", "alpha", "wr", "wi"))
+              Set(("y", "a", "alpha", "wr", "wi", "dwr"))
         @test all(member -> member.shape == (320, 320) &&
                             member.descriptor == "<f8",
                   values(frozen_preflight.grid.members))
+        @test frozen_preflight.grid.members["dwr"].shape == (320, 320)
         loaded_fits = S3.load_superrad_fits(fits_path; expected_sha256=fits_sha)
         loaded_grid = S3.load_superrad_grid(grid_path; expected_sha256=grid_sha)
 
@@ -1461,7 +1876,7 @@ end
         duplicate_y[2] = duplicate_y[1]
         duplicate_grid_path = joinpath(directory, "duplicate-coordinate-grid.synthetic.npz")
         duplicate_grid_bytes = test_npz_archive((y=duplicate_y, a=spin, alpha=alpha,
-                                                 wr=wr, wi=wi))
+                                                 wr=wr, wi=wi, dwr=dwr))
         write(duplicate_grid_path, duplicate_grid_bytes)
         duplicate_grid_sha = bytes2hex(SHA.sha256(duplicate_grid_bytes))
         duplicate_grid_preflight = S3.preflight_superrad_archives(
@@ -1469,6 +1884,14 @@ end
             grid_sha256=duplicate_grid_sha)
         @test duplicate_grid_preflight.duplicate_points.count == 1
         @test duplicate_grid_preflight.duplicate_points.rows == Int64[321 1]
+
+        missing_dwr_path = joinpath(directory, "missing-dwr-grid.synthetic.npz")
+        missing_dwr_bytes = test_npz_archive((y=y, a=spin, alpha=alpha,
+                                              wr=wr, wi=wi))
+        write(missing_dwr_path, missing_dwr_bytes)
+        @test_throws Step3Error S3.preflight_superrad_archives(
+            fits_path, missing_dwr_path; fits_sha256=fits_sha,
+            grid_sha256=bytes2hex(SHA.sha256(missing_dwr_bytes)))
 
         duplicate_bytes = test_npz_archive([
             "same" => zeros(1), "same" => ones(1)])
@@ -1700,6 +2123,10 @@ end
     @test String(copy(bytes)) == "{\"a\":\"quote \\\" slash \\\\ newline\\n\",\"z\":1}"
     @test S3.parse_step3_json(bytes) == Dict{String,Any}("a" =>
         "quote \" slash \\ newline\n", "z" => BigInt(1))
+    @test String(S3._canonical_json_bytes(Dict{String,Any}())) == "{}"
+    @test String(S3._canonical_json_bytes(NamedTuple{()}(()))) == "{}"
+    @test String(S3._canonical_json_bytes((empty=Dict{String,Any}(),))) ==
+          "{\"empty\":{}}"
 end
 
 @testset "CYAX-0252 step 3 frozen SuperRad session manifest" begin
@@ -2018,11 +2445,20 @@ end
         python_version="3.11.synthetic", numpy_version="1.synthetic",
         scipy_version="1.synthetic", qhull_version="1.synthetic",
         qhull_options="synthetic")
+    scipy_invalid_neighbors = map(index -> index == 0 ? -1 : index - 1,
+                                  invalid.neighbors)
     inventory = S3.SuperRadReferenceInventory(:wr, [1],
         invalid.nonincident_points, invalid.simplices,
-        zeros(Int64, 0, 3), inventory_metadata)
+        zeros(Int64, 0, 3), inventory_metadata;
+        neighbors=scipy_invalid_neighbors)
     inventory_sha = S3.verify_superrad_reference_inventory(invalid, inventory)
     @test occursin(r"^[0-9a-f]{64}$", inventory_sha)
+    bad_scipy_neighbors = copy(scipy_invalid_neighbors)
+    bad_scipy_neighbors[1, 1] = 0
+    @test_throws Step3Error S3.verify_superrad_reference_inventory(invalid,
+        S3.SuperRadReferenceInventory(:wr, [1], invalid.nonincident_points,
+            invalid.simplices, zeros(Int64, 0, 3), inventory_metadata;
+            neighbors=bad_scipy_neighbors))
     @test_throws Step3Error S3.verify_superrad_reference_inventory(invalid,
         S3.SuperRadReferenceInventory(:wr, Int64[], Int64[], invalid.simplices,
             zeros(Int64, 0, 3), inventory_metadata))
@@ -2047,24 +2483,28 @@ end
     @test orphan_location !== nothing
     @test orphan_location.simplex == 1
 
-    wr_compressed_sha = bytes2hex(SHA.sha256(wr_bytes))
     mktempdir(CYAX252_TEST_TMPDIR) do directory
-        path = joinpath(directory, "wr.synthetic.zst")
-        write(path, wr_bytes) # synthetic identity codec; no zstd package is loaded
+        path = joinpath(directory, "wr.synthetic.cyaxt")
+        write(path, wr_bytes)
         loaded = S3.load_superrad_triangulation(path;
-            decompress_zstd=identity,
             expected_role=:wr,
-            expected_content_sha256=wr_sha,
-            expected_compressed_sha256=wr_compressed_sha)
+            expected_schema_version=Int(S3.SUPERRAD_TRIANGULATION_VERSION),
+            expected_content_sha256=wr_sha)
         @test loaded.content_sha256 == wr_sha
-        @test loaded.compressed_sha256 == wr_compressed_sha
+        @test isempty(loaded.compressed_sha256)
+        @test S3.read_superrad_triangulation_asset(wr_bytes;
+            expected_role=:wr,
+            expected_schema_version=Int(S3.SUPERRAD_TRIANGULATION_VERSION),
+            expected_content_sha256=wr_sha).content_sha256 == wr_sha
         @test S3.bind_superrad_triangulation(loaded, grid).ordinate_indices ==
               wr_bound.ordinate_indices
         @test_throws Step3Error S3.load_superrad_triangulation(path;
-            decompress_zstd=identity,
             expected_role=:wr,
-            expected_content_sha256=repeat("0", 64),
-            expected_compressed_sha256=wr_compressed_sha)
+            expected_schema_version=Int(S3.SUPERRAD_TRIANGULATION_VERSION),
+            expected_content_sha256=repeat("0", 64))
+        @test_throws Step3Error S3.read_superrad_triangulation_asset(wr_bytes;
+            expected_role=:wr, expected_schema_version=0,
+            expected_content_sha256=wr_sha)
     end
 
     wr_bound.origins[1, 1] += 0.1

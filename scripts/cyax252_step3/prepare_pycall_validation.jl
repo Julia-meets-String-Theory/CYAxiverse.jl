@@ -1,3 +1,7 @@
+const _CYAX252_EXPLICIT_SCRATCH = get(ENV, "CYAX252_STEP3_TMPDIR", "")
+isempty(strip(_CYAX252_EXPLICIT_SCRATCH)) &&
+    error("set CYAX252_STEP3_TMPDIR explicitly before loading step3.jl")
+
 if !isdefined(@__MODULE__, :Cyax252Step3)
     include("step3.jl")
 end

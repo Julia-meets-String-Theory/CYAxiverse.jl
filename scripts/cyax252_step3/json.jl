@@ -243,12 +243,13 @@ function _canonical_json!(io::IO, value)
     elseif value isa Integer
         write(io, string(value))
     elseif value isa NamedTuple
-        _canonical_json_object!(io, Dict(String(key) => getproperty(value, key)
-                                         for key in keys(value)))
+        _canonical_json_object!(io, Dict{String,Any}(
+            String(key) => getproperty(value, key) for key in keys(value)))
     elseif value isa AbstractDict
         all(key -> key isa AbstractString, keys(value)) ||
             throw(ArgumentError("canonical JSON object keys must be strings"))
-        _canonical_json_object!(io, Dict(String(key) => item for (key, item) in value))
+        _canonical_json_object!(io, Dict{String,Any}(
+            String(key) => item for (key, item) in value))
     elseif value isa AbstractVector || value isa Tuple
         write(io, UInt8('['))
         for index in eachindex(value)

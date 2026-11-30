@@ -25,7 +25,7 @@ const SUPERRAD_PYCALL_LAUNCHER_IDENTITY =
         getfield(@__MODULE__, :CYAX252_SUPERRAD_LAUNCHER_IDENTITY) : nothing
 
 _superrad_py_attr(object::PyCall.PyObject, name::AbstractString) =
-    getproperty(object, Symbol(name))
+    getproperty(object, String(name))
 
 """Check the existing optional PyCall extension without importing SuperRad."""
 function superrad_pycall_preflight()
@@ -129,31 +129,34 @@ function _superrad_qhull_runtime_identity(scipy_path::AbstractString,
 end
 
 """Derive and hash runtime identity from imported Python modules and raw files."""
-function superrad_pycall_runtime_identity()
-    launcher_identity = SUPERRAD_PYCALL_LAUNCHER_IDENTITY
+function superrad_pycall_runtime_identity(;
+        pyimport_fn::Function=PyCall.pyimport,
+        pycall_fn::Function=PyCall.pycall,
+        file_identity_fn::Function=_superrad_file_sha256,
+        launcher_identity=SUPERRAD_PYCALL_LAUNCHER_IDENTITY,
+        pythonpath::AbstractString=get(ENV, "PYTHONPATH", ""),
+        wheel_path::AbstractString=get(ENV, "CYAX252_SUPERRAD_WHEEL_PATH", ""))
     launcher_identity isa NamedTuple &&
         haskey(launcher_identity, :wheel_sha256) &&
         launcher_identity.wheel_sha256 == Cyax252Step3.SUPERRAD_WHEEL_SHA256 ||
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
             "reference runtime was not launched from the frozen SuperRad wheel"))
-    pythonpath = get(ENV, "PYTHONPATH", "")
     pythonpath_sha256 = bytes2hex(SHA.sha256(codeunits(pythonpath)))
     pythonpath_sha256 == launcher_identity.pythonpath_after_sha256 ||
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
             "PYTHONPATH changed after the pinned-wheel launcher ran"))
-    wheel_path = get(ENV, "CYAX252_SUPERRAD_WHEEL_PATH", "")
     isempty(wheel_path) && throw(Cyax252Step3.Step3Error(
         :INVALID_REFERENCE_IDENTITY, "pinned SuperRad wheel path is unavailable"))
-    wheel_identity = _superrad_file_sha256(realpath(wheel_path))
+    wheel_identity = file_identity_fn(realpath(wheel_path))
     wheel_identity.sha256 == launcher_identity.wheel_sha256 ||
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
             "SuperRad wheel changed after its launcher verification"))
 
-    rel_sca_cloud = PyCall.pyimport("superrad.rel_sca_cloud")
-    numpy = PyCall.pyimport("numpy")
-    scipy = PyCall.pyimport("scipy")
-    sys = PyCall.pyimport("sys")
-    metadata = PyCall.pyimport("importlib.metadata")
+    rel_sca_cloud = pyimport_fn("superrad.rel_sca_cloud")
+    numpy = pyimport_fn("numpy")
+    scipy = pyimport_fn("scipy")
+    sys = pyimport_fn("sys")
+    metadata = pyimport_fn("importlib.metadata")
 
     module_path(py_module, label) = begin
         source = _superrad_py_string_attr(py_module, "__file__")
@@ -176,14 +179,14 @@ function superrad_pycall_runtime_identity()
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
                                      "live SciPy version differs from the frozen SuperRad environment"))
     package_version = try
-        PyCall.pycall(_superrad_py_attr(metadata, "version"), String, "SuperRad")
+        pycall_fn(_superrad_py_attr(metadata, "version"), String, "SuperRad")
     catch
-        PyCall.pycall(_superrad_py_attr(metadata, "version"), String, "superrad")
+        pycall_fn(_superrad_py_attr(metadata, "version"), String, "superrad")
     end
     package_version == "0.3.0" ||
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
                                      "live SuperRad distribution is not version 0.3.0"))
-    qhull_module = PyCall.pyimport("scipy.spatial._qhull")
+    qhull_module = pyimport_fn("scipy.spatial._qhull")
     qhull_identity = _superrad_qhull_runtime_identity(scipy_path, qhull_module)
     qhull_version = qhull_identity.version
 
@@ -191,11 +194,11 @@ function superrad_pycall_runtime_identity()
     package_directory == launcher_identity.package_root ||
         throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
             "imported SuperRad package root differs from the unpacked pinned wheel"))
-    entries = NamedTuple[]
+    entries = Tuple{String,String,Int}[]
     absolute_resource_paths = Pair{String,String}[]
     for (relpath, expected_sha256) in Cyax252Step3.SUPERRAD_RUNTIME_FILE_SHA256
         path = realpath(joinpath(package_directory, split(relpath, '/')...))
-        file_identity = _superrad_file_sha256(path)
+        file_identity = file_identity_fn(path)
         file_identity.sha256 == expected_sha256 ||
             throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_IDENTITY,
                                          string("live SuperRad file digest differs for ", relpath)))
@@ -271,44 +274,6 @@ function superrad_pycall_float(callable::PyCall.PyObject, args...)
     return PyCall.pycall(callable, Float64, args...)
 end
 
-function _superrad_pycall_map_operands(alpha::Float64, spin::Float64)
-    builtins = PyCall.pyimport("builtins")
-    operator = PyCall.pyimport("operator")
-    cmath = PyCall.pyimport("cmath")
-    py_add = _superrad_py_attr(operator, "add")
-    py_sub = _superrad_py_attr(operator, "sub")
-    py_mul = _superrad_py_attr(operator, "mul")
-    py_pow = _superrad_py_attr(builtins, "pow")
-    py_sqrt = _superrad_py_attr(cmath, "sqrt")
-    add(a, b) = PyCall.pycall(py_add, PyCall.PyObject, a, b)
-    sub(a, b) = PyCall.pycall(py_sub, PyCall.PyObject, a, b)
-    mul(a, b) = PyCall.pycall(py_mul, PyCall.PyObject, a, b)
-    pow(a, b) = PyCall.pycall(py_pow, PyCall.PyObject, a, b)
-    product(values...) = foldl(mul, values)
-
-    m, beta = 1.0, 0.9
-    one_plus_m = add(m, 1.0)
-    omega_h = 0.5 * spin / (1.0 + sqrt(1.0 - spin^2))
-    beta2, beta4, beta6 = pow(beta, 2.0), pow(beta, 4.0), pow(beta, 6.0)
-    m2, mplus4, mplus6 = pow(m, 2.0), pow(one_plus_m, 4.0), pow(one_plus_m, 6.0)
-    omega_h2 = pow(omega_h, 2.0)
-    positive = product(81.0, m2, mplus4, omega_h2, beta4)
-    negative = product(24.0, mplus6, beta6)
-    root = PyCall.pycall(py_sqrt, PyCall.PyObject, sub(positive, negative))
-    leading = product(9.0, m, pow(one_plus_m, 2.0), omega_h, beta2)
-    temp = add(leading, root)
-    complex_unit = complex(0.0, 1.0)
-    complex_coefficient = add(pow(3.0, 1.0 / 3.0),
-                               mul(complex_unit, pow(3.0, 5.0 / 6.0)))
-    a_operand = mul(complex_coefficient, pow(temp, 2.0 / 3.0))
-    b_operand = product(4.0, pow(-3.0, 2.0 / 3.0),
-                        pow(one_plus_m, 2.0), beta2)
-    d_operand = product(6.0, pow(temp, 1.0 / 3.0), beta)
-    return (A=convert(ComplexF64, a_operand),
-            B=convert(ComplexF64, b_operand),
-            D=convert(ComplexF64, d_operand))
-end
-
 function _superrad_pycall_fit_operands(forced_fit::PyCall.PyObject,
                                        alpha::Float64, spin::Float64)
     omega_h = PyCall.pycall(_superrad_py_attr(forced_fit, "_y"),
@@ -343,8 +308,9 @@ function superrad_pycall_validation_output(instance::PyCall.PyObject,
     rg = Float64(coordinate.rg_eV_inverse)
     y, L, omega_h = PyCall.pycall(_superrad_py_attr(instance, "_y"),
         Tuple{Float64,Float64,Float64}, 1, alpha, spin)
-    map_operands = _superrad_pycall_map_operands(alpha, spin)
-    fit_valid = 0.0 < alpha < 0.18 && 0.0 <= spin < 1.0
+    map_operands = Cyax252Step3.superrad_y(alpha, spin).map_operands
+    fit_valid = PyCall.pycall(_superrad_py_attr(instance, "_maxalphaInterp"),
+                              Bool, 1, alpha)
     fit_operands = fit_valid ? _superrad_pycall_fit_operands(
         forced_fit, alpha, spin) : nothing
     fit_real_eV = fit_valid ? fit_operands.r_fit / rg : NaN
@@ -366,9 +332,10 @@ function superrad_pycall_validation_output(instance::PyCall.PyObject,
             r, j, omega_real_eV, omega_imaginary_eV = nothing, nothing, nothing, nothing
         elseif isfinite(i_real) && isfinite(i_imaginary) &&
                isfinite(omega_real) && isfinite(omega_imaginary)
-            status, saturation_strip = :FINITE, false
+            status = :FINITE
             r, j = omega_real, omega_imaginary
             omega_real_eV, omega_imaginary_eV = r / rg, j / rg
+            saturation_strip = Cyax252Step3._saturation_strip(omega_h, r)
         else
             status, saturation_strip = :UNRESOLVED, nothing
             r, j, omega_real_eV, omega_imaginary_eV = nothing, nothing, nothing, nothing
@@ -378,9 +345,10 @@ function superrad_pycall_validation_output(instance::PyCall.PyObject,
     else
         i_real, i_imaginary = nothing, nothing
         if isfinite(omega_real) && isfinite(omega_imaginary)
-            status, saturation_strip = :FINITE, false
+            status = :FINITE
             r, j = omega_real, omega_imaginary
             omega_real_eV, omega_imaginary_eV = r / rg, j / rg
+            saturation_strip = Cyax252Step3._saturation_strip(omega_h, r)
         else
             status, saturation_strip = :UNRESOLVED, nothing
             r, j, omega_real_eV, omega_imaginary_eV = nothing, nothing, nothing, nothing
@@ -435,7 +403,8 @@ function superrad_julia_validation_output(coordinate,
         beyond = point.expected_beyond_grid_nan
         status = point.status
         saturation_strip = status === :NON_SUPERRADIANT ? nothing :
-                           status === :FINITE ? false : nothing
+                           status === :FINITE ? Cyax252Step3._saturation_strip(
+                               map.omega_h, diagnostics.r) : nothing
         if status === :FINITE
             r = diagnostics.r
             j = diagnostics.j
@@ -450,9 +419,10 @@ function superrad_julia_validation_output(coordinate,
         omega_imaginary = Cyax252Step3.fit_imaginary(alpha, spin, fits;
                                                        real_fit=omega_real)
         if isfinite(omega_real) && isfinite(omega_imaginary)
-            status, saturation_strip = :FINITE, false
+            status = :FINITE
             r, j = omega_real, omega_imaginary
             omega_real_eV, omega_imaginary_eV = r / rg, j / rg
+            saturation_strip = Cyax252Step3._saturation_strip(map.omega_h, r)
         else
             status, saturation_strip = :UNRESOLVED, nothing
             r, j, omega_real_eV, omega_imaginary_eV = nothing, nothing, nothing, nothing
@@ -573,11 +543,105 @@ function _superrad_finite_mask(values::NamedTuple)
         for value in values))
 end
 
+_superrad_inventory_rows(values::AbstractMatrix{<:Integer}) =
+    Tuple(Tuple(Int(value) for value in row) for row in eachrow(values))
+_superrad_inventory_indices(values::AbstractVector{<:Integer}) =
+    Tuple(Int(value) for value in values)
+
+function _superrad_reference_inventory_record(inventory::Cyax252Step3.SuperRadReferenceInventory)
+    return (role=String(inventory.role),
+            nan_transform_simplices=_superrad_inventory_indices(inventory.nan_transform_simplices),
+            nonincident_points=_superrad_inventory_indices(inventory.nonincident_points),
+            duplicate_point_pairs=_superrad_inventory_rows(inventory.duplicate_point_pairs),
+            simplex_vertices=_superrad_inventory_rows(inventory.simplex_vertices),
+            coplanar_rows=_superrad_inventory_rows(inventory.coplanar_rows),
+            neighbors=isnothing(inventory.neighbors) ? nothing :
+                _superrad_inventory_rows(inventory.neighbors),
+            index_bases=(nan_transform="one-based simplex rows",
+                         nonincident="one-based point rows",
+                         duplicate_pairs="one-based repeated/first rows",
+                         simplex_vertices="zero-based source point rows",
+                         coplanar="zero-based source point/simplex rows",
+                         neighbors="SciPy zero-based simplex rows; -1 is hull"),
+            metadata=inventory.metadata)
+end
+
+function _superrad_julia_inventory_record(inventory::NamedTuple)
+    return (role=String(inventory.role),
+            simplex_vertices=_superrad_inventory_rows(inventory.simplex_vertices),
+            neighbors=_superrad_inventory_rows(inventory.neighbors),
+            nan_transform_simplices=_superrad_inventory_indices(inventory.nan_transform_simplices),
+            zero_area_simplices=_superrad_inventory_indices(inventory.zero_area_simplices),
+            ill_conditioned_simplices=_superrad_inventory_indices(inventory.ill_conditioned_simplices),
+            invalid_transform_simplices=_superrad_inventory_indices(inventory.invalid_transform_simplices),
+            nonincident_points=_superrad_inventory_indices(inventory.nonincident_points),
+            duplicate_point_pairs=_superrad_inventory_rows(inventory.duplicate_point_pairs),
+            coplanar_rows=_superrad_inventory_rows(inventory.coplanar_rows),
+            coplanar_count=inventory.coplanar_count,
+            transforms_persisted=inventory.transforms_persisted,
+            index_bases=(simplex_vertices="zero-based source point rows",
+                         neighbors="one-based simplex rows; zero is hull",
+                         invalid_sets="one-based source simplex rows",
+                         nonincident="one-based source point rows",
+                         duplicate_pairs="one-based repeated/first rows"))
+end
+
+function _superrad_persist_geometry_copies(role::Symbol, raw::Vector{UInt8},
+        points::Matrix{Float64}, simplices::Matrix{Int64},
+        record_stage::Function, asset_writer::Union{Nothing,Function},
+        asset_reader::Union{Nothing,Function})
+    (isnothing(asset_writer) && isnothing(asset_reader)) && return nothing
+    (!isnothing(asset_writer) && !isnothing(asset_reader)) ||
+        throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
+            "plain geometry persistence requires both asset writer and reader callbacks"))
+    content_sha256 = bytes2hex(SHA.sha256(raw))
+    locators = asset_writer(role, raw, content_sha256, content_sha256)
+    (locators isa NamedTuple && haskey(locators, :ledger) &&
+     haskey(locators, :code)) ||
+        throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
+            "asset writer must return the two declared plain geometry copies"))
+    ledger_locator, code_locator = String(locators.ledger), String(locators.code)
+    (!isempty(ledger_locator) && !isempty(code_locator) &&
+     ledger_locator != code_locator) ||
+        throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
+            "plain geometry copies need distinct nonempty locators"))
+    ledger_bytes = Vector{UInt8}(asset_reader(ledger_locator))
+    code_bytes = Vector{UInt8}(asset_reader(code_locator))
+    for copied in (ledger_bytes, code_bytes)
+        bytes2hex(SHA.sha256(copied)) == content_sha256 && copied == raw ||
+            throw(Cyax252Step3.Step3Error(:TRIANGULATION_ROUNDTRIP_FAILED,
+                "plain geometry read-back differs from the serialized extraction"))
+        parsed_copy = Cyax252Step3.read_superrad_triangulation_asset(copied;
+            expected_role=role,
+            expected_schema_version=Cyax252Step3.SUPERRAD_TRIANGULATION_VERSION,
+            expected_content_sha256=content_sha256)
+        reinterpret(UInt64, vec(parsed_copy.points)) ==
+            reinterpret(UInt64, vec(points)) &&
+        parsed_copy.simplices == UInt64.(simplices) ||
+            throw(Cyax252Step3.Step3Error(:TRIANGULATION_ROUNDTRIP_FAILED,
+                "plain geometry read-back changed ordered points or simplex rows"))
+    end
+    record_stage(:geometry_asset,
+        (role=String(role),
+         schema_version=Int(Cyax252Step3.SUPERRAD_TRIANGULATION_VERSION),
+         content_length=length(raw), content_sha256,
+         ledger=(locator=ledger_locator,
+                 content_length=length(ledger_bytes),
+                 content_sha256=bytes2hex(SHA.sha256(ledger_bytes))),
+         code=(locator=code_locator,
+               content_length=length(code_bytes),
+               content_sha256=bytes2hex(SHA.sha256(code_bytes)))))
+    return (ledger=(locator=ledger_locator, bytes=ledger_bytes),
+            code=(locator=code_locator, bytes=code_bytes))
+end
+
 function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
                                         role::Symbol,
                                         grid::Cyax252Step3.SuperRadGridData,
                                         reference_identity::NamedTuple,
-                                        record_stage::Function)
+                                        record_stage::Function;
+                                        asset_writer::Union{Nothing,Function}=nothing,
+                                        asset_reader::Union{Nothing,Function}=nothing)
     ordinate_values = _superrad_pycall_ordinate_values(interpolator, role, grid)
     triangulation = _superrad_py_attr(interpolator, "tri")
     points_object = _superrad_py_attr(triangulation, "points")
@@ -601,14 +665,22 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
          equations=qhull_object_inventory.identity.equations))
     point_dtype = _superrad_pycall_dtype(points_object)
     simplex_dtype = _superrad_pycall_dtype(simplices_object)
+    neighbor_dtype = _superrad_pycall_dtype(neighbors_object)
     point_dtype.name == "float64" ||
         throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION,
                                      "reference triangulation coordinates are not Float64"))
     simplex_dtype.kind == "i" && simplex_dtype.itemsize in (4, 8) ||
         throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION,
                                      "reference simplex indices are not signed 32/64-bit integers"))
+    neighbor_dtype.kind == "i" && neighbor_dtype.itemsize in (4, 8) ||
+        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
+                                     "reference simplex neighbors must be signed 32/64-bit indices"))
     points = convert(Array{Float64,2}, points_object)
     simplices = convert(Array{Int64,2}, simplices_object)
+    neighbors = convert(Array{Int64,2}, neighbors_object)
+    size(neighbors) == (size(simplices, 1), 3) ||
+        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
+                                     "reference neighbor incidence shape differs from simplex rows"))
     transform_dtype = _superrad_pycall_dtype(transform_object)
     transform_dtype.name == "float64" ||
         throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION,
@@ -658,22 +730,29 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
     inventory = Cyax252Step3.SuperRadReferenceInventory(
         role, nan_transform_simplices,
         nonincident_points, parsed.simplices, coplanar_rows, inventory_metadata;
-        duplicate_point_pairs=Cyax252Step3._superrad_duplicate_coordinate_pairs(points))
+        duplicate_point_pairs=Cyax252Step3._superrad_duplicate_coordinate_pairs(points),
+        neighbors)
+    julia_inventory = Cyax252Step3.superrad_triangulation_inventory(parsed)
+    record_stage(:geometry_inventories,
+        (role=String(role),
+         schema_version=Int(Cyax252Step3.SUPERRAD_TRIANGULATION_VERSION),
+         content_length=length(raw), content_sha256,
+         reference=_superrad_reference_inventory_record(inventory),
+         julia=_superrad_julia_inventory_record(julia_inventory)))
+    persisted_copies = _superrad_persist_geometry_copies(
+        role, raw, points, simplices, record_stage, asset_writer, asset_reader)
     inventory_sha256 = Cyax252Step3.verify_superrad_reference_inventory(parsed,
                                                                         inventory)
-    record_stage(:reference_inventory,
+    record_stage(:inventory_verification,
         (role=String(role), inventory_sha256,
          qhull_object_inventory_sha256=qhull_object_inventory.sha256,
-         nan_transform_count=length(nan_transform_simplices),
-         nonincident_point_count=length(nonincident_points),
-         duplicate_point_count=size(inventory.duplicate_point_pairs, 1),
-         simplex_count=size(parsed.simplices, 1),
-         coplanar_count=size(coplanar_rows, 1)))
+         status="PASSED"))
     bound = Cyax252Step3.bind_superrad_triangulation(
         parsed, grid; reference_inventory=inventory)
     Cyax252Step3.verify_superrad_ordinate_identity(bound)
     return (geometry=bound, bytes=raw, content_sha256=content_sha256,
             inventory=inventory, inventory_sha256=inventory_sha256,
+            julia_inventory, persisted_copies,
             qhull_object_inventory=qhull_object_inventory.identity,
             qhull_object_inventory_sha256=qhull_object_inventory.sha256,
             ordinate_values,
@@ -699,14 +778,16 @@ function extract_superrad_pycall_geometry(
         boundary_binding::Symbol,
         boundary_evidence::AbstractString,
         boundary_interpolators=nothing,
+        asset_writer::Union{Nothing,Function}=nothing,
+        asset_reader::Union{Nothing,Function}=nothing,
         record_stage::Function=((stage, payload; status=:PASSED) -> nothing))
     isempty(strip(boundary_evidence)) &&
         throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION_ROLE,
                                      "boundary inventory evidence must be recorded"))
     wr = _superrad_pycall_triangulation(_superrad_py_attr(instance, "_f1wr"),
-                                        :wr, grid, reference_identity, record_stage)
+        :wr, grid, reference_identity, record_stage; asset_writer, asset_reader)
     wi = _superrad_pycall_triangulation(_superrad_py_attr(instance, "_f1wi"),
-                                        :wi, grid, reference_identity, record_stage)
+        :wi, grid, reference_identity, record_stage; asset_writer, asset_reader)
     if boundary_binding === :shared_hull
         isnothing(boundary_interpolators) ||
             throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION_ROLE,
@@ -723,10 +804,10 @@ function extract_superrad_pycall_geometry(
                                          "separate boundary extraction requires wr and wi interpolators"))
         wr_boundary = _superrad_pycall_triangulation(boundary_interpolators.wr,
                                                       :wr_boundary, grid,
-                                                      reference_identity, record_stage)
+            reference_identity, record_stage; asset_writer, asset_reader)
         wi_boundary = _superrad_pycall_triangulation(boundary_interpolators.wi,
                                                       :wi_boundary, grid,
-                                                      reference_identity, record_stage)
+            reference_identity, record_stage; asset_writer, asset_reader)
         geometries = Cyax252Step3.SuperRadTriangulationSet(
             wr.geometry, wi.geometry; boundary_binding=:separate_triangulations,
             wr_boundary=wr_boundary.geometry, wi_boundary=wi_boundary.geometry)
@@ -743,8 +824,11 @@ function extract_superrad_pycall_geometry(
             (:wr, :wi, :wr_boundary, :wi_boundary)
     qhull_object_inventories = Dict{Symbol,NamedTuple}(
         role => getproperty(payloads, role).qhull_object_inventory for role in roles)
+    asset_copies = Dict{Symbol,NamedTuple}(
+        role => getproperty(payloads, role).persisted_copies for role in roles
+        if !isnothing(getproperty(payloads, role).persisted_copies))
     return (triangulations=geometries, payloads=payloads,
-            boundary=boundary, qhull_object_inventories)
+            boundary=boundary, qhull_object_inventories, asset_copies)
 end
 
 """Bind the extracted geometry as plain bytes with identical content/file hashes."""
@@ -761,6 +845,8 @@ function plain_superrad_pycall_geometry(extracted::NamedTuple)
                 "plain geometry payload differs from its content identity"))
         plain[role] = (bytes=bytes, content_sha256=source.content_sha256,
                        file_sha256,
+                       content_length=length(bytes),
+                       schema_version=source.schema_version,
                        point_count=source.point_count,
                        simplex_count=source.simplex_count,
                        inventory_sha256=source.inventory_sha256,
@@ -800,6 +886,10 @@ function verify_superrad_pycall_geometry_copies(extracted::NamedTuple,
         plain_source.content_sha256 == original.content_sha256 ||
             throw(Cyax252Step3.Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
                                          "plain payload content identity differs from extraction"))
+        plain_source.content_length == length(plain_source.bytes) &&
+        plain_source.schema_version == original.schema_version ||
+            throw(Cyax252Step3.Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                "plain payload length or schema identity differs from extraction"))
         plain_source.inventory_sha256 == original.inventory_sha256 ||
             throw(Cyax252Step3.Step3Error(:SUPERRAD_INVENTORY_MISMATCH,
                                          "plain payload inventory identity differs from extraction"))
@@ -824,8 +914,10 @@ function verify_superrad_pycall_geometry_copies(extracted::NamedTuple,
         content_digest == original.content_sha256 ||
             throw(Cyax252Step3.Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
                                          "persisted geometry content differs from the extracted source"))
-        parsed = Cyax252Step3.parse_superrad_triangulation(
-            ledger_content; expected_role=role, compressed_sha256=ledger_digest)
+        parsed = Cyax252Step3.read_superrad_triangulation_asset(
+            ledger_content; expected_role=role,
+            expected_schema_version=plain_source.schema_version,
+            expected_content_sha256=plain_source.content_sha256)
         reinterpret(UInt64, vec(parsed.points)) ==
             reinterpret(UInt64, vec(original.geometry.points)) ||
             throw(Cyax252Step3.Step3Error(:TRIANGULATION_ROUNDTRIP_FAILED,
@@ -1014,28 +1106,13 @@ function run_superrad_pycall_triangulation_validation(
         extracted = extract_superrad_pycall_geometry(
             instance, geometry_grid; reference_identity, boundary_binding,
             boundary_evidence, boundary_interpolators,
+            asset_writer, asset_reader,
             record_stage=record_stage)
         plain = plain_superrad_pycall_geometry(extracted)
-        copies = Dict{Symbol,NamedTuple}()
-        for (role, payload) in plain
-            locators = asset_writer(role, payload.bytes,
-                                    payload.content_sha256,
-                                    payload.file_sha256)
-            (locators isa NamedTuple && haskey(locators, :ledger) &&
-             haskey(locators, :code)) ||
-                throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
-                                             "asset writer must return ledger and code locators"))
-            ledger_locator, code_locator = String(locators.ledger), String(locators.code)
-            (!isempty(ledger_locator) && !isempty(code_locator) &&
-             ledger_locator != code_locator) ||
-                throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
-                                             "ledger and code geometry copies need distinct nonempty locators"))
-            copies[role] = (
-                ledger=(locator=ledger_locator,
-                        bytes=asset_reader(ledger_locator)),
-                code=(locator=code_locator,
-                      bytes=asset_reader(code_locator)))
-        end
+        copies = extracted.asset_copies
+        Set(keys(copies)) == Set(keys(plain)) ||
+            throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
+                "plain geometry copies were not persisted before inventory verification"))
         return verify_superrad_pycall_geometry_copies(
             extracted, plain, copies, geometry_grid)
     end
