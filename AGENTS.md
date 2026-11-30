@@ -57,6 +57,13 @@ Read additional skills or handoffs only when they are relevant to the task.
 - Keep Python/CYTools optional for core Julia package import. Do not make
   `using CYAxiverse` depend on a live Python object or an optional scientific
   environment.
+- Science-producing code is written in Julia. Code is science-producing when
+  it computes, transforms, aggregates, validates, selects, or plots a
+  scientific result. New Python is allowed only for infrastructure work, and
+  only when the owner has granted explicit permission for that class of work;
+  no agent, coordinator, or tribunal can grant it. Python files that existed
+  before 2026-11-29 keep their status. Shell scripts need no permission, but
+  must not embed Python or do scientific computation.
 - Physical-domain checks apply where the mathematical object is required to be
   physical. In particular, Kähler volumes and kinetic metrics must satisfy the
   applicable domain constraints. Do not impose positivity on Hessian/mass
