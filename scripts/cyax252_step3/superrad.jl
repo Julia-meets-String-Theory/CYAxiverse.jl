@@ -1568,7 +1568,7 @@ const SUPERRAD_VALIDATION_OUTPUT_FIELDS =
      :fit_real_eV, :fit_imaginary_eV, :map_operands, :fit_operands,
      :fit_valid, :branch, :status, :saturation_strip, :non_superradiant,
      :domain_status, :grid_domain, :y_map_intact,
-     :expected_beyond_grid_nan)
+     :expected_beyond_grid_nan, :observed_beyond_grid_nan)
 
 function _superrad_validation_output(result)
     result isa NamedTuple && keys(result) == SUPERRAD_VALIDATION_OUTPUT_FIELDS ||
@@ -1597,7 +1597,7 @@ function _superrad_json_safe(value)
     elseif value isa AbstractArray
         return (shape=Tuple(Int(dimension) for dimension in size(value)),
                 linear_order="Julia column-major",
-                values=Tuple(_superrad_json_safe(item) for item in value))
+                values=[_superrad_json_safe(item) for item in vec(value)])
     elseif value isa Tuple
         return Tuple(_superrad_json_safe(item) for item in value)
     end
@@ -1843,20 +1843,35 @@ function _s1_map_checks!(julia_values::NamedTuple, reference_values::NamedTuple,
     push!(checks, (field=:S_L, status=:RECORDED,
                    value=_s1_exact_text(scale), bound=_s1_exact_text(l_bound),
                    map_julia_operands=_superrad_value_identity(map_j),
-                   map_reference_operands=_superrad_value_identity(map_r)))
+                   map_published_operands=_superrad_value_identity(map_r),
+                   map_operand_source="published map evaluated by Julia"))
     return checks
 end
 
 function _s1_local_boundary_check!(values::NamedTuple, relation::Symbol,
-                                   side::Symbol, failures, checks)
+                                   side::Symbol,
+                                   expected_outside::Union{Nothing,Bool},
+                                   failures, checks)
     is_grid = values.grid_domain && values.y_map_intact && values.branch === :grid
     finite_grid = all(value -> value isa Real && isfinite(value),
         (values.I_r, values.I_i, values.r, values.j,
          values.omega_r_eV, values.w_eV))
-    expected_outside = values.expected_beyond_grid_nan
-    correct = is_grid && if expected_outside
-        values.status === :NON_SUPERRADIANT && values.non_superradiant &&
-        values.expected_beyond_grid_nan && values.I_r isa Real &&
+    observed_outside = values.observed_beyond_grid_nan
+    mask = (I_r=values.I_r isa Real && isfinite(values.I_r),
+            I_i=values.I_i isa Real && isfinite(values.I_i),
+            r=values.r isa Real && isfinite(values.r),
+            j=values.j isa Real && isfinite(values.j),
+            omega_r_eV=values.omega_r_eV isa Real && isfinite(values.omega_r_eV),
+            w_eV=values.w_eV isa Real && isfinite(values.w_eV))
+    if isnothing(expected_outside)
+        push!(failures, (field=:local_boundary_decision,
+                         category=:MISSING_BOUNDARY_EXPECTATION,
+                         detail="the reference boundary expectation was not derived by the Julia locator"))
+    end
+    correct = is_grid && !isnothing(expected_outside) && if expected_outside
+        relation === :above && values.status === :NON_SUPERRADIANT &&
+        values.non_superradiant &&
+        observed_outside === true && values.I_r isa Real &&
         values.I_i isa Real && isnan(values.I_r) && isnan(values.I_i) &&
         isnothing(values.r) && isnothing(values.j) &&
         isnothing(values.omega_r_eV) && isnothing(values.w_eV) &&
@@ -1864,14 +1879,16 @@ function _s1_local_boundary_check!(values::NamedTuple, relation::Symbol,
         values.domain_status === :outside_y_gt_one
     else
         values.status === :FINITE && !values.non_superradiant &&
-        !values.expected_beyond_grid_nan && finite_grid &&
+        observed_outside === false && finite_grid &&
         values.saturation_strip isa Bool &&
         values.domain_status === :inside_grid
     end
     push!(checks, (field=:local_boundary_decision, side,
                    relation, locator_expected_nan=expected_outside,
-                   expected=expected_outside ? :NON_SUPERRADIANT : :FINITE,
-                   observed=values.status, finite_grid,
+                   observed_beyond_grid_nan=observed_outside,
+                   expected=isnothing(expected_outside) ? :UNAVAILABLE :
+                       expected_outside ? :NON_SUPERRADIANT : :FINITE,
+                   observed=values.status, finite_grid, finite_mask=mask,
                    saturation_strip=values.saturation_strip,
                    status=correct ? :PASSED : :FAILED))
     correct || push!(failures,
@@ -1917,6 +1934,30 @@ function _s1_default_fit_dispatch_checks!(julia_values::NamedTuple,
                          category=:MISSING_FIT_OPERANDS,
                          detail="fit-valid default dispatch requires frozen fit operands"))
         push!(checks, (field=:default_fit_dispatch, status=:INVALID_OPERANDS))
+        return checks
+    end
+    dispatch_fields = (:r, :j, :omega_r_eV, :w_eV)
+    julia_masks = NamedTuple{dispatch_fields}(Tuple(
+        getproperty(julia_values, field) isa Real &&
+        isfinite(getproperty(julia_values, field)) for field in dispatch_fields))
+    reference_masks = NamedTuple{dispatch_fields}(Tuple(
+        getproperty(reference_values, field) isa Real &&
+        isfinite(getproperty(reference_values, field)) for field in dispatch_fields))
+    if julia_masks != reference_masks
+        push!(failures, (field=:default_fit_dispatch,
+                         category=:INTERMEDIATE_MASK_MISMATCH,
+                         detail="fit-valid default dispatch finite masks differ"))
+        push!(checks, (field=:default_fit_dispatch,
+                       status=:INTERMEDIATE_MASK_MISMATCH,
+                       julia_finite_mask=julia_masks,
+                       reference_finite_mask=reference_masks))
+        return checks
+    elseif !all(values(julia_masks))
+        push!(checks, (field=:default_fit_dispatch,
+                       status=:NOT_APPLICABLE,
+                       reason=:jointly_unresolved_intermediates,
+                       julia_finite_mask=julia_masks,
+                       reference_finite_mask=reference_masks))
         return checks
     end
     growth_bound = _s1_fit_growth_bound(fit_j, fit_r)
@@ -2034,20 +2075,25 @@ function _s1_compare_outputs(julia_values::NamedTuple,
                              coordinate, errors::Dict{Symbol,Float64})
     failures = NamedTuple[]
     checks = NamedTuple[]
+    map_failure_start = length(failures)
     append!(checks, _s1_map_checks!(julia_values, reference_values,
                                     coordinate, errors, failures))
+    map_checks_passed = length(failures) == map_failure_start
     relation_j = _superrad_relation_to_hull(julia_values.y)
     relation_r = _superrad_relation_to_hull(reference_values.y)
     boundary_control = startswith(String(coordinate.id), "map-boundary-")
-    split = boundary_control && relation_j != relation_r
+    split_candidate = boundary_control && relation_j != relation_r
+    split_crosses_outside = split_candidate &&
+        (relation_j === :above || relation_r === :above)
     local_j, local_r = true, true
     if boundary_control
         local_j = _s1_local_boundary_check!(julia_values, relation_j,
-                                            :julia, failures, checks)
+            :julia, julia_values.expected_beyond_grid_nan, failures, checks)
         local_r = _s1_local_boundary_check!(reference_values, relation_r,
-                                            :reference, failures, checks)
+            :reference, reference_values.expected_beyond_grid_nan,
+            failures, checks)
     end
-    if !split && julia_values.branch != reference_values.branch
+    if !split_crosses_outside && julia_values.branch != reference_values.branch
         push!(failures, (field=:branch, category=:COMPARISON_LABEL_MISMATCH,
                          detail="dispatch branches differ at the common binary64 input"))
     end
@@ -2057,7 +2103,7 @@ function _s1_compare_outputs(julia_values::NamedTuple,
     end
     push!(checks, _s1_relative_metric!(:O, julia_values.O,
         reference_values.O, errors, failures))
-    if split
+    if split_crosses_outside
         push!(checks, (field=:r, status=:NOT_APPLICABLE,
                        reason=:different_y_regimes,
                        relations=(relation_j, relation_r)))
@@ -2066,9 +2112,10 @@ function _s1_compare_outputs(julia_values::NamedTuple,
             reference_values.r, errors, failures))
     end
 
-    both_closed = !julia_values.expected_beyond_grid_nan &&
-                  !reference_values.expected_beyond_grid_nan
-    grid_values_applicable = julia_values.branch === :grid &&
+    both_closed = julia_values.expected_beyond_grid_nan === false &&
+                  reference_values.expected_beyond_grid_nan === false
+    grid_values_applicable = !split_crosses_outside &&
+                             julia_values.branch === :grid &&
                              reference_values.branch === :grid && both_closed
     if grid_values_applicable
         finite_grid_operands = all(value -> value isa Real && isfinite(value),
@@ -2127,14 +2174,15 @@ function _s1_compare_outputs(julia_values::NamedTuple,
         end
     elseif julia_values.branch === :grid && reference_values.branch === :grid
         push!(checks, (field=:grid_intermediates, status=:NOT_APPLICABLE,
-                       reason=:queries_outside_closed_domain,
+                       reason=split_crosses_outside ? :different_y_regimes :
+                              :queries_outside_closed_domain,
                        relations=(relation_j, relation_r)))
     end
 
-    if !split
+    if !split_crosses_outside
         for field in (:status, :saturation_strip, :non_superradiant,
                       :domain_status, :grid_domain, :y_map_intact,
-                      :expected_beyond_grid_nan)
+                      :expected_beyond_grid_nan, :observed_beyond_grid_nan)
             isequal(getproperty(julia_values, field),
                     getproperty(reference_values, field)) ||
                 push!(failures, (field, category=:COMPARISON_LABEL_MISMATCH,
@@ -2142,28 +2190,42 @@ function _s1_compare_outputs(julia_values::NamedTuple,
         end
     end
     if boundary_control
+        split_recorded = split_candidate && map_checks_passed && local_j && local_r
         push!(checks, (field=:boundary_split,
-            status=split ? :RECORDED : :NO_SPLIT,
+            status=split_recorded ? :RECORDED :
+                   split_candidate ? :REJECTED : :NO_SPLIT,
+            candidate_split=split_candidate, split=split_recorded,
             relation_julia=relation_j, relation_reference=relation_r,
             locator_nan=(julia_values.expected_beyond_grid_nan,
                          reference_values.expected_beyond_grid_nan),
+            observed_nan=(julia_values.observed_beyond_grid_nan,
+                          reference_values.observed_beyond_grid_nan),
+            map_checks_passed,
             local_checks_passed=(local_j, local_r),
             local_statuses=(julia_values.status, reference_values.status),
             grid_cross_comparison=grid_values_applicable ? :APPLICABLE : :INAPPLICABLE,
-            dependent_categorical_comparisons=split ? :INAPPLICABLE : :APPLICABLE,
+            dependent_categorical_comparisons=
+                split_crosses_outside ? :INAPPLICABLE : :APPLICABLE,
             fit_valid_comparison=:APPLICABLE,
-            reason=split ? :different_y_regimes : :same_y_regime))
+            reason=split_crosses_outside ? :different_y_regimes :
+                   split_candidate ? :closed_domain_split : :same_y_regime))
     end
     append!(checks, _s1_fit_checks!(julia_values, reference_values,
                                     coordinate, errors, failures))
     append!(checks, _s1_default_fit_dispatch_checks!(
         julia_values, reference_values, coordinate, errors, failures))
     boundary_record = boundary_control ?
-        (split, relation_julia=relation_j, relation_reference=relation_r,
+        (split=(split_candidate && map_checks_passed && local_j && local_r),
+         candidate_split=split_candidate,
+         split_crosses_outside,
+         map_checks_passed,
+         relation_julia=relation_j, relation_reference=relation_r,
          local_checks_passed=(local_j, local_r),
          julia_status=julia_values.status, reference_status=reference_values.status,
          locator_nan=(julia_values.expected_beyond_grid_nan,
                       reference_values.expected_beyond_grid_nan),
+         observed_nan=(julia_values.observed_beyond_grid_nan,
+                      reference_values.observed_beyond_grid_nan),
          grid_cross_comparison=grid_values_applicable ? :APPLICABLE : :INAPPLICABLE) : nothing
     return (failures=failures, checks=Tuple(checks), boundary_split=boundary_record)
 end
@@ -2200,6 +2262,10 @@ function compare_superrad_batch(coordinates::AbstractVector,
                                julia_evaluator::Function,
                                reference_evaluator::Function;
                                collision_guard::Function,
+                               reference_boundary_expectation::Union{Nothing,Function}=nothing,
+                               record_comparison_start::Function=(record -> nothing),
+                               record_boundary_expectation::Function=(record -> nothing),
+                               record_point::Function=(record -> nothing),
                                relative_tolerance::Float64=SUPERRAD_RELATIVE_TOLERANCE)
     relative_tolerance == SUPERRAD_RELATIVE_TOLERANCE ||
         throw(Step3Error(:TOLERANCE_MISMATCH,
@@ -2210,9 +2276,25 @@ function compare_superrad_batch(coordinates::AbstractVector,
     results = NamedTuple[]
     maximum_relative_errors = Dict{Symbol,Float64}()
     failure_count = 0
-    for coordinate in coordinates
+    if !isempty(coordinates)
+        coordinate = first(coordinates)
+        input_fields = filter(field -> field in keys(coordinate),
+            (:alpha, :spin, :mu_eV, :rg_eV_inverse))
+        record_comparison_start((point_count=length(coordinates),
+            first_coordinate=coordinate,
+            first_input_bits=Tuple((field=String(field),
+                bits=bitstring(Float64(getproperty(coordinate, field))))
+                for field in input_fields)))
+    end
+    for (point_index, coordinate) in enumerate(coordinates)
         julia_call = _superrad_call_record(julia_evaluator, coordinate, :julia)
         reference_call = _superrad_call_record(reference_evaluator, coordinate, :reference)
+        j, r = julia_call.value, reference_call.value
+        record_point(_superrad_json_safe((;
+            point_index, point_count=length(coordinates),
+            coordinate,
+            julia=(value=j, failure=julia_call.failure),
+            reference=(value=r, failure=reference_call.failure))))
         errors = Dict{Symbol,Float64}()
         failures = NamedTuple[]
         s1_checks = ()
@@ -2223,30 +2305,48 @@ function compare_superrad_batch(coordinates::AbstractVector,
         if !isnothing(reference_call.failure)
             push!(failures, merge((side=:reference,), reference_call.failure))
         end
-        j, r = julia_call.value, reference_call.value
         if !isnothing(j) && !isnothing(r)
-            if keys(j) != keys(r)
+            try
+                if keys(j) != keys(r)
+                    push!(failures, (side=:comparison,
+                                     category=:COMPARISON_FIELD_MISMATCH,
+                                     detail="callback field keys or order differ"))
+                elseif keys(j) == SUPERRAD_VALIDATION_OUTPUT_FIELDS
+                    if startswith(String(coordinate.id), "map-boundary-")
+                        expected = isnothing(reference_boundary_expectation) ? nothing :
+                            reference_boundary_expectation(coordinate, r)
+                        (expected isa Bool || isnothing(expected)) ||
+                            throw(Step3Error(:MISSING_BOUNDARY_EXPECTATION,
+                                "Julia locator callback must return a Bool expectation"))
+                        record_boundary_expectation(_superrad_json_safe((;
+                            point_index, coordinate, reference_y=r.y,
+                            expected_beyond_grid_nan=expected)))
+                        r = merge(r, (expected_beyond_grid_nan=expected,))
+                    end
+                    comparison = setprecision(BigFloat, 256) do
+                        _s1_compare_outputs(j, r, coordinate, errors)
+                    end
+                    append!(failures, (merge((side=:comparison,), failure)
+                                       for failure in comparison.failures))
+                    s1_checks = comparison.checks
+                    boundary_split = comparison.boundary_split
+                else
+                    for key in keys(j)
+                        field_error = _compare_value(key, j[key], r[key],
+                                                     relative_tolerance, errors)
+                        isnothing(field_error) || push!(failures,
+                            (side=:comparison, category=field_error.category,
+                             field=key,
+                             detail=string("field ", key,
+                                           " failed ", field_error.category)))
+                    end
+                end
+            catch err
                 push!(failures, (side=:comparison,
-                                 category=:COMPARISON_FIELD_MISMATCH,
-                                 detail="callback field keys or order differ"))
-            elseif keys(j) == SUPERRAD_VALIDATION_OUTPUT_FIELDS
-                comparison = setprecision(BigFloat, 256) do
-                    _s1_compare_outputs(j, r, coordinate, errors)
-                end
-                append!(failures, (merge((side=:comparison,), failure)
-                                   for failure in comparison.failures))
-                s1_checks = comparison.checks
-                boundary_split = comparison.boundary_split
-            else
-                for key in keys(j)
-                    field_error = _compare_value(key, j[key], r[key],
-                                                 relative_tolerance, errors)
-                    isnothing(field_error) || push!(failures,
-                        (side=:comparison, category=field_error.category,
-                         field=field_error.field,
-                         detail=string("field ", field_error.field,
-                                       " failed ", field_error.category)))
-                end
+                    category=:COMPARISON_EXCEPTION,
+                    detail=string(nameof(typeof(err)), ": ", sprint(showerror, err))))
+                s1_checks = ((field=:comparison, status=:EXCEPTION,
+                              exception=String(nameof(typeof(err)))),)
             end
         end
         for (field, error) in errors
@@ -2276,6 +2376,10 @@ function compare_superrad_manifest(manifest::NamedTuple,
                                    julia_evaluator::Function,
                                    reference_evaluator::Function;
                                    collision_guard::Function,
+                                   reference_boundary_expectation::Union{Nothing,Function}=nothing,
+                                   record_comparison_start::Function=(record -> nothing),
+                                   record_boundary_expectation::Function=(record -> nothing),
+                                   record_point::Function=(record -> nothing),
                                    relative_tolerance::Float64=SUPERRAD_RELATIVE_TOLERANCE)
     expected = _superrad_manifest_bytes(manifest.coordinates, Float64(sqrt(1.0 / 2.0)))
     expected == manifest.bytes && bytes2hex(SHA.sha256(expected)) == manifest.sha256 ||
@@ -2283,6 +2387,10 @@ function compare_superrad_manifest(manifest::NamedTuple,
                          "comparison manifest differs from its frozen bytes"))
     comparison = compare_superrad_batch(manifest.coordinates, julia_evaluator,
                                         reference_evaluator; collision_guard,
+                                        reference_boundary_expectation,
+                                        record_comparison_start,
+                                        record_boundary_expectation,
+                                        record_point,
                                         relative_tolerance)
     return merge(comparison, (manifest_sha256=manifest.sha256,))
 end
@@ -2294,6 +2402,67 @@ provides the preflight, instance check, live identity, and geometry preparation
 callbacks; tests can exercise the complete ordering and comparison behavior
 with synthetic stubs.
 """
+mutable struct SuperRadSessionStageRecorder
+    records::Vector{NamedTuple}
+    predecessor_sha256::String
+    writer::Function
+end
+
+function _superrad_stage_recorder(stage_writer::Function;
+                                  records::Vector{NamedTuple}=NamedTuple[],
+                                  predecessor_sha256::AbstractString=repeat("0", 64))
+    occursin(r"^[0-9a-f]{64}$", predecessor_sha256) ||
+        throw(Step3Error(:INVALID_REFERENCE_IDENTITY,
+            "stage recorder predecessor identity must be SHA-256"))
+    return SuperRadSessionStageRecorder(records, String(predecessor_sha256),
+                                        stage_writer)
+end
+
+function _superrad_record_session_stage!(recorder::SuperRadSessionStageRecorder,
+                                         stage::Symbol, payload::NamedTuple;
+                                         status::Symbol=:PASSED)
+    body = (schema="cyax252-superrad-session-stage-v1",
+            sequence=length(recorder.records) + 1,
+            stage=String(stage), status=String(status),
+            predecessor_sha256=recorder.predecessor_sha256, payload)
+    body_bytes = _canonical_json_bytes(body)
+    record_sha256 = bytes2hex(SHA.sha256(body_bytes))
+    record = merge(body, (record_sha256=record_sha256,))
+    record_bytes = _canonical_json_bytes(record)
+    recorder.writer(record, record_bytes)
+    push!(recorder.records, record)
+    recorder.predecessor_sha256 = record_sha256
+    return record
+end
+
+function _superrad_stage_failure(err)
+    return (category=err isa Step3Error ? String(err.category) :
+                String(nameof(typeof(err))),
+            detail=err isa Step3Error ? err.message : sprint(showerror, err))
+end
+
+function _superrad_perform_session_stage!(recorder::SuperRadSessionStageRecorder,
+                                          stage::Symbol, action::Function,
+                                          summarize::Function=identity)
+    try
+        value = action()
+        _superrad_record_session_stage!(recorder, stage, summarize(value))
+        return (value=value, failure=nothing)
+    catch err
+        failure = _superrad_stage_failure(err)
+        try
+            _superrad_record_session_stage!(recorder, stage, failure;
+                                            status=:FAILED)
+        catch writer_error
+            return (value=nothing,
+                    failure=(stage=String(stage), category=failure.category,
+                        detail=failure.detail,
+                        record_write_error=String(nameof(typeof(writer_error)))))
+        end
+        return (value=nothing, failure=(stage=String(stage), failure...))
+    end
+end
+
 function run_superrad_pycall_triangulation_validation(
         reference_session_factory::Function,
         grid::SuperRadGridData,
@@ -2309,53 +2478,22 @@ function run_superrad_pycall_triangulation_validation(
         boundary_binding::Symbol,
         boundary_evidence::AbstractString,
         boundary_interpolators=nothing,
+        reference_boundary_expectation::Union{Nothing,Function}=nothing,
+        stage_recorder::Union{Nothing,SuperRadSessionStageRecorder}=nothing,
         stage_writer::Function=((record, bytes) -> nothing))
-    stages = NamedTuple[]
-    predecessor_sha256 = Ref(repeat("0", 64))
-    stage_record = function (stage::Symbol, payload::NamedTuple;
-                            status::Symbol=:PASSED)
-        body = (schema="cyax252-superrad-session-stage-v1",
-                sequence=length(stages) + 1,
-                stage=String(stage), status=String(status),
-                predecessor_sha256=predecessor_sha256[], payload)
-        body_bytes = _canonical_json_bytes(body)
-        record_sha256 = bytes2hex(SHA.sha256(body_bytes))
-        record = merge(body, (record_sha256=record_sha256,))
-        record_bytes = _canonical_json_bytes(record)
-        stage_writer(record, record_bytes)
-        push!(stages, record)
-        predecessor_sha256[] = record_sha256
-        return record
-    end
-    failure_payload = function (err)
-        return (category=err isa Step3Error ? String(err.category) :
-                    String(nameof(typeof(err))),
-                detail=err isa Step3Error ? err.message :
-                    sprint(showerror, err))
-    end
-    perform_stage = function (stage::Symbol, action::Function,
-                              summarize::Function=identity)
-        try
-            value = action()
-            stage_record(stage, summarize(value))
-            return (value=value, failure=nothing)
-        catch err
-            failure = failure_payload(err)
-            try
-                stage_record(stage, failure; status=:FAILED)
-            catch writer_error
-                return (value=nothing,
-                        failure=(stage=String(stage), category=failure.category,
-                                 detail=failure.detail,
-                                 record_write_error=String(nameof(typeof(writer_error)))))
-            end
-            return (value=nothing, failure=(stage=String(stage), failure...))
-        end
-    end
+    recorder = isnothing(stage_recorder) ? _superrad_stage_recorder(stage_writer) :
+                                           stage_recorder
+    stages = recorder.records
+    stage_record = (stage, payload; status=:PASSED) ->
+        _superrad_record_session_stage!(recorder, stage, payload; status)
+    perform_stage = (stage, action, summarize=identity) ->
+        _superrad_perform_session_stage!(recorder, stage, action, summarize)
     failed_result = function (failure)
         return (status=:FAILED, failed_stage=failure.stage,
                 failure, stage_records=Tuple(stages),
-                final_stage_sha256=predecessor_sha256[],
+                session_consumed=any(record -> record.stage == "comparison_start",
+                                     stages),
+                final_stage_sha256=recorder.predecessor_sha256,
                 synthetic_manifest_sha256=hasproperty(manifest, :sha256) ?
                     manifest.sha256 : nothing)
     end
@@ -2480,7 +2618,13 @@ function run_superrad_pycall_triangulation_validation(
             julia_evaluator(coordinate, grid, verified.triangulations)),
         coordinate -> _superrad_validation_output(
             reference_session.evaluator(coordinate));
-        collision_guard=(coordinates -> coordinates === manifest.coordinates)),
+        collision_guard=(coordinates -> coordinates === manifest.coordinates),
+        reference_boundary_expectation,
+        record_comparison_start=record -> stage_record(
+            :comparison_start, _superrad_json_safe(record)),
+        record_boundary_expectation=record ->
+            stage_record(:comparison_reference_boundary_expectation, record),
+        record_point=point -> stage_record(:comparison_point_outputs, point)),
         _superrad_comparison_stage_record)
     isnothing(comparison_stage.failure) || return failed_result(comparison_stage.failure)
     comparison_batch = comparison_stage.value
@@ -2510,11 +2654,13 @@ function run_superrad_pycall_triangulation_validation(
             maximum_relative_errors=comparison_batch.maximum_relative_errors,
             failure_count=comparison_batch.failure_count,
             point_count=comparison_batch.point_count,
+            session_consumed=any(record -> record.stage == "comparison_start",
+                                 stages),
             preentry_guard=verified_guard_record,
             verified_geometry=verified,
             reference_identity,
             stage_records=Tuple(stages),
-            final_stage_sha256=predecessor_sha256[],
+            final_stage_sha256=recorder.predecessor_sha256,
             synthetic_manifest_sha256=manifest.sha256)
 end
 

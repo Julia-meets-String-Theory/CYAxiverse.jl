@@ -28,6 +28,60 @@ _superrad_py_attr(object::PyCall.PyObject, name::AbstractString) =
     getproperty(object, String(name))
 
 """Check the existing optional PyCall extension without importing SuperRad."""
+function _superrad_pycall_load_environment()
+    for entry in Base.LOAD_PATH
+        expanded = Base.load_path_expand(entry)
+        project_path = basename(expanded) == "Project.toml" ? expanded :
+                       joinpath(expanded, "Project.toml")
+        manifest_path = joinpath(dirname(project_path), "Manifest.toml")
+        (isfile(project_path) && isfile(manifest_path)) || continue
+        manifest = Cyax252Step3.TOML.parsefile(manifest_path)
+        dependencies = get(manifest, "deps", nothing)
+        dependencies isa AbstractDict || continue
+        package = get(dependencies, "PyCall", nothing)
+        package isa AbstractVector && length(package) == 1 &&
+            (package = only(package))
+        package isa AbstractDict || continue
+        String(get(package, "uuid", "")) ==
+            "438e738f-606a-5dbb-bf0a-cddfbfd45ab0" || continue
+        String(get(package, "version", "")) == "1.96.4" || continue
+        return (load_path_entry=String(entry),
+                project_path=realpath(project_path),
+                project_sha256=bytes2hex(SHA.sha256(read(project_path))),
+                manifest_path=realpath(manifest_path),
+                manifest_sha256=bytes2hex(SHA.sha256(read(manifest_path))),
+                package_tree_sha1=String(get(package, "git-tree-sha1", "")))
+    end
+    throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+        "no Julia load-path environment supplies the pinned PyCall 1.96.4 manifest"))
+end
+
+function superrad_pycall_package_identity()
+    pycall_path = pathof(PyCall)
+    isnothing(pycall_path) && throw(Cyax252Step3.Step3Error(
+        :INVALID_VALIDATION_ENVIRONMENT, "PyCall module path is unavailable"))
+    project_path = joinpath(dirname(dirname(realpath(pycall_path))), "Project.toml")
+    isfile(project_path) || throw(Cyax252Step3.Step3Error(
+        :INVALID_VALIDATION_ENVIRONMENT, "PyCall source package has no Project.toml"))
+    project = Cyax252Step3.TOML.parsefile(project_path)
+    version = string(Base.pkgversion(PyCall))
+    version == "1.96.4" && String(get(project, "version", "")) == version ||
+        throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+            "loaded PyCall identity is not the pinned 1.96.4 release"))
+    supplier = _superrad_pycall_load_environment()
+    supplier.load_path_entry == "@v#.#" ||
+        throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+            "PyCall 1.96.4 must resolve from the explicitly loaded Julia version environment"))
+    libpython = isdefined(PyCall, :libpython) ? getfield(PyCall, :libpython) : nothing
+    current_python = isdefined(PyCall, :current_python) ? PyCall.current_python() : nothing
+    return (; version, module_path=realpath(pycall_path),
+            project_sha256=bytes2hex(SHA.sha256(read(project_path))), supplier,
+            libpython=isnothing(libpython) ? nothing : string(libpython),
+            current_python=isnothing(current_python) ? nothing : string(current_python),
+            julia_load_path=Tuple(String.(Base.LOAD_PATH)),
+            julia_depot_path=Tuple(String.(Base.DEPOT_PATH)))
+end
+
 function superrad_pycall_preflight()
     normpath(first(Base.DEPOT_PATH)) == normpath(SUPERRAD_VALIDATION_DEPOT_LAYER) ||
         throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
@@ -40,6 +94,11 @@ function superrad_pycall_preflight()
     extension === nothing &&
         throw(Cyax252Step3.Step3Error(:PYCALL_EXTENSION_UNAVAILABLE,
                                      "CYAxiverse PyCall extension did not load"))
+    pycall_identity = superrad_pycall_package_identity()
+    zstd_path, unzip_path = Sys.which("zstd"), Sys.which("unzip")
+    (isnothing(zstd_path) || isnothing(unzip_path)) &&
+        throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+            "the frozen PATH must resolve both zstd and unzip"))
     CYAxiverse.python_interpreter.check_configured_python(PyCall.python)
     import_util = PyCall.pyimport("importlib.util")
     candidates = map(("SuperRad", "superrad", "rel_sca_cloud")) do name
@@ -51,6 +110,9 @@ function superrad_pycall_preflight()
         (name=String(name), available=available)
     end
     return (extension_loaded=true, configured_interpreter=true,
+            pycall_identity,
+            external_tools=(zstd_path=realpath(zstd_path),
+                            unzip_path=realpath(unzip_path)),
             module_candidates=Tuple(candidates))
 end
 
@@ -283,8 +345,7 @@ function _superrad_pycall_fit_operands(forced_fit::PyCall.PyObject,
     r_fit = superrad_pycall_float(omega_real, 1, alpha, spin, 0.0)
     j_fit = superrad_pycall_float(omega_imag, 1, alpha, spin)
     numpy = PyCall.pyimport("numpy")
-    h = PyCall.pycall(_superrad_py_attr(numpy, "sqrt"), Float64,
-                      1.0 - spin^2)
+    h = sqrt(1.0 - spin^2)
     asarray = _superrad_py_attr(numpy, "asarray")
     bmat = convert(Matrix{Float64}, PyCall.pycall(asarray, PyCall.PyObject,
         _superrad_py_attr(forced_fit, "_bmat1")))
@@ -353,6 +414,7 @@ function superrad_pycall_validation_output(instance::PyCall.PyObject,
             status, saturation_strip = :UNRESOLVED, nothing
             r, j, omega_real_eV, omega_imaginary_eV = nothing, nothing, nothing, nothing
         end
+        beyond = false
         domain_status = :outside_grid_domain
         expected_beyond_grid_nan = false
     end
@@ -361,7 +423,8 @@ function superrad_pycall_validation_output(instance::PyCall.PyObject,
         fit_real_eV, fit_imaginary_eV, map_operands, fit_operands, fit_valid,
         branch, status, saturation_strip,
         non_superradiant=status === :NON_SUPERRADIANT, domain_status,
-        grid_domain, y_map_intact=true, expected_beyond_grid_nan)
+        grid_domain, y_map_intact=true, expected_beyond_grid_nan,
+        observed_beyond_grid_nan=beyond)
 end
 
 function superrad_pycall_reference_session_factory()
@@ -435,7 +498,8 @@ function superrad_julia_validation_output(coordinate,
         fit_real_eV, fit_imaginary_eV, map_operands=map.map_operands,
         fit_operands, fit_valid, branch, status, saturation_strip,
         non_superradiant=status === :NON_SUPERRADIANT, domain_status,
-        grid_domain, y_map_intact=true, expected_beyond_grid_nan=beyond)
+        grid_domain, y_map_intact=true, expected_beyond_grid_nan=beyond,
+        observed_beyond_grid_nan=beyond)
 end
 
 function _superrad_pycall_dtype(array::PyCall.PyObject)
@@ -480,17 +544,7 @@ function _superrad_pycall_triangulation_inventory(
     ndim = convert(Int, _superrad_py_attr(triangulation, "ndim"))
     simplex_shape = Tuple(convert(Vector{Int},
                                            _superrad_py_attr(simplices, "shape")))
-    nsimplex == first(simplex_shape) ||
-        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
-                                     "live triangulation nsimplex differs from simplex rows"))
-    ndim == 2 ||
-        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
-                                     "live SuperRad triangulation must be two-dimensional"))
     neighbor_inventory = _superrad_pycall_array_inventory(neighbors)
-    length(neighbor_inventory.shape) == 2 &&
-        neighbor_inventory.shape == (nsimplex, 3) ||
-        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
-                                     "live neighbor array shape differs from simplex count"))
     identity = (
         points=_superrad_pycall_array_inventory(points),
         simplices=_superrad_pycall_array_inventory(simplices),
@@ -544,9 +598,9 @@ function _superrad_finite_mask(values::NamedTuple)
 end
 
 _superrad_inventory_rows(values::AbstractMatrix{<:Integer}) =
-    Tuple(Tuple(Int(value) for value in row) for row in eachrow(values))
+    [Int[value for value in row] for row in eachrow(values)]
 _superrad_inventory_indices(values::AbstractVector{<:Integer}) =
-    Tuple(Int(value) for value in values)
+    Int[value for value in values]
 
 function _superrad_reference_inventory_record(inventory::Cyax252Step3.SuperRadReferenceInventory)
     return (role=String(inventory.role),
@@ -641,8 +695,8 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
                                         reference_identity::NamedTuple,
                                         record_stage::Function;
                                         asset_writer::Union{Nothing,Function}=nothing,
-                                        asset_reader::Union{Nothing,Function}=nothing)
-    ordinate_values = _superrad_pycall_ordinate_values(interpolator, role, grid)
+                                        asset_reader::Union{Nothing,Function}=nothing,
+                                        evidence_writer::Union{Nothing,Function}=nothing)
     triangulation = _superrad_py_attr(interpolator, "tri")
     points_object = _superrad_py_attr(triangulation, "points")
     simplices_object = _superrad_py_attr(triangulation, "simplices")
@@ -663,6 +717,18 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
          nsimplex=qhull_object_inventory.identity.nsimplex,
          ndim=qhull_object_inventory.identity.ndim,
          equations=qhull_object_inventory.identity.equations))
+    simplex_shape = qhull_object_inventory.identity.simplices.shape
+    qhull_object_inventory.identity.nsimplex == first(simplex_shape) ||
+        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
+            "live triangulation nsimplex differs from simplex rows"))
+    qhull_object_inventory.identity.ndim == 2 ||
+        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
+            "live SuperRad triangulation must be two-dimensional"))
+    length(qhull_object_inventory.identity.neighbors.shape) == 2 &&
+        qhull_object_inventory.identity.neighbors.shape ==
+            (qhull_object_inventory.identity.nsimplex, 3) ||
+        throw(Cyax252Step3.Step3Error(:INVALID_REFERENCE_INVENTORY,
+            "live neighbor array shape differs from simplex count"))
     point_dtype = _superrad_pycall_dtype(points_object)
     simplex_dtype = _superrad_pycall_dtype(simplices_object)
     neighbor_dtype = _superrad_pycall_dtype(neighbors_object)
@@ -719,6 +785,30 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
         qhull_object_inventory_sha256=qhull_object_inventory.sha256)
     raw = Cyax252Step3.encode_superrad_triangulation(role, points, simplices)
     content_sha256 = bytes2hex(SHA.sha256(raw))
+    evidence_locator = isnothing(evidence_writer) ? nothing :
+        evidence_writer(role, raw, content_sha256)
+    record_stage(:geometry_capture,
+        (role=String(role), content_length=length(raw), content_sha256,
+         evidence_locator, point_count=size(points, 1),
+         simplex_count=size(simplices, 1),
+         qhull_object_inventory_sha256=qhull_object_inventory.sha256))
+    ordinate_values = try
+        _superrad_pycall_ordinate_values(interpolator, role, grid)
+    catch err
+        record_stage(:ordinate_inventory,
+            (role=String(role), qhull_object_inventory_sha256=
+                qhull_object_inventory.sha256,
+             content_sha256,
+             failure=(category=String(nameof(typeof(err))),
+                      detail=sprint(showerror, err))); status=:FAILED)
+        rethrow()
+    end
+    record_stage(:ordinate_inventory,
+        (role=String(role), qhull_object_inventory_sha256=
+            qhull_object_inventory.sha256,
+         content_sha256,
+         count=ordinate_values.count, dtype=ordinate_values.dtype,
+         c_order_sha256=ordinate_values.c_order_sha256))
     parsed = Cyax252Step3.parse_superrad_triangulation(
         raw; expected_role=role)
     reinterpret(UInt64, vec(parsed.points)) == reinterpret(UInt64, vec(points)) ||
@@ -727,11 +817,27 @@ function _superrad_pycall_triangulation(interpolator::PyCall.PyObject,
     parsed.simplices == UInt64.(simplices) ||
         throw(Cyax252Step3.Step3Error(:TRIANGULATION_ROUNDTRIP_FAILED,
                                      "serialized simplex order differs from the reference"))
-    inventory = Cyax252Step3.SuperRadReferenceInventory(
-        role, nan_transform_simplices,
-        nonincident_points, parsed.simplices, coplanar_rows, inventory_metadata;
-        duplicate_point_pairs=Cyax252Step3._superrad_duplicate_coordinate_pairs(points),
-        neighbors)
+    inventory = try
+        Cyax252Step3.SuperRadReferenceInventory(
+            role, nan_transform_simplices,
+            nonincident_points, parsed.simplices, coplanar_rows, inventory_metadata;
+            duplicate_point_pairs=Cyax252Step3._superrad_duplicate_coordinate_pairs(points),
+            neighbors)
+    catch err
+        record_stage(:geometry_reference_inventory,
+            (role=String(role), content_length=length(raw), content_sha256,
+             qhull_object_inventory_sha256=qhull_object_inventory.sha256,
+             simplex_vertices=_superrad_inventory_rows(simplices),
+             neighbors=_superrad_inventory_rows(neighbors),
+             coplanar_rows=_superrad_inventory_rows(coplanar_rows),
+             failure=(category=String(nameof(typeof(err))),
+                      detail=sprint(showerror, err))); status=:FAILED)
+        rethrow()
+    end
+    record_stage(:geometry_reference_inventory,
+        merge(_superrad_reference_inventory_record(inventory),
+              (content_length=length(raw), content_sha256,
+               qhull_object_inventory_sha256=qhull_object_inventory.sha256)))
     julia_inventory = Cyax252Step3.superrad_triangulation_inventory(parsed)
     record_stage(:geometry_inventories,
         (role=String(role),
@@ -780,14 +886,17 @@ function extract_superrad_pycall_geometry(
         boundary_interpolators=nothing,
         asset_writer::Union{Nothing,Function}=nothing,
         asset_reader::Union{Nothing,Function}=nothing,
+        evidence_writer::Union{Nothing,Function}=nothing,
         record_stage::Function=((stage, payload; status=:PASSED) -> nothing))
     isempty(strip(boundary_evidence)) &&
         throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION_ROLE,
                                      "boundary inventory evidence must be recorded"))
     wr = _superrad_pycall_triangulation(_superrad_py_attr(instance, "_f1wr"),
-        :wr, grid, reference_identity, record_stage; asset_writer, asset_reader)
+        :wr, grid, reference_identity, record_stage;
+        asset_writer, asset_reader, evidence_writer)
     wi = _superrad_pycall_triangulation(_superrad_py_attr(instance, "_f1wi"),
-        :wi, grid, reference_identity, record_stage; asset_writer, asset_reader)
+        :wi, grid, reference_identity, record_stage;
+        asset_writer, asset_reader, evidence_writer)
     if boundary_binding === :shared_hull
         isnothing(boundary_interpolators) ||
             throw(Cyax252Step3.Step3Error(:INVALID_TRIANGULATION_ROLE,
@@ -804,10 +913,12 @@ function extract_superrad_pycall_geometry(
                                          "separate boundary extraction requires wr and wi interpolators"))
         wr_boundary = _superrad_pycall_triangulation(boundary_interpolators.wr,
                                                       :wr_boundary, grid,
-            reference_identity, record_stage; asset_writer, asset_reader)
+            reference_identity, record_stage; asset_writer, asset_reader,
+            evidence_writer)
         wi_boundary = _superrad_pycall_triangulation(boundary_interpolators.wi,
                                                       :wi_boundary, grid,
-            reference_identity, record_stage; asset_writer, asset_reader)
+            reference_identity, record_stage; asset_writer, asset_reader,
+            evidence_writer)
         geometries = Cyax252Step3.SuperRadTriangulationSet(
             wr.geometry, wi.geometry; boundary_binding=:separate_triangulations,
             wr_boundary=wr_boundary.geometry, wi_boundary=wi_boundary.geometry)
@@ -985,7 +1096,9 @@ function superrad_pycall_scratch_writers(session_directory::AbstractString)
     stage_directory = joinpath(root, "stages")
     ledger_directory = joinpath(root, "geometry", "ledger-copy")
     code_directory = joinpath(root, "geometry", "code-copy")
-    mkpath.((stage_directory, ledger_directory, code_directory))
+    capture_directory = joinpath(root, "geometry", "capture")
+    mkpath.((stage_directory, ledger_directory, code_directory,
+             capture_directory))
     stage_writer = function (record::NamedTuple, bytes::AbstractVector{UInt8})
         record_bytes = Cyax252Step3._canonical_json_bytes(
             Base.structdiff(record, (record_sha256=record.record_sha256,)))
@@ -1013,6 +1126,15 @@ function superrad_pycall_scratch_writers(session_directory::AbstractString)
             joinpath(code_directory, name), bytes)
         return (; ledger, code)
     end
+    evidence_writer = function (role::Symbol, bytes::AbstractVector{UInt8},
+                                content_sha256::AbstractString)
+        bytes2hex(SHA.sha256(bytes)) == content_sha256 ||
+            throw(Cyax252Step3.Step3Error(:SUPERRAD_IDENTITY_MISMATCH,
+                "captured source geometry differs from its content identity"))
+        name = String(role) * "-" * String(content_sha256) * ".cyaxt"
+        return _superrad_pycall_write_new_file(
+            joinpath(capture_directory, name), bytes)
+    end
     asset_reader = function (locator::AbstractString)
         path = realpath(String(locator))
         prefix = root * string(Base.Filesystem.path_separator)
@@ -1022,7 +1144,8 @@ function superrad_pycall_scratch_writers(session_directory::AbstractString)
         return read(path)
     end
     return (; root, stage_directory, ledger_directory, code_directory,
-            stage_writer, asset_writer, asset_reader)
+            capture_directory, stage_writer, asset_writer, asset_reader,
+            evidence_writer)
 end
 
 function _superrad_manifest_entry(manifest::AbstractDict,
@@ -1037,6 +1160,49 @@ function _superrad_manifest_entry(manifest::AbstractDict,
         throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
             string("Julia Manifest.toml has no unique version for ", package_name)))
     return entry
+end
+
+function _superrad_julia_boundary_expectation(
+        grid::Cyax252Step3.SuperRadGridData,
+        triangulations::Cyax252Step3.SuperRadTriangulationSet,
+        coordinate, reference_values::NamedTuple)
+    reference_y = reference_values.y
+    reference_y isa Real && isfinite(reference_y) ||
+        throw(Cyax252Step3.Step3Error(:MISSING_BOUNDARY_EXPECTATION,
+            "reference y must be finite before local Julia interpolation"))
+    location = Cyax252Step3.interpolate_superrad_grid(
+        grid, triangulations, Float64(reference_y), Float64(coordinate.spin))
+    return reference_y > 1.0 && isnan(location.wr) && isnan(location.wi)
+end
+
+function superrad_pycall_source_identity()
+    repository_root = normpath(joinpath(@__DIR__, "..", ".."))
+    head = strip(read(`git -C $repository_root rev-parse HEAD`, String))
+    occursin(r"^[0-9a-f]{40}$", head) ||
+        throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+            "the frozen source revision could not be resolved"))
+    status = read(`git -C $repository_root status --porcelain --untracked-files=all`,
+                  String)
+    isempty(strip(status)) || throw(Cyax252Step3.Step3Error(
+        :INVALID_VALIDATION_ENVIRONMENT,
+        "the frozen source tree must be clean before a validation session"))
+    paths = ("scripts/cyax252_step3/json.jl",
+             "scripts/cyax252_step3/npz.jl",
+             "scripts/cyax252_step3/step3.jl",
+             "scripts/cyax252_step3/superrad.jl",
+             "scripts/cyax252_step3/prepare_pycall_validation.jl",
+             "scripts/cyax252_step3/superrad_pycall_harness.jl",
+             "scripts/cyax252_step3/run_superrad_pycall_validation_frozen.jl")
+    files = Tuple(begin
+        path = joinpath(repository_root, split(relative_path, '/')...)
+        isfile(path) || throw(Cyax252Step3.Step3Error(
+            :INVALID_VALIDATION_ENVIRONMENT,
+            string("a frozen validation source file is missing: ", relative_path)))
+        bytes = read(path)
+        (path=relative_path, sha256=bytes2hex(SHA.sha256(bytes)),
+         bytes=length(bytes))
+    end for relative_path in paths)
+    return (git_head=head, worktree_clean=true, source_files=files)
 end
 
 """Bind the active Julia, Nemo and FLINT manifest identities for a session."""
@@ -1074,7 +1240,8 @@ function superrad_pycall_julia_manifest_identity()
             flint_jll_version=flint_version,
             flint_jll_tree_sha1=String(get(flint_entry, "git-tree-sha1", "")),
             flint_library_path=flint_path,
-            flint_library_sha256=bytes2hex(SHA.sha256(read(flint_path))))
+            flint_library_sha256=bytes2hex(SHA.sha256(read(flint_path))),
+            source_identity=superrad_pycall_source_identity())
 end
 
 """Prepare extraction, two-copy round-trip, then validation in one PyCall session.
@@ -1097,8 +1264,11 @@ function run_superrad_pycall_triangulation_validation(
         decompress_zstd::Function,
         asset_writer::Function,
         asset_reader::Function,
+        writers::NamedTuple,
+        stage_recorder::Union{Nothing,Cyax252Step3.SuperRadSessionStageRecorder}=nothing,
         julia_preflight::Function=() -> (status="IN_MEMORY_GRID_ONLY",),
         stage_writer::Function=((record, bytes) -> nothing))
+    geometry_for_boundary_expectation = Ref{Any}(nothing)
     prepare_geometry = function (instance, geometry_grid, reference_identity;
                                  boundary_binding, boundary_evidence,
                                  boundary_interpolators,
@@ -1106,15 +1276,25 @@ function run_superrad_pycall_triangulation_validation(
         extracted = extract_superrad_pycall_geometry(
             instance, geometry_grid; reference_identity, boundary_binding,
             boundary_evidence, boundary_interpolators,
-            asset_writer, asset_reader,
+            asset_writer, asset_reader, evidence_writer=writers.evidence_writer,
             record_stage=record_stage)
         plain = plain_superrad_pycall_geometry(extracted)
         copies = extracted.asset_copies
         Set(keys(copies)) == Set(keys(plain)) ||
             throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
                 "plain geometry copies were not persisted before inventory verification"))
-        return verify_superrad_pycall_geometry_copies(
+        verified = verify_superrad_pycall_geometry_copies(
             extracted, plain, copies, geometry_grid)
+        geometry_for_boundary_expectation[] = verified.triangulations
+        return verified
+    end
+    reference_boundary_expectation = function (coordinate, reference_values)
+        triangulations = geometry_for_boundary_expectation[]
+        isnothing(triangulations) && throw(Cyax252Step3.Step3Error(
+            :INVALID_TRIANGULATION,
+            "Julia boundary expectation has no verified plain geometry"))
+        return _superrad_julia_boundary_expectation(
+            grid, triangulations, coordinate, reference_values)
     end
     return Cyax252Step3.run_superrad_pycall_triangulation_validation(
         reference_session_factory, grid, manifest, julia_evaluator;
@@ -1132,7 +1312,8 @@ function run_superrad_pycall_triangulation_validation(
                                                 "_aswitchval")) == 1.0,
         runtime_identity=superrad_pycall_runtime_identity,
         prepare_geometry, boundary_binding, boundary_evidence,
-        boundary_interpolators, stage_writer)
+        boundary_interpolators, reference_boundary_expectation,
+        stage_recorder, stage_writer)
 end
 
 """Build and run the pinned one-session callback chain using loaded resources."""
@@ -1147,9 +1328,12 @@ function run_superrad_pycall_validation_session(
         decompress_zstd::Function,
         boundary_interpolators=nothing,
         session_directory::AbstractString,
+        writers::Union{Nothing,NamedTuple}=nothing,
+        stage_recorder::Union{Nothing,Cyax252Step3.SuperRadSessionStageRecorder}=nothing,
         julia_preflight::Function=() -> (status="IN_MEMORY_RESOURCES_ONLY",))
     Cyax252Step3.verify_superrad_fits_data(fits)
-    writers = superrad_pycall_scratch_writers(session_directory)
+    session_writers = isnothing(writers) ?
+        superrad_pycall_scratch_writers(session_directory) : writers
     julia_evaluator = (coordinate, geometry_grid, triangulations) ->
         superrad_julia_validation_output(coordinate, geometry_grid,
                                         triangulations, fits.fits)
@@ -1157,7 +1341,7 @@ function run_superrad_pycall_validation_session(
         superrad_pycall_reference_session_factory, grid, manifest,
         julia_evaluator; selection_identity_path, public_sample_path,
         boundary_binding, boundary_evidence, boundary_interpolators,
-        decompress_zstd, asset_writer=writers.asset_writer,
-        asset_reader=writers.asset_reader,
-        stage_writer=writers.stage_writer, julia_preflight)
+        decompress_zstd, asset_writer=session_writers.asset_writer,
+        asset_reader=session_writers.asset_reader, writers=session_writers,
+        stage_recorder, stage_writer=session_writers.stage_writer, julia_preflight)
 end

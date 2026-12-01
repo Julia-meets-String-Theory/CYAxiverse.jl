@@ -158,7 +158,9 @@ function synthetic_table(grid, node_list)
 end
 
 function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
-                        r=nothing, j=nothing)
+                        r=nothing, j=nothing,
+                        expected_beyond_grid_nan=nothing,
+                        observed_beyond_grid_nan=nothing)
     map = S3.superrad_y(coordinate.alpha, coordinate.spin)
     omega_h = isnothing(O) ? map.omega_h : O
     rg = coordinate.rg_eV_inverse
@@ -190,6 +192,10 @@ function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
     end
     saturation_strip = status === :FINITE ?
         S3._saturation_strip(omega_h, real_ordinate) : nothing
+    expected_boundary = isnothing(expected_beyond_grid_nan) ?
+        beyond : expected_beyond_grid_nan
+    observed_boundary = isnothing(observed_beyond_grid_nan) ?
+        beyond : observed_beyond_grid_nan
     return (y=map.y, L=map.L, O=omega_h, I_r=grid_real,
         I_i=grid_imaginary, r=real_ordinate, j=imaginary_growth,
         omega_r_eV=isnothing(real_ordinate) ? nothing : real_ordinate / rg,
@@ -200,7 +206,9 @@ function s1_test_output(coordinate; I_r=1.0, I_i=0.0, O=nothing,
         status, saturation_strip,
         non_superradiant=status === :NON_SUPERRADIANT,
         domain_status,
-        grid_domain, y_map_intact=true, expected_beyond_grid_nan=beyond)
+        grid_domain, y_map_intact=true,
+        expected_beyond_grid_nan=expected_boundary,
+        observed_beyond_grid_nan=observed_boundary)
 end
 
 arb_contains_near(value::Nemo.ArbFieldElem, target::Rational,
@@ -396,16 +404,20 @@ end
 
     boundary_coordinate = merge(coordinate,
         (id="map-boundary-synthetic-split",))
-    inside = merge(s1_test_output(boundary_coordinate), (y=1.0,))
+    inside = merge(s1_test_output(boundary_coordinate;
+        expected_beyond_grid_nan=false, observed_beyond_grid_nan=false),
+        (y=1.0,))
     outside = merge(s1_test_output(boundary_coordinate),
         (y=nextfloat(1.0), I_r=NaN, I_i=NaN, r=nothing, j=nothing,
          omega_r_eV=nothing, w_eV=nothing, status=:NON_SUPERRADIANT,
          saturation_strip=nothing, non_superradiant=true,
-         domain_status=:outside_y_gt_one, expected_beyond_grid_nan=true))
+         domain_status=:outside_y_gt_one, expected_beyond_grid_nan=true,
+         observed_beyond_grid_nan=true))
     split = S3._s1_compare_outputs(inside, outside, boundary_coordinate,
                                    Dict{Symbol,Float64}())
     @test isempty(split.failures)
-    @test split.boundary_split !== nothing
+    @test split.boundary_split.split
+    @test split.boundary_split.local_checks_passed == (true, true)
     @test only(filter(check -> check.field === :r, split.checks)).status ===
           :NOT_APPLICABLE
 
@@ -428,8 +440,12 @@ end
     @test inside_strip.saturation_strip
     @test !outside_strip.saturation_strip
 
-    below = merge(s1_test_output(boundary_coordinate), (y=prevfloat(1.0),))
-    at = merge(s1_test_output(boundary_coordinate), (y=1.0,))
+    below = merge(s1_test_output(boundary_coordinate;
+        expected_beyond_grid_nan=false, observed_beyond_grid_nan=false),
+        (y=prevfloat(1.0),))
+    at = merge(s1_test_output(boundary_coordinate;
+        expected_beyond_grid_nan=false, observed_beyond_grid_nan=false),
+        (y=1.0,))
     below_at = S3._s1_compare_outputs(below, at, boundary_coordinate,
                                       Dict{Symbol,Float64}())
     @test isempty(below_at.failures)
@@ -438,11 +454,53 @@ end
                       below_at.checks)).status === :RECORDED
     @test only(filter(check -> check.field === :boundary_split,
                       below_at.checks)).grid_cross_comparison === :APPLICABLE
+    @test only(filter(check -> check.field === :r,
+                      below_at.checks)).status === :PASSED
+    @test only(filter(check -> check.field === :I_r,
+                      below_at.checks)).status === :PASSED
 
-    finite_above_one = merge(s1_test_output(boundary_coordinate),
-                             (y=nextfloat(1.0),))
+    unresolved_julia = merge(s1_test_output(fit_coordinate),
+        (r=nothing, j=nothing, omega_r_eV=nothing, w_eV=nothing))
+    finite_reference = s1_test_output(fit_coordinate)
+    raw_point_outputs = NamedTuple[]
+    unresolved_comparison = S3.compare_superrad_batch([fit_coordinate],
+        _ -> unresolved_julia, _ -> finite_reference;
+        collision_guard=_ -> true, record_point=record -> push!(raw_point_outputs, record))
+    @test length(raw_point_outputs) == 1
+    @test raw_point_outputs[1].julia.value.r === nothing
+    @test !any(failure -> failure.category === :COMPARISON_EXCEPTION,
+               unresolved_comparison.results[1].failures)
+    @test any(failure -> failure.category === :INTERMEDIATE_MASK_MISMATCH,
+              unresolved_comparison.results[1].failures)
+
+    exception_points = [
+        (id="map-boundary-comparison-exception", alpha=0.1, spin=0.7,
+         mu_eV=1.0, rg_eV_inverse=0.1),
+        (id="map-boundary-comparison-followup", alpha=0.1, spin=0.7,
+         mu_eV=1.0, rg_eV_inverse=0.1)]
+    raw_exception_outputs = NamedTuple[]
+    point_exceptions = S3.compare_superrad_batch(exception_points,
+        coordinate -> s1_test_output(coordinate),
+        coordinate -> s1_test_output(coordinate);
+        collision_guard=_ -> true,
+        reference_boundary_expectation=(coordinate, values) -> begin
+            coordinate.id == exception_points[1].id &&
+                error("synthetic point-local comparator failure")
+            false
+        end,
+        record_point=record -> push!(raw_exception_outputs, record))
+    @test point_exceptions.point_count == 2
+    @test length(raw_exception_outputs) == 2
+    @test any(failure -> failure.category === :COMPARISON_EXCEPTION,
+              point_exceptions.results[1].failures)
+    @test !any(failure -> failure.category === :COMPARISON_EXCEPTION,
+               point_exceptions.results[2].failures)
+
+    finite_above_one = merge(s1_test_output(boundary_coordinate;
+        expected_beyond_grid_nan=false, observed_beyond_grid_nan=false),
+        (y=nextfloat(1.0),))
     above_check = S3._s1_local_boundary_check!(finite_above_one, :above,
-        :julia, NamedTuple[], NamedTuple[])
+        :julia, false, NamedTuple[], NamedTuple[])
     @test above_check
 end
 
@@ -453,6 +511,7 @@ end
     prepare_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
                             "prepare_pycall_validation.jl")
     prepare_source = read(prepare_path, String)
+    @test !occursin(r"\brm\s*\(", prepare_source)
     prepare_scratch_check = findfirst(
         "isempty(strip(_CYAX252_EXPLICIT_SCRATCH))", prepare_source)
     prepare_step3_include = findfirst("include(\"step3.jl\")", prepare_source)
@@ -491,9 +550,16 @@ end
     for required_name in ("CYAX252_STEP3_TMPDIR",
                           "CYAX252_SUPERRAD_WHEEL_PATH",
                           "CYAX252_SUPERRAD_SELECTION_IDENTITY_PATH",
-                          "CYAX252_SUPERRAD_PUBLIC_SAMPLE_PATH")
+                          "CYAX252_SUPERRAD_PUBLIC_SAMPLE_PATH",
+                          "JULIA_LOAD_PATH", "JULIA_DEPOT_PATH", "PATH")
         @test occursin(string('"', required_name, '"'), frozen_launcher_source)
     end
+    @test occursin("--compiled-modules=strict", frozen_launcher_source)
+    @test occursin("@:@v#.#:@stdlib", frozen_launcher_source)
+    @test occursin("fresh empty scratch directory", frozen_launcher_source)
+    @test occursin("comparison_start", frozen_launcher_source)
+    @test occursin("_cyax252_frozen_result_summary", frozen_launcher_source)
+    @test !occursin("show(stdout, MIME(\"text/plain\")", frozen_launcher_source)
     @test occursin("boundary_binding=:shared_hull", frozen_launcher_source)
     @test occursin("boundary_evidence=CYAX252_FROZEN_BOUNDARY_EVIDENCE",
                    frozen_launcher_source)
@@ -502,7 +568,8 @@ end
 
     pycall_names = Set(String(match.captures[1]) for match in
         eachmatch(r"PyCall[.]([A-Za-z_][A-Za-z_0-9]*)", harness_source))
-    pinned_api_names = Set(("PyObject", "python", "pycall", "pyimport"))
+    pinned_api_names = Set(("PyObject", "python", "pycall", "pyimport",
+                            "current_python"))
     @test !isempty(pycall_names)
     @test isempty(setdiff(pycall_names, pinned_api_names))
     @test !occursin("PyCall.pygetattr", harness_source)
@@ -511,11 +578,24 @@ end
     Base.include(Cyax252PyCallHarnessLoadStub, harness_path)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :SUPERRAD_VALIDATION_OUTPUT_FIELDS)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_runtime_identity)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_source_identity)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_package_identity)
+    @test isdefined(Cyax252PyCallHarnessLoadStub, :_superrad_julia_boundary_expectation)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_reference_session_factory)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_validation_output)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_julia_validation_output)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_scratch_writers)
     @test Cyax252PyCallHarnessLoadStub.PyCall.python === :stubbed_python
+    fit_operand_source = split(harness_source,
+        "function _superrad_pycall_fit_operands", limit=2)[2]
+    fit_operand_source = split(fit_operand_source,
+        "function superrad_pycall_validation_output", limit=2)[1]
+    @test occursin("h = sqrt(1.0 - spin^2)", fit_operand_source)
+    @test !occursin("numpy.sqrt", fit_operand_source)
+    @test occursin("map_published_operands", read(joinpath(@__DIR__, "..",
+        "scripts", "cyax252_step3", "superrad.jl"), String))
+    @test !occursin("map_reference_operands", read(joinpath(@__DIR__, "..",
+        "scripts", "cyax252_step3", "superrad.jl"), String))
     @test S3.SUPERRAD_SCIPY_SOURCE_RECEIPT_SHA256 ==
           "db644d36380ae3ccbf53ac4aa7708d08e4d4d52c4766a009ca32694948a88bd4"
     @test S3.SUPERRAD_SCIPY_INTERPND_SHA256 ==
@@ -667,6 +747,58 @@ end
         @test Set(keys(verified.identities)) == Set((:wr, :wi))
         @test all(payload -> payload.content_length == length(payload.bytes),
                   values(plain))
+
+        local_boundary_expectation = harness._superrad_julia_boundary_expectation
+        boundary_coordinate = (id="map-boundary-local-locator",
+            alpha=0.1, spin=0.7, mu_eV=0.003, rg_eV_inverse=10.0)
+        @test !local_boundary_expectation(grid, verified.triangulations,
+            boundary_coordinate, (y=1.0,))
+        @test local_boundary_expectation(grid, verified.triangulations,
+            boundary_coordinate,
+            (y=1.0 + 2 * S3.SUPERRAD_FIND_SIMPLEX_TOLERANCE,))
+
+        inside_boundary = s1_test_output(boundary_coordinate;
+            expected_beyond_grid_nan=false, observed_beyond_grid_nan=false)
+        inside_boundary = merge(inside_boundary, (y=1.0,))
+        observed_outside_boundary = s1_test_output(boundary_coordinate;
+            expected_beyond_grid_nan=true, observed_beyond_grid_nan=true)
+        observed_outside_boundary = merge(observed_outside_boundary,
+            (y=nextfloat(1.0), I_r=NaN, I_i=NaN, r=nothing, j=nothing,
+             omega_r_eV=nothing, w_eV=nothing, status=:NON_SUPERRADIANT,
+             saturation_strip=nothing, non_superradiant=true,
+             domain_status=:outside_y_gt_one))
+        raw_boundary_outputs = NamedTuple[]
+        boundary_expectations = NamedTuple[]
+        boundary_comparison = S3.compare_superrad_batch(
+            [merge(boundary_coordinate, (id="map-boundary-local-locator",))],
+            _ -> inside_boundary, _ -> observed_outside_boundary;
+            collision_guard=_ -> true,
+            reference_boundary_expectation=(coordinate, values) ->
+                local_boundary_expectation(grid, verified.triangulations,
+                                           coordinate, values),
+            record_boundary_expectation=record ->
+                push!(boundary_expectations, record),
+            record_point=record -> push!(raw_boundary_outputs, record))
+        @test length(raw_boundary_outputs) == 1
+        @test raw_boundary_outputs[1].reference.value.expected_beyond_grid_nan
+        @test only(boundary_expectations).expected_beyond_grid_nan === false
+        @test boundary_comparison.results[1].reference_values.expected_beyond_grid_nan ===
+              false
+        @test !boundary_comparison.results[1].boundary_split.split
+        @test only(filter(check -> check.field === :boundary_split,
+                          boundary_comparison.results[1].s1_checks)).status ===
+              :REJECTED
+        @test only(filter(check -> check.field === :r,
+                          boundary_comparison.results[1].s1_checks)).status ===
+              :NOT_APPLICABLE
+        @test only(filter(check -> check.field === :grid_intermediates,
+                          boundary_comparison.results[1].s1_checks)).status ===
+              :NOT_APPLICABLE
+        @test any(check -> check.field === :fit_r,
+                  boundary_comparison.results[1].s1_checks)
+        @test any(check -> check.field === :L,
+                  boundary_comparison.results[1].s1_checks)
+
         stage_documents = [S3.parse_step3_json(read(joinpath(writers.stage_directory, file)))
             for file in readdir(writers.stage_directory)]
         @test any(document -> document["stage"] == "geometry_inventories" &&
@@ -705,6 +837,156 @@ end
         @test length(readdir(writers.ledger_directory)) == 1
         @test length(readdir(writers.code_directory)) == 1
     end
+end
+
+@testset "CYAX-0252 PyCall geometry inventories at reference scale" begin
+    harness = Cyax252PyCallHarnessLoadStub
+    bridge_s3 = harness.Cyax252Step3
+    cyax252_py_numpy!()
+
+    axis_count = 320
+    y_axis = collect(range(0.0, 1.0; length=axis_count))
+    spin_axis = collect(range(0.6, 0.995; length=axis_count))
+    points = Matrix{Float64}(undef, axis_count^2, 2)
+    point_row(i, j) = Int64((j - 1) * axis_count + i - 1)
+    inward_offset = 1e-5
+    point_index = 0
+    for j in 1:axis_count, i in 1:axis_count
+        point_index += 1
+        y, spin = y_axis[i], spin_axis[j]
+        corner = i in (1, axis_count) && j in (1, axis_count)
+        if !corner
+            i == 1 && (y += inward_offset)
+            i == axis_count && (y -= inward_offset)
+            j == 1 && (spin += inward_offset)
+            j == axis_count && (spin -= inward_offset)
+        end
+        points[point_index, 1] = y
+        points[point_index, 2] = spin
+    end
+
+    regular_simplex_count = 2 * (axis_count - 1)^2
+    boundary_fill_count = 4 * (axis_count - 2)
+    simplex_count = regular_simplex_count + boundary_fill_count
+    simplices = Matrix{Int64}(undef, simplex_count, 3)
+    simplex_row = 0
+    for j in 1:axis_count-1, i in 1:axis_count-1
+        p00, p10 = point_row(i, j), point_row(i + 1, j)
+        p11, p01 = point_row(i + 1, j + 1), point_row(i, j + 1)
+        simplex_row += 1
+        simplices[simplex_row, :] .= (p00, p10, p11)
+        simplex_row += 1
+        simplices[simplex_row, :] .= (p00, p11, p01)
+    end
+    boundary_paths = (
+        [point_row(i, 1) for i in 1:axis_count],
+        [point_row(i, axis_count) for i in 1:axis_count],
+        [point_row(1, j) for j in 1:axis_count],
+        [point_row(axis_count, j) for j in 1:axis_count])
+    for path in boundary_paths
+        outer_corner = path[1]
+        for path_index in 2:length(path)-1
+            simplex_row += 1
+            inner_left, inner_right = path[path_index], path[path_index + 1]
+            ax, ay = points[Int(outer_corner) + 1, :]
+            bx, by = points[Int(inner_left) + 1, :]
+            cx, cy = points[Int(inner_right) + 1, :]
+            signed_area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            signed_area > 0 ?
+                (simplices[simplex_row, :] .= (outer_corner, inner_left, inner_right)) :
+                (simplices[simplex_row, :] .= (outer_corner, inner_right, inner_left))
+        end
+    end
+    @test simplex_row == simplex_count
+    @test simplex_count == 204_794
+    @test simplex_count >= 204_000
+
+    neighbors = fill(Int64(-1), simplex_count, 3)
+    unmatched_edges = Dict{Tuple{Int64,Int64},Tuple{Int,Int}}()
+    paired_edges = Set{Tuple{Int64,Int64}}()
+    for row in axes(simplices, 1), opposite in 1:3
+        vertices = view(simplices, row, :)
+        first_vertex = vertices[mod1(opposite + 1, 3)]
+        second_vertex = vertices[mod1(opposite + 2, 3)]
+        edge = first_vertex < second_vertex ?
+            (first_vertex, second_vertex) : (second_vertex, first_vertex)
+        if haskey(unmatched_edges, edge)
+            prior_row, prior_opposite = pop!(unmatched_edges, edge)
+            neighbors[row, opposite] = prior_row - 1
+            neighbors[prior_row, prior_opposite] = row - 1
+            push!(paired_edges, edge)
+        else
+            edge in paired_edges && error("synthetic triangulation has a non-manifold edge")
+            unmatched_edges[edge] = (row, opposite)
+        end
+    end
+
+    grid_y = copy(points[:, 1])
+    grid_spin = copy(points[:, 2])
+    wr_values = collect(range(1e-4, 2e-4; length=length(grid_y)))
+    wi_values = fill(0.01, length(grid_y))
+    grid = bridge_s3.SuperRadGridData(grid_y, grid_spin, wr_values, wi_values,
+        repeat("a", 64), bridge_s3._ordered_superrad_grid_sha256(
+            grid_y, grid_spin, wr_values, wi_values),
+        bridge_s3.SUPERRAD_GRID_SHAPE)
+    transform = ones(Float64, simplex_count, 3, 2)
+    coplanar = zeros(Int64, 0, 3)
+    vertex_to_simplex = zeros(Int64, length(grid_y))
+    function make_interpolator(ordinates)
+        triangulation = cyax252_pyobject(points=copy(points),
+            simplices=copy(simplices), neighbors=copy(neighbors),
+            coplanar=coplanar,
+            transform=copy(transform), vertex_to_simplex=copy(vertex_to_simplex),
+            nsimplex=simplex_count, ndim=2)
+        return cyax252_pyobject(values=copy(ordinates), tri=triangulation)
+    end
+    instance = cyax252_pyobject(_f1wr=make_interpolator(wr_values),
+                                _f1wi=make_interpolator(wi_values))
+    reference_identity = (source_sha256=repeat("f", 64),
+        python_version="3.11.synthetic", numpy_version="2.synthetic",
+        scipy_version=S3.SUPERRAD_SCIPY_VERSION,
+        qhull_version="Qhull 8.0.2 synthetic", qhull_options="Qbb Qc Qz Q12 Qt")
+
+    session_directory = mktempdir(CYAX252_TEST_TMPDIR;
+        prefix="i11-reference-scale-", cleanup=false)
+    writers = harness.superrad_pycall_scratch_writers(session_directory)
+    record_stage = cyax252_test_stage_recorder(writers)
+    extracted = harness.extract_superrad_pycall_geometry(
+        instance, grid; reference_identity, boundary_binding=:shared_hull,
+        boundary_evidence="synthetic reference-scale shared-hull fixture",
+        evidence_writer=writers.evidence_writer,
+        asset_writer=writers.asset_writer, asset_reader=writers.asset_reader,
+        record_stage)
+    plain = harness.plain_superrad_pycall_geometry(extracted)
+    verified = harness.verify_superrad_pycall_geometry_copies(
+        extracted, plain, extracted.asset_copies, grid)
+
+    @test extracted.payloads.wr.point_count == 102_400
+    @test extracted.payloads.wr.simplex_count == 204_794
+    @test extracted.payloads.wi.simplex_count == 204_794
+    @test Set(keys(extracted.asset_copies)) == Set((:wr, :wi))
+    @test Set(keys(verified.identities)) == Set((:wr, :wi))
+    @test all(identity -> identity.point_count == 102_400 &&
+                          identity.simplex_count == 204_794 &&
+                          identity.ledger_sha256 == identity.code_sha256,
+              values(verified.identities))
+    @test all(role -> getproperty(verified.triangulations, role).content_sha256 ==
+                      extracted.payloads[role].content_sha256, (:wr, :wi))
+    @test all(role -> read(verified.identities[role].ledger_locator) ==
+                      read(verified.identities[role].code_locator), (:wr, :wi))
+    @test length(readdir(writers.capture_directory)) == 2
+    @test length(readdir(writers.ledger_directory)) == 2
+    @test length(readdir(writers.code_directory)) == 2
+    stage_files = readdir(writers.stage_directory)
+    reference_inventory_files = filter(name -> occursin(
+        "geometry_reference_inventory", name), stage_files)
+    full_inventory_files = filter(name -> occursin(
+        "geometry_inventories", name), stage_files)
+    @test length(reference_inventory_files) == 2
+    @test length(full_inventory_files) == 2
+    @test all(name -> filesize(joinpath(writers.stage_directory, name)) > 1_000_000,
+              full_inventory_files)
+    @test length(unmatched_edges) == 4
 end
 
 @testset "CYAX-0252 step 3 private immutable session writers" begin
@@ -1130,27 +1412,33 @@ end
 end
 
 @testset "CYAX-0252 synthetic kernel mass-rescaling invariance" begin
-    control = (alpha=q(57, 1000), spin=q(83, 100))
-    mass = q(1)
-    job = first(S3.KERNEL_JOBS)
-    base = S3.solve_kernel_job(
-        S3.KernelInput(mass, control.alpha, control.spin), job)
-    rescaled = S3.solve_kernel_job(
-        S3.KernelInput(2 * mass, control.alpha, control.spin), job)
-    @test base.status === :ROOT_QUALIFIED
-    @test rescaled.status === :ROOT_QUALIFIED
-    if base.status === :ROOT_QUALIFIED && rescaled.status === :ROOT_QUALIFIED
-        alpha = Nemo.ArbField(job.bits)(Nemo.QQ(control.alpha))
-        @test Nemo.contains_zero(base.diagnostics.w_over_mu -
-            imag(base.diagnostics.omega_dimensionless) / alpha)
-        @test Nemo.contains_zero(rescaled.diagnostics.w_over_mu -
-            imag(rescaled.diagnostics.omega_dimensionless) / alpha)
-        @test Nemo.contains_zero(base.diagnostics.omega_dimensionless -
-                                 rescaled.diagnostics.omega_dimensionless)
-        @test Nemo.contains_zero(base.diagnostics.w_over_mu -
-                                 rescaled.diagnostics.w_over_mu)
-        @test Nemo.contains_zero(2 * rescaled.omega_eV - base.omega_eV)
-        @test Nemo.contains_zero(2 * rescaled.w_eV - base.w_eV)
+    if Base.JLOptions().use_compiled_modules == 3
+        control = (alpha=q(57, 1000), spin=q(83, 100))
+        mass = q(1)
+        job = first(S3.KERNEL_JOBS)
+        base = S3.solve_kernel_job(
+            S3.KernelInput(mass, control.alpha, control.spin), job)
+        rescaled = S3.solve_kernel_job(
+            S3.KernelInput(2 * mass, control.alpha, control.spin), job)
+        @test base.status === :ROOT_QUALIFIED
+        @test rescaled.status === :ROOT_QUALIFIED
+        if base.status === :ROOT_QUALIFIED && rescaled.status === :ROOT_QUALIFIED
+            alpha = Nemo.ArbField(job.bits)(Nemo.QQ(control.alpha))
+            @test Nemo.contains_zero(base.diagnostics.w_over_mu -
+                imag(base.diagnostics.omega_dimensionless) / alpha)
+            @test Nemo.contains_zero(rescaled.diagnostics.w_over_mu -
+                imag(rescaled.diagnostics.omega_dimensionless) / alpha)
+            @test Nemo.contains_zero(base.diagnostics.omega_dimensionless -
+                                     rescaled.diagnostics.omega_dimensionless)
+            @test Nemo.contains_zero(base.diagnostics.w_over_mu -
+                                     rescaled.diagnostics.w_over_mu)
+            @test Nemo.contains_zero(2 * rescaled.omega_eV - base.omega_eV)
+            @test Nemo.contains_zero(2 * rescaled.w_eV - base.w_eV)
+        end
+    else
+        # This kernel regression needs the same runtime as the commissioned
+        # validation session. Keep it visible but skipped in other invocations.
+        @test_skip Base.JLOptions().use_compiled_modules == 3
     end
 end
 
@@ -2127,6 +2415,9 @@ end
     @test String(S3._canonical_json_bytes(NamedTuple{()}(()))) == "{}"
     @test String(S3._canonical_json_bytes((empty=Dict{String,Any}(),))) ==
           "{\"empty\":{}}"
+    encoded_array = S3._superrad_json_safe(reshape(Int32[1, 2, 3, 4], 2, 2))
+    @test encoded_array.values isa Vector
+    @test encoded_array.values == Int32[1, 2, 3, 4]
 end
 
 @testset "CYAX-0252 step 3 frozen SuperRad session manifest" begin
@@ -2259,6 +2550,8 @@ end
             prepare_geometry=driver.prepare_geometry,
             boundary_binding=:shared_hull,
             boundary_evidence="synthetic boundary fixture",
+            reference_boundary_expectation=(coordinate, values) ->
+                values.y > 1.0,
             stage_writer=driver.stage_writer)
     end
 
@@ -2269,6 +2562,7 @@ end
     @test length(success.comparisons) == 22
     @test success.failure_count == 0
     @test success.status == :COMPLETE
+    @test success.session_consumed
     @test all(isempty(record.failures) for record in success.comparisons)
     @test success_driver.counts.preflight[] == 1
     @test success_driver.counts.factory[] == 1
@@ -2278,6 +2572,16 @@ end
     @test findfirst(==("runtime_identity"), stage_names) <
           findfirst(==("reference_factory"), stage_names)
     @test "synthetic_inventory" in stage_names
+    @test count(==("comparison_start"), stage_names) == 1
+    @test count(==("comparison_point_outputs"), stage_names) == 22
+    @test count(==("comparison_reference_boundary_expectation"), stage_names) ==
+          count(coordinate -> startswith(String(coordinate.id), "map-boundary-"),
+                manifest.coordinates)
+    @test findfirst(==("comparison_start"), stage_names) <
+          findfirst(==("comparison_point_outputs"), stage_names) <
+          findfirst(==("comparison"), stage_names)
+    @test maximum(findall(==("comparison_point_outputs"), stage_names)) <
+          findfirst(==("comparison"), stage_names)
     @test all(success_driver.stages[index].predecessor_sha256 ==
               success_driver.stages[index - 1].record_sha256
               for index in 2:length(success_driver.stages))
@@ -2287,6 +2591,7 @@ end
     geometry_failure = run_driver(geometry_failure_driver)
     @test geometry_failure.status == :FAILED
     @test geometry_failure.failed_stage == "geometry"
+    @test !geometry_failure.session_consumed
     @test any(record -> record.stage == "synthetic_inventory",
               geometry_failure.stage_records)
     @test last(geometry_failure.stage_records).status == "FAILED"
@@ -2333,6 +2638,7 @@ end
     manifest_failure = run_driver(manifest_driver, altered_manifest, guard_record)
     @test manifest_failure.status == :FAILED
     @test manifest_failure.failed_stage == "manifest"
+    @test !manifest_failure.session_consumed
     @test manifest_driver.counts.factory[] == 0
     @test manifest_driver.counts.preflight[] == 0
 end

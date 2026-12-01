@@ -8,6 +8,30 @@ end
 
 using SHA
 
+const _CYAX252_FROZEN_JULIA_LOAD_PATH = "@:@v#.#:@stdlib"
+get(ENV, "JULIA_LOAD_PATH", "") == _CYAX252_FROZEN_JULIA_LOAD_PATH ||
+    throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+        "set JULIA_LOAD_PATH=@:@v#.#:@stdlib so the pinned PyCall environment resolves"))
+isempty(strip(get(ENV, "JULIA_DEPOT_PATH", ""))) &&
+    throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+        "set JULIA_DEPOT_PATH explicitly for the frozen PyCall environment"))
+const _CYAX252_RESOLVED_PYCALL_PATH = Base.find_package("PyCall")
+isnothing(_CYAX252_RESOLVED_PYCALL_PATH) &&
+    throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+        "PyCall is not resolvable through the frozen Julia load path"))
+const _CYAX252_PYCALL_PROJECT_PATH = joinpath(
+    dirname(dirname(_CYAX252_RESOLVED_PYCALL_PATH)), "Project.toml")
+const _CYAX252_PYCALL_PROJECT = Cyax252Step3.TOML.parsefile(
+    _CYAX252_PYCALL_PROJECT_PATH)
+String(get(_CYAX252_PYCALL_PROJECT, "version", "")) == "1.96.4" ||
+    throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+        "the frozen Julia load path must resolve PyCall 1.96.4"))
+for command in ("zstd", "unzip")
+    isnothing(Sys.which(command)) &&
+        throw(Cyax252Step3.Step3Error(:INVALID_VALIDATION_ENVIRONMENT,
+            string("the frozen PATH does not resolve ", command)))
+end
+
 function _cyax252_sha256_file(path::AbstractString)
     isfile(path) || error("pinned validation input is missing")
     return bytes2hex(SHA.sha256(read(path)))
@@ -32,12 +56,13 @@ function prepare_pycall_validation!(;
                           string("superrad-wheel-", first(wheel_sha256, 16)))
     package_root = joinpath(wheel_root, "superrad")
     if !isdir(package_root)
-        ispath(wheel_root) && rm(wheel_root; recursive=true, force=true)
+        ispath(wheel_root) && throw(Cyax252Step3.Step3Error(
+            :INVALID_REFERENCE_IDENTITY,
+            "a partial wheel unpack exists; use a fresh empty validation scratch root"))
         mkpath(wheel_root)
         try
             run(`unzip -q $resolved_wheel -d $wheel_root`)
         catch
-            rm(wheel_root; recursive=true, force=true)
             rethrow()
         end
     end
@@ -103,16 +128,64 @@ function run_superrad_pycall_validation!(manifest::NamedTuple;
         boundary_binding::Symbol,
         boundary_evidence::AbstractString,
         boundary_interpolators=nothing,
+        session_directory::Union{Nothing,AbstractString}=nothing,
+        writers::Union{Nothing,NamedTuple}=nothing,
+        stage_recorder::Union{Nothing,Cyax252Step3.SuperRadSessionStageRecorder}=nothing,
         scratch_root::AbstractString=CYAX252_SUPERRAD_LAUNCH.scratch_root)
     package_root = CYAX252_SUPERRAD_LAUNCH.package_root
     grid_path = joinpath(package_root, "data", "m1_sc_mds.npz")
     fits_path = joinpath(package_root, "data", "sc_fits.npz")
-    grid = Cyax252Step3.load_superrad_grid(grid_path;
-        expected_sha256=Cyax252Step3.SUPERRAD_GRID_SHA256)
-    fits = Cyax252Step3.load_superrad_fits(fits_path;
-        expected_sha256=Cyax252Step3.SUPERRAD_FITS_SHA256)
-    session_directory = mktempdir(abspath(normpath(String(scratch_root)));
-                                  prefix="superrad-validation-session-")
+    directory = isnothing(session_directory) ?
+        mktempdir(abspath(normpath(String(scratch_root)));
+                  prefix="superrad-validation-session-") :
+        realpath(String(session_directory))
+    session_writers = isnothing(writers) ?
+        superrad_pycall_scratch_writers(directory) : writers
+    recorder = isnothing(stage_recorder) ?
+        Cyax252Step3._superrad_stage_recorder(session_writers.stage_writer) :
+        stage_recorder
+    failed_result = function (failure)
+        return (status=:FAILED, failed_stage=failure.stage, failure,
+            stage_records=Tuple(recorder.records),
+            session_consumed=any(record -> record.stage == "comparison_start",
+                                 recorder.records),
+            final_stage_sha256=recorder.predecessor_sha256,
+            synthetic_manifest_sha256=hasproperty(manifest, :sha256) ?
+                manifest.sha256 : nothing,
+            session_directory=realpath(directory),
+            wheel_sha256=CYAX252_SUPERRAD_LAUNCH.identity.wheel_sha256)
+    end
+    grid_stage = Cyax252Step3._superrad_perform_session_stage!(
+        recorder, :grid_load,
+        () -> Cyax252Step3.load_superrad_grid(grid_path;
+            expected_sha256=Cyax252Step3.SUPERRAD_GRID_SHA256),
+        grid -> (source_sha256=grid.source_sha256,
+                 ordered_data_sha256=grid.ordered_data_sha256,
+                 shape=grid.shape, value_count=length(grid.wr),
+                 expected_archive_sha256=Cyax252Step3.SUPERRAD_GRID_SHA256))
+    isnothing(grid_stage.failure) || return failed_result(grid_stage.failure)
+    grid = grid_stage.value
+
+    fits_stage = Cyax252Step3._superrad_perform_session_stage!(
+        recorder, :fits_load,
+        () -> Cyax252Step3.load_superrad_fits(fits_path;
+            expected_sha256=Cyax252Step3.SUPERRAD_FITS_SHA256),
+        fits -> (source_sha256=fits.source_sha256,
+                 coefficients_sha256=fits.coefficients_sha256,
+                 expected_archive_sha256=Cyax252Step3.SUPERRAD_FITS_SHA256,
+                 shapes=(amat1=size(fits.fits.amat1),
+                         bmat1=size(fits.fits.bmat1),
+                         cmat1=size(fits.fits.cmat1))))
+    isnothing(fits_stage.failure) || return failed_result(fits_stage.failure)
+    fits = fits_stage.value
+    fits_verification = Cyax252Step3._superrad_perform_session_stage!(
+        recorder, :fits_verification,
+        () -> Cyax252Step3.verify_superrad_fits_data(fits),
+        _ -> (coefficients_sha256=fits.coefficients_sha256,
+              status="PASSED"))
+    isnothing(fits_verification.failure) ||
+        return failed_result(fits_verification.failure)
+
     julia_preflight = () -> begin
         julia_environment = superrad_pycall_julia_manifest_identity()
         preflight = Cyax252Step3.preflight_superrad_archives(
@@ -130,7 +203,8 @@ function run_superrad_pycall_validation!(manifest::NamedTuple;
     result = run_superrad_pycall_validation_session(
         grid, fits, manifest; selection_identity_path, public_sample_path,
         boundary_binding, boundary_evidence, boundary_interpolators,
-        decompress_zstd, session_directory, julia_preflight)
-    return merge(result, (session_directory=realpath(session_directory),
+        decompress_zstd, session_directory=directory, writers=session_writers,
+        stage_recorder=recorder, julia_preflight)
+    return merge(result, (session_directory=realpath(directory),
                           wheel_sha256=CYAX252_SUPERRAD_LAUNCH.identity.wheel_sha256))
 end
