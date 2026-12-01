@@ -565,6 +565,13 @@ end
                    frozen_launcher_source)
     @test occursin("decompress_zstd=_cyax252_frozen_zstd_decompress",
                    frozen_launcher_source)
+    prepare_script_path = joinpath(@__DIR__, "..", "scripts", "cyax252_step3",
+                                   "prepare_pycall_validation.jl")
+    prepare_script_source = read(prepare_script_path, String)
+    @test occursin("mktempdir(abspath(normpath(String(scratch_root)))",
+                   prepare_script_source)
+    @test occursin("prefix=\"superrad-validation-session-\", cleanup=false",
+                   prepare_script_source)
 
     pycall_names = Set(String(match.captures[1]) for match in
         eachmatch(r"PyCall[.]([A-Za-z_][A-Za-z_0-9]*)", harness_source))
@@ -987,6 +994,32 @@ end
     @test all(name -> filesize(joinpath(writers.stage_directory, name)) > 1_000_000,
               full_inventory_files)
     @test length(unmatched_edges) == 4
+end
+
+@testset "CYAX-0252 step 3 preflight records Julia launch context" begin
+    context = Cyax252PyCallHarnessLoadStub.superrad_pycall_launch_context()
+    @test context.startupfile == Int(Base.JLOptions().startupfile)
+    @test context.use_compiled_modules ==
+          Int(Base.JLOptions().use_compiled_modules)
+    @test context.invocation.julia_command == Tuple(Base.julia_cmd().exec)
+    @test context.invocation.active_project ==
+          something(Base.active_project(), "")
+    @test context.invocation.program_file == PROGRAM_FILE
+    @test context.invocation.arguments == Tuple(ARGS)
+    @test context.environment.julia_pkg_offline ==
+          get(ENV, "JULIA_PKG_OFFLINE", nothing)
+    @test context.environment.tmpdir == get(ENV, "TMPDIR", nothing)
+    @test context.environment.step3_tmpdir ==
+          get(ENV, "CYAX252_STEP3_TMPDIR", nothing)
+    @test context.environment.julia_load_path ==
+          get(ENV, "JULIA_LOAD_PATH", nothing)
+    @test context.environment.julia_depot_path ==
+          get(ENV, "JULIA_DEPOT_PATH", nothing)
+    @test context.environment.path == get(ENV, "PATH", nothing)
+    @test context.environment.pythonpath == get(ENV, "PYTHONPATH", nothing)
+    @test context.effective_load_path == Tuple(String.(Base.LOAD_PATH))
+    @test context.effective_depot_path == Tuple(String.(Base.DEPOT_PATH))
+    @test !isempty(S3._canonical_json_bytes(S3._superrad_json_safe(context)))
 end
 
 @testset "CYAX-0252 step 3 private immutable session writers" begin
@@ -2465,7 +2498,7 @@ end
                                S3._ordered_superrad_grid_sha256(Float64[], Float64[],
                                                                Float64[], Float64[]),
                                (320, 320))
-    function callbacks(reference_evaluator)
+    function callbacks(reference_evaluator; persist_stage!::Union{Nothing,Function}=nothing)
         counts = (preflight=Ref(0), factory=Ref(0), identity=Ref(0),
                   geometry=Ref(0), fail_geometry=Ref(false))
         stages = NamedTuple[]
@@ -2533,6 +2566,9 @@ end
             @test bytes2hex(SHA.sha256(S3._canonical_json_bytes(
                 Base.structdiff(record, (record_sha256=record.record_sha256,))))) ==
                   record.record_sha256
+            if !isnothing(persist_stage!)
+                persist_stage!(record, bytes)
+            end
             push!(stages, record)
         end
         return (; counts, stages, reference_session_factory, preflight,
@@ -2555,14 +2591,38 @@ end
             stage_writer=driver.stage_writer)
     end
 
-    success_driver = callbacks(s1_test_output)
+    persisted_comparison_directory = mktempdir(CYAX252_TEST_TMPDIR;
+        prefix="i12-comparison-start-")
+    persisted_writers = Cyax252PyCallHarnessLoadStub.superrad_pycall_scratch_writers(
+        persisted_comparison_directory)
+    comparison_start_checks = Ref(0)
+    assert_comparison_start_persisted = () -> begin
+        start_files = filter(name -> occursin("-comparison_start.json", name),
+                             readdir(persisted_writers.stage_directory))
+        @test length(start_files) == 1
+        start_bytes = read(joinpath(persisted_writers.stage_directory,
+                                    only(start_files)))
+        @test occursin("\"stage\":\"comparison_start\"",
+                       String(start_bytes))
+        comparison_start_checks[] += 1
+    end
+    reference_evaluator = coordinate -> begin
+        assert_comparison_start_persisted()
+        s1_test_output(coordinate)
+    end
+    success_driver = callbacks(reference_evaluator;
+        persist_stage! = persisted_writers.stage_writer)
     success = run_driver(success_driver; julia_evaluator=
-        ((coordinate, geometry_grid, triangulations) -> s1_test_output(coordinate)))
+        ((coordinate, geometry_grid, triangulations) -> begin
+            assert_comparison_start_persisted()
+            s1_test_output(coordinate)
+        end))
     @test success.point_count == 22
     @test length(success.comparisons) == 22
     @test success.failure_count == 0
     @test success.status == :COMPLETE
     @test success.session_consumed
+    @test comparison_start_checks[] == 2 * length(manifest.coordinates)
     @test all(isempty(record.failures) for record in success.comparisons)
     @test success_driver.counts.preflight[] == 1
     @test success_driver.counts.factory[] == 1

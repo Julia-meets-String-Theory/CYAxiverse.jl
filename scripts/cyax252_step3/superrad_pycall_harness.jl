@@ -1078,6 +1078,19 @@ function verify_superrad_pycall_geometry_copies(extracted::NamedTuple,
             julia_inventories=julia_inventories)
 end
 
+function _superrad_pycall_fsync(io::IO)
+    result = ccall(:fsync, Cint, (Cint,), Base.fd(io))
+    result == 0 || throw(SystemError("fsync", true))
+    return nothing
+end
+
+function _superrad_pycall_fsync_directory(path::AbstractString)
+    open(path, "r") do io
+        _superrad_pycall_fsync(io)
+    end
+    return nothing
+end
+
 function _superrad_pycall_write_new_file(path::AbstractString,
                                          bytes::AbstractVector{UInt8})
     ispath(path) && throw(Cyax252Step3.Step3Error(:SUPERRAD_RESOURCE_UNAVAILABLE,
@@ -1086,7 +1099,9 @@ function _superrad_pycall_write_new_file(path::AbstractString,
     open(path, "w") do io
         write(io, bytes)
         flush(io)
+        _superrad_pycall_fsync(io)
     end
+    _superrad_pycall_fsync_directory(dirname(path))
     return realpath(path)
 end
 
@@ -1203,6 +1218,28 @@ function superrad_pycall_source_identity()
          bytes=length(bytes))
     end for relative_path in paths)
     return (git_head=head, worktree_clean=true, source_files=files)
+end
+
+"""Capture the Julia flags and environment that affect a frozen session."""
+function superrad_pycall_launch_context()
+    options = Base.JLOptions()
+    environment = (
+        julia_pkg_offline=get(ENV, "JULIA_PKG_OFFLINE", nothing),
+        tmpdir=get(ENV, "TMPDIR", nothing),
+        step3_tmpdir=get(ENV, "CYAX252_STEP3_TMPDIR", nothing),
+        julia_load_path=get(ENV, "JULIA_LOAD_PATH", nothing),
+        julia_depot_path=get(ENV, "JULIA_DEPOT_PATH", nothing),
+        path=get(ENV, "PATH", nothing),
+        pythonpath=get(ENV, "PYTHONPATH", nothing))
+    return (startupfile=Int(options.startupfile),
+            use_compiled_modules=Int(options.use_compiled_modules),
+            invocation=(julia_command=Tuple(Base.julia_cmd().exec),
+                        active_project=something(Base.active_project(), ""),
+                        program_file=PROGRAM_FILE,
+                        arguments=Tuple(ARGS)),
+            environment,
+            effective_load_path=Tuple(String.(Base.LOAD_PATH)),
+            effective_depot_path=Tuple(String.(Base.DEPOT_PATH)))
 end
 
 """Bind the active Julia, Nemo and FLINT manifest identities for a session."""

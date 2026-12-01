@@ -137,7 +137,7 @@ function run_superrad_pycall_validation!(manifest::NamedTuple;
     fits_path = joinpath(package_root, "data", "sc_fits.npz")
     directory = isnothing(session_directory) ?
         mktempdir(abspath(normpath(String(scratch_root)));
-                  prefix="superrad-validation-session-") :
+                  prefix="superrad-validation-session-", cleanup=false) :
         realpath(String(session_directory))
     session_writers = isnothing(writers) ?
         superrad_pycall_scratch_writers(directory) : writers
@@ -193,6 +193,7 @@ function run_superrad_pycall_validation!(manifest::NamedTuple;
             fits_sha256=Cyax252Step3.SUPERRAD_FITS_SHA256,
             grid_sha256=Cyax252Step3.SUPERRAD_GRID_SHA256)
         (julia_environment,
+         launch_context=superrad_pycall_launch_context(),
          fits_source_sha256=preflight.fits.source_sha256,
          grid_source_sha256=preflight.grid.source_sha256,
          fits_member_names=Tuple(sort!(collect(keys(preflight.fits.members)))),
