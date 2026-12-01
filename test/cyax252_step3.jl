@@ -699,9 +699,20 @@ end
             pyimport_fn=name -> imports[String(name)],
             pycall_fn=py.pycall, launcher_identity=launcher_identity,
             pythonpath=pythonpath, wheel_path=wheel_path)
+        missing_runtime_identity_keys = filter(
+            key -> !hasproperty(runtime_identity, key),
+            S3._SUPERRAD_RUNTIME_IDENTITY_REQUIRED_KEYS)
+        @test isempty(missing_runtime_identity_keys)
         @test runtime_identity.superrad_version == "0.3.0"
         @test runtime_identity.python_version == "3.11.synthetic"
         @test runtime_identity.scipy_version == S3.SUPERRAD_SCIPY_VERSION
+        @test runtime_identity.scipy_source_receipt == (
+            receipt_sha256=S3.SUPERRAD_SCIPY_SOURCE_RECEIPT_SHA256,
+            sdist_sha256=S3.SUPERRAD_SCIPY_SDIST_SHA256,
+            interpnd_sha256=S3.SUPERRAD_SCIPY_INTERPND_SHA256,
+            qhull_source_sha256=S3.SUPERRAD_SCIPY_QHULL_SOURCE_SHA256,
+            interpnd_locators="_interpnd.pyx:154,181-189,325-333,353-365",
+            qhull_locators="_qhull.pyx:1155-1197,1302-1371,1428-1472,1536,1554-1583,1937-1939")
         @test runtime_identity.qhull_identity.classification == "INFERENCE"
         @test runtime_identity.launcher_identity === launcher_identity
     end
@@ -2645,6 +2656,30 @@ end
     @test all(success_driver.stages[index].predecessor_sha256 ==
               success_driver.stages[index - 1].record_sha256
               for index in 2:length(success_driver.stages))
+
+    missing_identity_driver = callbacks(s1_test_output)
+    incomplete_runtime_identity = () -> Base.structdiff(
+        missing_identity_driver.runtime_identity(),
+        (scipy_source_receipt=nothing,))
+    missing_identity_result = run_driver(merge(missing_identity_driver,
+        (runtime_identity=incomplete_runtime_identity,)))
+    @test missing_identity_result.status == :FAILED
+    @test missing_identity_result.failed_stage == "runtime_identity"
+    @test occursin("scipy_source_receipt", missing_identity_result.failure.detail)
+    @test !missing_identity_result.session_consumed
+
+    missing_geometry_driver = callbacks(s1_test_output)
+    incomplete_geometry_adapter = function (instance, geometry_grid, identity;
+            boundary_binding, boundary_evidence, boundary_interpolators=nothing,
+            record_stage)
+        return (triangulations=:stub_triangulations,)
+    end
+    missing_geometry_result = run_driver(merge(missing_geometry_driver,
+        (prepare_geometry=incomplete_geometry_adapter,)))
+    @test missing_geometry_result.status == :FAILED
+    @test missing_geometry_result.failed_stage == "geometry"
+    @test occursin("boundary, identities", missing_geometry_result.failure.detail)
+    @test !missing_geometry_result.session_consumed
 
     geometry_failure_driver = callbacks(s1_test_output)
     geometry_failure_driver.counts.fail_geometry[] = true

@@ -308,6 +308,7 @@ function superrad_pycall_runtime_identity(;
         runtime_files=Tuple(canonical_entries),
         runtime_manifest_bytes=manifest_bytes,
         runtime_manifest_sha256=manifest_sha256,
+        scipy_source_receipt,
         launcher_identity)
 end
 

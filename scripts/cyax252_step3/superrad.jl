@@ -2463,6 +2463,26 @@ function _superrad_perform_session_stage!(recorder::SuperRadSessionStageRecorder
     end
 end
 
+const _SUPERRAD_RUNTIME_IDENTITY_REQUIRED_KEYS = (
+    :runtime_manifest_sha256,
+    :runtime_files,
+    :superrad_version,
+    :source_sha256,
+    :package_manifest_sha256,
+    :resource_manifest_sha256,
+    :python_version,
+    :numpy_version,
+    :scipy_version,
+    :qhull_version,
+    :qhull_identity,
+    :qhull_options,
+    :module_paths,
+    :scipy_source_receipt,
+    :launcher_identity)
+
+const _SUPERRAD_GEOMETRY_ADAPTER_REQUIRED_KEYS =
+    (:triangulations, :boundary, :identities)
+
 function run_superrad_pycall_triangulation_validation(
         reference_session_factory::Function,
         grid::SuperRadGridData,
@@ -2549,14 +2569,12 @@ function run_superrad_pycall_triangulation_validation(
         identity -> begin
             identity isa NamedTuple || throw(Step3Error(:INVALID_REFERENCE_IDENTITY,
                 "runtime identity adapter must return a named tuple"))
-            required = (:runtime_manifest_sha256, :runtime_files, :superrad_version,
-                        :python_version, :numpy_version, :scipy_version,
-                        :qhull_version, :qhull_identity, :qhull_options,
-                        :module_paths, :scipy_source_receipt,
-                        :launcher_identity)
-            all(key -> haskey(identity, key), required) ||
+            missing_keys = filter(key -> !haskey(identity, key),
+                                  _SUPERRAD_RUNTIME_IDENTITY_REQUIRED_KEYS)
+            isempty(missing_keys) ||
                 throw(Step3Error(:INVALID_REFERENCE_IDENTITY,
-                    "runtime identity omitted a required path, source or manifest digest"))
+                    string("runtime identity omitted required keys: ",
+                           join(string.(missing_keys), ", "))))
             (manifest_sha256=identity.runtime_manifest_sha256,
              superrad_version=identity.superrad_version,
              source_sha256=identity.source_sha256,
@@ -2601,9 +2619,15 @@ function run_superrad_pycall_triangulation_validation(
         boundary_binding, boundary_evidence, boundary_interpolators,
         record_stage=stage_record),
         value -> begin
-            (value isa NamedTuple && haskey(value, :triangulations)) ||
+            value isa NamedTuple ||
                 throw(Step3Error(:INVALID_TRIANGULATION,
-                    "geometry adapter must return verified triangulations"))
+                    "geometry adapter must return a named tuple"))
+            missing_keys = filter(key -> !haskey(value, key),
+                                  _SUPERRAD_GEOMETRY_ADAPTER_REQUIRED_KEYS)
+            isempty(missing_keys) ||
+                throw(Step3Error(:INVALID_TRIANGULATION,
+                    string("geometry adapter omitted required keys: ",
+                           join(string.(missing_keys), ", "))))
             (boundary_binding=String(value.boundary.binding),
              geometry_roles=Tuple(String(role) for role in keys(value.identities)),
              identity_sha256=bytes2hex(SHA.sha256(_canonical_json_bytes(
