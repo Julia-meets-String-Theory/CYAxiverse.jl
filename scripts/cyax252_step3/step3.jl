@@ -11,6 +11,7 @@ end
 module Cyax252Step3
 
 using Nemo
+using Libdl
 using SHA
 using TOML
 using LinearAlgebra

@@ -593,11 +593,20 @@ end
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_julia_validation_output)
     @test isdefined(Cyax252PyCallHarnessLoadStub, :superrad_pycall_scratch_writers)
     @test Cyax252PyCallHarnessLoadStub.PyCall.python === :stubbed_python
+    manifest_bytes = Vector{UInt8}(codeunits("manifest_format = \"2.0\"\n"))
+    manifest_bytes_before = copy(manifest_bytes)
+    manifest_sha256_before = bytes2hex(SHA.sha256(manifest_bytes_before))
+    parsed_manifest =
+        Cyax252PyCallHarnessLoadStub._superrad_parse_manifest_bytes(manifest_bytes)
+    @test parsed_manifest["manifest_format"] == "2.0"
+    @test manifest_bytes == manifest_bytes_before
+    @test bytes2hex(SHA.sha256(manifest_bytes)) == manifest_sha256_before
     fit_operand_source = split(harness_source,
         "function _superrad_pycall_fit_operands", limit=2)[2]
     fit_operand_source = split(fit_operand_source,
         "function superrad_pycall_validation_output", limit=2)[1]
-    @test occursin("h = sqrt(1.0 - spin^2)", fit_operand_source)
+    @test occursin("h = sqrt(one_minus_spin_squared)", fit_operand_source)
+    @test occursin("_superrad_float64_pow(spin, 2.0)", fit_operand_source)
     @test !occursin("numpy.sqrt", fit_operand_source)
     @test occursin("map_published_operands", read(joinpath(@__DIR__, "..",
         "scripts", "cyax252_step3", "superrad.jl"), String))
@@ -656,6 +665,13 @@ end
     @test output.fit_valid
     @test output.r == 0.2 && output.j == 0.05
     @test output.map_operands == superrad_map.map_operands
+    @test output.fit_operands.provenance == (
+        O="SuperRad", r_fit="SuperRad", j_fit="SuperRad",
+        P="Julia-computed", B="Julia-computed", g="Julia-computed",
+        alpha9="Julia-computed")
+    serialized_fit_operands = S3._superrad_json_safe(output.fit_operands)
+    @test serialized_fit_operands.provenance.P == "Julia-computed"
+    @test serialized_fit_operands.provenance.alpha9 == "Julia-computed"
     @test output.saturation_strip ==
           S3._saturation_strip(superrad_map.omega_h, output.r)
 
@@ -706,6 +722,9 @@ end
         @test runtime_identity.superrad_version == "0.3.0"
         @test runtime_identity.python_version == "3.11.synthetic"
         @test runtime_identity.scipy_version == S3.SUPERRAD_SCIPY_VERSION
+        @test runtime_identity.libm_identity == S3.superrad_libm_identity()
+        @test runtime_identity.libm_identity.symbol == "pow"
+        @test !isempty(runtime_identity.libm_identity.path)
         @test runtime_identity.scipy_source_receipt == (
             receipt_sha256=S3.SUPERRAD_SCIPY_SOURCE_RECEIPT_SHA256,
             sdist_sha256=S3.SUPERRAD_SCIPY_SDIST_SHA256,
@@ -2096,6 +2115,75 @@ end
 
 @testset "CYAX-0252 step 3 SuperRad Float64 formula surface" begin
     fits = S3.SuperRadFits(zeros(3, 4), zeros(4, 3), zeros(4, 3))
+    @test S3.superrad_libm_identity().symbol == "pow"
+    @test S3._SUPERRAD_LIBM_POW.symbol != C_NULL
+    @test bitstring(S3._superrad_float64_pow(0.7745966692414834, 3.0)) ==
+          "0011111111011101101111101001100001011000010011000010001010111101"
+    @test S3._superrad_fit_operands(0.05, 0.7, fits).provenance == (
+        O="Julia-computed", r_fit="Julia-computed", j_fit="Julia-computed",
+        P="Julia-computed", B="Julia-computed", g="Julia-computed",
+        alpha9="Julia-computed")
+
+    diagnostic_points = (
+        (id="irrational-1-2",
+         alpha="0011111110010110101000001001111001100110011111110011101111001101",
+         spin="0011111111101000110010010111111011110100001111110111001001001000",
+         r_fit="0011111110010110101000000100001111011000000111110010111001011000",
+         B="0011111111101110111100000111011001100111110011111010110101001000",
+         j_fit="0011110001110010010011101010001001000001110001110100010110100100"),
+        (id="irrational-2-2",
+         alpha="0011111110100010011110011010011101000101100100000011001100011100",
+         spin="0011111111101000110010010111111011110100001111110111001001001000",
+         r_fit="0011111110100010011110001110000111101111001110100101000001101000",
+         B="0011111111101110101100101110101010011101010100100010010000110100",
+         j_fit="0011110011010100011001000110111010110100000101111011110000000100"),
+        (id="irrational-3-2",
+         alpha="0011111110110010000110100001100001010001111111110110001100001010",
+         spin="0011111111101000110010010111111011110100001111110111001001001000",
+         r_fit="0011111110110010000101110010111100001000010000110111011110111100",
+         B="0011111111101111100110000000001100110000111000000010110010010000",
+         j_fit="0011110101011000001101010000010011100001010111000111001011001010"),
+        (id="irrational-4-2",
+         alpha="0011111110111011101101100111101011101000010110000100110010101010",
+         spin="0011111111101000110010010111111011110100001111110111001001001000",
+         r_fit="0011111110111011101010111111011001111001010100000101010110000011",
+         B="0011111111110001100010000110011111000100010000011110110010000000",
+         j_fit="0011110110101000111110001111101111011100011110111010011110101100"),
+        (id="irrational-5-2",
+         alpha="0011111111000110101000001001111001100110011111110011101111001101",
+         spin="0011111111101000110010010111111011110100001111110111001001001000",
+         r_fit="0011111111000110100010010100001101000110100011111110111011010100",
+         B="0011111111111000010010000101111110011001011111010101100110000000",
+         j_fit="0011111000000000000110000100011101001011100100111111111111011011"))
+    float64_from_bits(bits) = reinterpret(Float64, parse(UInt64, bits; base=2))
+    for point in diagnostic_points
+        alpha, spin = float64_from_bits(point.alpha), float64_from_bits(point.spin)
+        r_fit, B = float64_from_bits(point.r_fit), float64_from_bits(point.B)
+        spin_squared = S3._superrad_float64_pow(spin, 2.0)
+        one_minus_spin_squared = 1.0 - spin_squared
+        b = sqrt(one_minus_spin_squared)
+        omega_h = spin / (2.0 * (1.0 + b))
+        delta = spin - 2.0 * r_fit * (1.0 + b)
+        g = one_minus_spin_squared + delta * delta
+        j_fit = S3._superrad_fit_imaginary_from_B(
+            alpha, b, g, r_fit, omega_h, B)
+        @test bitstring(S3._superrad_float64_pow(spin, 3.0)) ==
+              "0011111111011101101111101001100001011000010011000010001010111101"
+        @test bitstring(j_fit) == point.j_fit
+    end
+
+    diagnostic_spin = float64_from_bits(first(diagnostic_points).spin)
+    diagnostic_alpha = float64_from_bits(first(diagnostic_points).alpha)
+    synthetic_bmat = zeros(4, 3)
+    synthetic_cmat = zeros(4, 3)
+    synthetic_bmat[3, 2] = 1.0
+    synthetic_fits = S3.SuperRadFits(zeros(3, 4), synthetic_bmat,
+                                     synthetic_cmat)
+    synthetic_operands = S3._superrad_fit_operands(
+        diagnostic_alpha, diagnostic_spin, synthetic_fits)
+    synthetic_expected_B = 1.0 + S3._superrad_float64_pow(
+        diagnostic_alpha, 2.0) * S3._superrad_float64_pow(diagnostic_spin, 3.0)
+    @test bitstring(synthetic_operands.B) == bitstring(synthetic_expected_B)
     map = superrad_y(0.05, sqrt(0.5))
     @test map.y == 0.0
     @test isfinite(map.L)
@@ -2527,6 +2615,7 @@ end
              resource_manifest_sha256=repeat("c", 64),
              python_version="synthetic", numpy_version="synthetic",
              scipy_version="1.18.0", qhull_version="synthetic",
+             libm_identity=(path="synthetic-libm", symbol="pow"),
              qhull_identity=(classification="INFERENCE", source="synthetic",
                  version="synthetic", version_matches=(),
                  extension_sha256=repeat("d", 64), extension_bytes=1,
@@ -2642,6 +2731,10 @@ end
     stage_names = String[record.stage for record in success_driver.stages]
     @test findfirst(==("runtime_identity"), stage_names) <
           findfirst(==("reference_factory"), stage_names)
+    runtime_identity_record = only(filter(
+        record -> record.stage == "runtime_identity", success_driver.stages))
+    @test runtime_identity_record.payload.libm_identity ==
+          (path="synthetic-libm", symbol="pow")
     @test "synthetic_inventory" in stage_names
     @test count(==("comparison_start"), stage_names) == 1
     @test count(==("comparison_point_outputs"), stage_names) == 22

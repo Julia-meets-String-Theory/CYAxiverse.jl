@@ -36,6 +36,43 @@ const SUPERRAD_PUBLIC_SAMPLE_SHA256 = "d2e2f88abcdbd6a545f4c20d071df844b253fefba
 const SUPERRAD_PUBLIC_SAMPLE_ROW_COUNT = 1838
 const SUPERRAD_FROZEN_REFERENCE_COUNT = 177
 const SUPERRAD_NAMED_EXCLUSION_COUNT = 7
+
+function _superrad_libm_candidates()
+    Sys.isapple() && return ("/usr/lib/libSystem.B.dylib",)
+    if Sys.islinux()
+        discovered = Libdl.find_library(["libm.so.6", "m", "libm"])
+        return isempty(discovered) ? ("libm.so.6", "libm") :
+                                    (discovered, "libm.so.6", "libm")
+    elseif Sys.iswindows()
+        discovered = Libdl.find_library(["ucrtbase", "msvcrt"])
+        return isempty(discovered) ? ("ucrtbase.dll", "msvcrt.dll") :
+                                    (discovered, "ucrtbase.dll", "msvcrt.dll")
+    end
+    discovered = Libdl.find_library(["m", "libm"])
+    return isempty(discovered) ? ("libm",) : (discovered, "libm")
+end
+
+function _superrad_resolve_libm_pow()
+    for path in unique(_superrad_libm_candidates())
+        handle = Libdl.dlopen_e(path)
+        (isnothing(handle) || handle == C_NULL) && continue
+        symbol = Libdl.dlsym_e(handle, :pow)
+        (isnothing(symbol) || symbol == C_NULL) && continue
+        return (; handle, path=String(path), symbol_name="pow", symbol)
+    end
+    throw(Step3Error(:LIBM_POW_UNAVAILABLE,
+        "could not resolve the platform libm pow symbol"))
+end
+
+const _SUPERRAD_LIBM_POW = _superrad_resolve_libm_pow()
+
+"""Return the platform libm identity used for SuperRad Float64 powers."""
+superrad_libm_identity() =
+    (path=_SUPERRAD_LIBM_POW.path, symbol=_SUPERRAD_LIBM_POW.symbol_name)
+
+@inline _superrad_float64_pow(base::Float64, exponent::Real) =
+    ccall(_SUPERRAD_LIBM_POW.symbol, Cdouble, (Cdouble, Cdouble),
+          base, Float64(exponent))
 const SUPERRAD_RUNTIME_FILE_SHA256 = (
     "rel_sca_cloud.py" => SUPERRAD_SOURCE_SHA256,
     "data/m1_sc_mds.npz" => SUPERRAD_GRID_SHA256,
@@ -1000,17 +1037,29 @@ function superrad_y(alpha::Real, spin::Real;
         throw(Step3Error(:INVALID_MAP_INPUT, "SuperRad map input is nonfinite"))
     (alpha64 > 0 && 0 <= a64 < 1 && m64 > 0 && beta64 > 0) ||
         throw(Step3Error(:INVALID_MAP_INPUT, "SuperRad map input is outside its physical domain"))
-    h = sqrt(1.0 - a64^2)
+    h = sqrt(1.0 - _superrad_float64_pow(a64, 2.0))
     omega_h = a64 / (2.0 * (1.0 + h))
-    t = 9.0 * m64 * (m64 + 1.0)^2 * omega_h * beta64^2 +
-        sqrt(complex(81.0 * m64^2 * (1.0 + m64)^4 * omega_h^2 * beta64^4 -
-                     24.0 * (1.0 + m64)^6 * beta64^6, 0.0))
+    # The pinned map passes m=1 as a Python integer, so these powers stay exact.
+    m_plus_one = m64 + 1.0
+    m_plus_one_squared = m_plus_one * m_plus_one
+    m_plus_one_fourth = m_plus_one_squared * m_plus_one_squared
+    m_plus_one_sixth = m_plus_one_fourth * m_plus_one_squared
+    m_squared = m64 * m64
+    # Oh is NumPy Float64 after np.sqrt; its exponent-2 fast path is Oh * Oh.
+    t = 9.0 * m64 * m_plus_one_squared * omega_h *
+        _superrad_float64_pow(beta64, 2.0) +
+        sqrt(complex(81.0 * m_squared * m_plus_one_fourth *
+                     omega_h * omega_h *
+                     _superrad_float64_pow(beta64, 4.0) -
+                     24.0 * m_plus_one_sixth *
+                     _superrad_float64_pow(beta64, 6.0), 0.0))
     (isfinite(real(t)) && isfinite(imag(t)) && !iszero(t)) ||
         throw(Step3Error(:INVALID_MAP, "SuperRad map root is zero or nonfinite"))
-    cube_root_3 = 3.0^(1.0 / 3.0)
-    complex_power = (cube_root_3 + im * 3.0^(5.0 / 6.0)) * t^(2.0 / 3.0)
+    cube_root_3 = _superrad_float64_pow(3.0, 1.0 / 3.0)
+    complex_power = (cube_root_3 + im *
+                     _superrad_float64_pow(3.0, 5.0 / 6.0)) * t^(2.0 / 3.0)
     negative_branch = 4.0 * complex(-3.0, 0.0)^(2.0 / 3.0) *
-                      (m64 + 1.0)^2 * beta64^2
+                      m_plus_one_squared * _superrad_float64_pow(beta64, 2.0)
     denominator = 6.0 * t^(1.0 / 3.0) * beta64
     (isfinite(real(denominator)) && isfinite(imag(denominator)) && !iszero(denominator)) ||
         throw(Step3Error(:INVALID_MAP, "SuperRad map denominator is zero or nonfinite"))
@@ -1029,18 +1078,31 @@ function fit_real(alpha::Real, spin::Real, fits::SuperRadFits)
     α, a = Float64(alpha), Float64(spin)
     all(isfinite, (α, a)) || return NaN
     (α > 0 && 0 <= a < 1 && α < 0.18) || return NaN
-    b = sqrt(1.0 - a^2)
-    r_fit = α * (1.0 - α^2 / 8.0 - 17.0 * α^4 / 128.0 + a * α^5 / 12.0)
-    r_fit += α * 0.0028391854462700 * α^5 * (a * b - a)
+    spin_squared = _superrad_float64_pow(a, 2.0)
+    one_minus_spin_squared = 1.0 - spin_squared
+    b = sqrt(one_minus_spin_squared)
+    r_fit = α * (1.0 - _superrad_float64_pow(α, 2.0) / 8.0 -
+        17.0 * _superrad_float64_pow(α, 4.0) / 128.0 +
+        a * _superrad_float64_pow(α, 5.0) / 12.0)
+    r_fit += α * 0.0028391854462700 * _superrad_float64_pow(α, 5.0) *
+             (a * b - a)
     for p in 6:8
         for q in 0:3
-            r_fit += α^(p + 1) * (1.0 - a^2)^(q / 2.0) * fits.amat1[p - 5, q + 1]
+            r_fit += _superrad_float64_pow(α, p + 1) *
+                     _superrad_float64_pow(one_minus_spin_squared, q / 2.0) *
+                     fits.amat1[p - 5, q + 1]
         end
     end
     return r_fit
 end
 
 """SuperRad explicit imaginary-frequency fit, in dimensionless r_g*W."""
+@inline function _superrad_fit_imaginary_from_B(alpha::Float64, b::Float64,
+        g::Float64, r_fit::Float64, omega_h::Float64, B::Float64)
+    return B * (-2.0 * (1.0 + b) * g *
+                _superrad_float64_pow(alpha, 9.0) * (r_fit - omega_h) / 48.0)
+end
+
 function fit_imaginary(alpha::Real, spin::Real, fits::SuperRadFits;
                        real_fit::Union{Nothing,Real}=nothing)
     α, a = Float64(alpha), Float64(spin)
@@ -1048,17 +1110,23 @@ function fit_imaginary(alpha::Real, spin::Real, fits::SuperRadFits;
     (α > 0 && 0 <= a < 1 && α < 0.18) || return NaN
     r_fit = isnothing(real_fit) ? fit_real(α, a, fits) : Float64(real_fit)
     isfinite(r_fit) || return NaN
-    b = sqrt(1.0 - a^2)
+    spin_squared = _superrad_float64_pow(a, 2.0)
+    one_minus_spin_squared = 1.0 - spin_squared
+    b = sqrt(one_minus_spin_squared)
     omega_h = a / (2.0 * (1.0 + b))
-    g = 1.0 - a^2 + (a - 2.0 * r_fit * (1.0 + b))^2
+    delta = a - 2.0 * r_fit * (1.0 + b)
+    # The source's np.sqrt makes delta a NumPy Float64; its square uses x*x.
+    g = one_minus_spin_squared + delta * delta
     B = 1.0
     for p in 1:3
         for q in 0:3
-            B += α^p * (a^(q + 1) * fits.bmat1[q + 1, p] +
-                        fits.cmat1[q + 1, p] * (1.0 - a^2)^(q / 2.0))
+            B += _superrad_float64_pow(α, p) *
+                 (_superrad_float64_pow(a, q + 1) * fits.bmat1[q + 1, p] +
+                  fits.cmat1[q + 1, p] *
+                  _superrad_float64_pow(one_minus_spin_squared, q / 2.0))
         end
     end
-    return B * (-2.0 * (1.0 + b) * g * α^9 * (r_fit - omega_h) / 48.0)
+    return _superrad_fit_imaginary_from_B(α, b, g, r_fit, omega_h, B)
 end
 
 """Return the recorded operands for the forced m=1 fit comparison."""
@@ -1068,18 +1136,28 @@ function _superrad_fit_operands(alpha::Real, spin::Real, fits::SuperRadFits)
         return nothing
     r_fit = fit_real(α, a, fits)
     j_fit = fit_imaginary(α, a, fits; real_fit=r_fit)
-    b = sqrt(1.0 - a^2)
+    spin_squared = _superrad_float64_pow(a, 2.0)
+    one_minus_spin_squared = 1.0 - spin_squared
+    b = sqrt(one_minus_spin_squared)
     O = a / (2.0 * (1.0 + b))
-    g = 1.0 - a^2 + (a - 2.0 * r_fit * (1.0 + b))^2
+    delta = a - 2.0 * r_fit * (1.0 + b)
+    g = one_minus_spin_squared + delta * delta
     B = 1.0
     for p in 1:3
         for q in 0:3
-            B += α^p * (a^(q + 1) * fits.bmat1[q + 1, p] +
-                        fits.cmat1[q + 1, p] * (1.0 - a^2)^(q / 2.0))
+            B += _superrad_float64_pow(α, p) *
+                 (_superrad_float64_pow(a, q + 1) * fits.bmat1[q + 1, p] +
+                  fits.cmat1[q + 1, p] *
+                  _superrad_float64_pow(one_minus_spin_squared, q / 2.0))
         end
     end
-    P = B * (2.0 * (1.0 + b) * g * α^9 / 48.0)
-    return (; O, r_fit, j_fit, P, B, g, alpha9=α^9)
+    alpha9 = _superrad_float64_pow(α, 9.0)
+    P = B * (2.0 * (1.0 + b) * g * alpha9 / 48.0)
+    provenance = (O="Julia-computed", r_fit="Julia-computed",
+                  j_fit="Julia-computed", P="Julia-computed",
+                  B="Julia-computed", g="Julia-computed",
+                  alpha9="Julia-computed")
+    return (; O, r_fit, j_fit, P, B, g, alpha9, provenance)
 end
 
 """Run the grid formula with an injected reference triangulation interpolator.
@@ -2475,6 +2553,7 @@ const _SUPERRAD_RUNTIME_IDENTITY_REQUIRED_KEYS = (
     :scipy_version,
     :qhull_version,
     :qhull_identity,
+    :libm_identity,
     :qhull_options,
     :module_paths,
     :scipy_source_receipt,
@@ -2585,6 +2664,7 @@ function run_superrad_pycall_triangulation_validation(
              scipy_version=identity.scipy_version,
              qhull_version=identity.qhull_version,
              qhull_identity=identity.qhull_identity,
+             libm_identity=identity.libm_identity,
              qhull_options=identity.qhull_options,
              module_paths=identity.module_paths,
              runtime_files=identity.runtime_files,

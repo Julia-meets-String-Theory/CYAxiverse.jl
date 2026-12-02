@@ -283,8 +283,9 @@ function superrad_pycall_runtime_identity(;
         qhull_source_sha256=Cyax252Step3.SUPERRAD_SCIPY_QHULL_SOURCE_SHA256,
         interpnd_locators="_interpnd.pyx:154,181-189,325-333,353-365",
         qhull_locators="_qhull.pyx:1155-1197,1302-1371,1428-1472,1536,1554-1583,1937-1939")
+    libm_identity = Cyax252Step3.superrad_libm_identity()
     manifest_bytes = Cyax252Step3._canonical_json_bytes(
-        (entries=canonical_entries, scipy_source_receipt))
+        (entries=canonical_entries, scipy_source_receipt, libm_identity))
     manifest_sha256 = bytes2hex(SHA.sha256(manifest_bytes))
     qhull_options = (
         state="NOT_READ_FROM_LIVE_OBJECT",
@@ -299,7 +300,7 @@ function superrad_pycall_runtime_identity(;
         grid_resource_sha256=Cyax252Step3.SUPERRAD_GRID_SHA256,
         fits_resource_sha256=Cyax252Step3.SUPERRAD_FITS_SHA256,
         python_version, numpy_version, scipy_version, qhull_version,
-        qhull_identity, qhull_options,
+        qhull_identity, libm_identity, qhull_options,
         python_executable, python_realpath,
         module_paths=(superrad_package=dirname(rel_sca_cloud_path),
                       rel_sca_cloud=rel_sca_cloud_path,
@@ -346,21 +347,30 @@ function _superrad_pycall_fit_operands(forced_fit::PyCall.PyObject,
     r_fit = superrad_pycall_float(omega_real, 1, alpha, spin, 0.0)
     j_fit = superrad_pycall_float(omega_imag, 1, alpha, spin)
     numpy = PyCall.pyimport("numpy")
-    h = sqrt(1.0 - spin^2)
+    spin_squared = Cyax252Step3._superrad_float64_pow(spin, 2.0)
+    one_minus_spin_squared = 1.0 - spin_squared
+    h = sqrt(one_minus_spin_squared)
     asarray = _superrad_py_attr(numpy, "asarray")
     bmat = convert(Matrix{Float64}, PyCall.pycall(asarray, PyCall.PyObject,
         _superrad_py_attr(forced_fit, "_bmat1")))
     cmat = convert(Matrix{Float64}, PyCall.pycall(asarray, PyCall.PyObject,
         _superrad_py_attr(forced_fit, "_cmat1")))
-    g = 1.0 - spin^2 + (spin - 2.0 * r_fit * (1.0 + h))^2
+    delta = spin - 2.0 * r_fit * (1.0 + h)
+    # The reference's np.sqrt makes delta a NumPy Float64; its square is x*x.
+    g = one_minus_spin_squared + delta * delta
     B = 1.0
     for p in 1:3, q in 0:3
-        B += alpha^p * (spin^(q + 1) * bmat[q + 1, p] +
-            cmat[q + 1, p] * (1.0 - spin^2)^(q / 2.0))
+        B += Cyax252Step3._superrad_float64_pow(alpha, p) *
+            (Cyax252Step3._superrad_float64_pow(spin, q + 1) * bmat[q + 1, p] +
+             cmat[q + 1, p] * Cyax252Step3._superrad_float64_pow(
+                 one_minus_spin_squared, q / 2.0))
     end
-    alpha9 = alpha^9
+    alpha9 = Cyax252Step3._superrad_float64_pow(alpha, 9.0)
     P = B * (2.0 * (1.0 + h) * g * alpha9 / 48.0)
-    return (; O=omega_h, r_fit, j_fit, P, B, g, alpha9)
+    provenance = (O="SuperRad", r_fit="SuperRad", j_fit="SuperRad",
+                  P="Julia-computed", B="Julia-computed",
+                  g="Julia-computed", alpha9="Julia-computed")
+    return (; O=omega_h, r_fit, j_fit, P, B, g, alpha9, provenance)
 end
 
 function superrad_pycall_validation_output(instance::PyCall.PyObject,
@@ -1243,6 +1253,9 @@ function superrad_pycall_launch_context()
             effective_depot_path=Tuple(String.(Base.DEPOT_PATH)))
 end
 
+_superrad_parse_manifest_bytes(bytes::AbstractVector{UInt8}) =
+    Cyax252Step3.TOML.parse(String(copy(bytes)))
+
 """Bind the active Julia, Nemo and FLINT manifest identities for a session."""
 function superrad_pycall_julia_manifest_identity()
     project_path = something(Base.active_project(), "")
@@ -1253,7 +1266,7 @@ function superrad_pycall_julia_manifest_identity()
         :INVALID_VALIDATION_ENVIRONMENT,
         "an exact Manifest.toml is required for the reference session"))
     manifest_bytes = read(manifest_path)
-    manifest = Cyax252Step3.TOML.parse(String(manifest_bytes))
+    manifest = _superrad_parse_manifest_bytes(manifest_bytes)
     nemo_entry = _superrad_manifest_entry(manifest, "Nemo")
     flint_entry = _superrad_manifest_entry(manifest, "FLINT_jll")
     nemo_version = String(nemo_entry["version"])
