@@ -1,0 +1,362 @@
+using Test
+using Nemo
+using SHA
+
+const CYAX252_A1_TMPDIR = get(ENV, "CYAX252_STEP3_TMPDIR", "")
+isempty(CYAX252_A1_TMPDIR) &&
+    error("CYAX252_STEP3_TMPDIR must be set before loading A1 tests")
+isabspath(CYAX252_A1_TMPDIR) || error("CYAX252_STEP3_TMPDIR must be absolute")
+mkpath(CYAX252_A1_TMPDIR)
+
+include(joinpath(@__DIR__, "..", "scripts", "cyax252_step3", "a1_harness.jl"))
+using .Cyax252A1Harness
+
+const A1H = Cyax252A1Harness
+const A1S3 = A1H.S3
+const A1BR = Rational{BigInt}
+aq(n::Integer, d::Integer=1) = BigInt(n)//BigInt(d)
+sha_token(char::Char) = repeat(string(char), 64)
+
+function synthetic_a1_table()
+    alpha_axis = A1BR[aq(1, 10), aq(1, 5)]
+    spin_axis = A1BR[aq(1, 2), aq(3, 5)]
+    nodes = A1S3.TensorNode[]
+    for alpha in alpha_axis, spin in spin_axis
+        push!(nodes, A1S3.TensorNode("s$(length(nodes) + 1)", alpha, spin))
+    end
+    node_list = A1S3.synthetic_node_list(nodes)
+    grid = A1S3.GridSpec(alpha_axis, spin_axis, length(nodes), node_list.content_sha256)
+    kernel_job = (node, job, context) -> A1S3.KernelObservation(
+        :ROOT_QUALIFIED, context.mu_eV/2,
+        context.mu_eV * node.alpha^8 * node.spin / 48;
+        diagnostics=(synthetic=true, depth=job.depth, bits=job.bits))
+    return A1S3.build_r_table(node_list, grid;
+        expected_identity_sha256=node_list.content_sha256,
+        mass_for_node=node -> aq(1),
+        threshold_for_node=node -> A1S3.pair_threshold_eV(Nemo.ArbField(402);
+                                                         mass_msun=aq(1)),
+        kernel_job, builder_identity=sha_token('a'),
+        kernel_config_identity=sha_token('b'), comparison_bits=402)
+end
+
+function synthetic_a1_coverage()
+    node_coordinates = [(alpha=alpha, spin=spin) for alpha in A1H.A1_NODE_ALPHAS
+                        for spin in A1H.A1_SPINS]
+    nodes = [A1S3.TensorNode("coverage-node-$index", point.alpha, point.spin)
+             for (index, point) in enumerate(node_coordinates)]
+    heldout_coordinates = [(alpha=alpha, spin=spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                           for spin in A1H.A1_MIDPOINT_SPINS]
+    heldouts = [(id="coverage-heldout-$index", alpha=point.alpha, spin=point.spin)
+                for (index, point) in enumerate(heldout_coordinates)]
+    fake_table = (node_list=(nodes=nodes,),
+        rows=[(node=node, status=:QUALIFIED) for node in nodes])
+    seed_presence = Dict((node.alpha, node.spin) => :present for node in nodes)
+    selection = A1H.frozen_a1_memberships(nodes, heldouts;
+                                           presence_by_coordinate=seed_presence)
+    seams = [A1H.A1SeamComparison(point.id, :present, aq(1), aq(1), aq(0))
+             for point in (selection.a1_3_seams..., selection.pr1_seams...)]
+    grid_rows = [A1H.A1GridComparison(point.id, point.alpha, point.spin, :present,
+        aq(1), aq(1), aq(1), aq(1)) for point in selection.a1_4_grid]
+    heldout_rows = [A1H.A1HeldoutComparison(point.id, point.alpha, point.spin,
+        :present, aq(1), aq(1)) for point in selection.heldouts]
+    runtime_inputs = (heldouts=heldouts,)
+    return A1H._coverage_from_outputs(fake_table, runtime_inputs, seams,
+                                       grid_rows, heldout_rows)
+end
+
+function evidence(compatible::Bool)
+    return A1S3.RowEvidence(true, true, true, true, true, 0.5, false, true,
+        false, compatible ? (true, true) : (false, false), false, :synthetic)
+end
+
+@testset "CYAX-0252 A1 harness checks and identity boundaries" begin
+    expected = Dict{String,String}(key => sha_token('a') for key in A1H.A1_IDENTITY_FIELDS)
+    observed = copy(expected)
+    check1 = A1H.a1_check_1(expected, observed;
+        expected_table_sha256=sha_token('b'),
+        recorded_table_sha256=sha_token('b'),
+        consumed_table_sha256=sha_token('b'))
+    @test check1.status == :PASS
+    observed["builder"] = sha_token('c')
+    @test A1H.a1_check_1(expected, observed;
+        expected_table_sha256=sha_token('b'),
+        recorded_table_sha256=sha_token('b'),
+        consumed_table_sha256=sha_token('b')).status == :FAIL
+
+    fit = [A1H.A1RateComparison("fit-1", :present, aq(101, 100), aq(1), "node")]
+    nlo = [A1H.A1RateComparison("nlo-1", :present, aq(104, 100), aq(1), "node")]
+    check2 = A1H.a1_check_2(fit, nlo; expected_fit_count=1, expected_nlo_count=1)
+    @test check2.status == :PASS
+    limited_fit = [A1H.A1RateComparison("fit-limited", :reference_limited, nothing, nothing,
+                                          "census")]
+    @test A1H.a1_check_2(limited_fit, nlo).status == :FAIL
+
+    seams = [A1H.A1SeamComparison("seam-1", :present, aq(1), aq(101, 100), aq(1, 1000))]
+    check3 = A1H.a1_check_3(seams; expected_count=1)
+    @test check3.status == :PASS
+    @test check3.details["D"] == "1/100"
+    @test A1H.a1_check_3([A1H.A1SeamComparison("seam-missing", :reference_limited,
+        nothing, nothing, nothing)]).status == :FAIL
+    synthetic_seam = [A1H.A1SeamComparison("synthetic-bound", :present,
+        aq(1), aq(101, 100), aq(1, 1000))]
+    synthetic_seam_check = A1H.a1_check_3(synthetic_seam; expected_count=1)
+    @test A1H._grant1_bound_check(synthetic_seam_check, synthetic_seam,
+                                  aq(2, 100)).status == :PASS
+    @test A1H._grant1_bound_check(synthetic_seam_check, synthetic_seam,
+                                  aq(5, 1000)).status == :FAIL
+    upper_ball = Nemo.ArbField(128)(Nemo.QQ(aq(1, 10)))
+    @test parse(Float64, A1H._upper_float_token(upper_ball)) > 0.1
+
+    grid_checks = [A1H.A1GridComparison("grid-1", aq(1, 10), aq(96, 100), :present,
+        aq(1001, 1000), aq(1), aq(100001, 100000), aq(1))]
+    @test A1H.a1_check_4(grid_checks; expected_count=1).status == :PASS
+    high_spin_bad = [A1H.A1GridComparison("blind", aq(85, 1000), aq(9725, 10000),
+        :present, aq(1), aq(1), aq(1), aq(1); high_spin_provenance_ok=false)]
+    @test A1H.a1_check_4(high_spin_bad; expected_count=1).status == :FAIL
+    check5 = A1H.a1_check_5()
+    @test check5.status == :UNGATED
+    @test check5.details["label"] == "RECON_SATURATION_EDGE_SINGLE_SOURCE"
+
+    converged = [
+        A1H.A1NodeResidual("n1", aq(2, 100), aq(60, 100), :QUALIFIED,
+                           aq(1), aq(1), aq(1, 1000)),
+        A1H.A1NodeResidual("n2", aq(3, 100), aq(60, 100), :QUALIFIED,
+                           aq(101, 100), aq(1), aq(1, 1000)),
+        A1H.A1NodeResidual("n3", aq(4, 100), aq(60, 100), :QUALIFIED,
+                           aq(98, 100), aq(1), aq(1, 1000)),
+        A1H.A1NodeResidual("n4", aq(5, 100), aq(60, 100), :QUALIFIED,
+                           aq(975, 1000), aq(1), aq(1, 1000)),
+    ]
+    small_alphas = A1BR[aq(2, 100), aq(3, 100), aq(4, 100), aq(5, 100)]
+    check6 = A1H.a1_check_6(converged; expected_spins=1,
+                            expected_alphas=small_alphas)
+    @test check6.status == :PASS
+    @test any(item -> get(item, "status", "") == "EXEMPT_SIGN_CROSSING",
+              only(check6.details["rows"])["adjacent"])
+
+    limited_row = [converged[1],
+        A1H.A1NodeResidual("limited", aq(3, 100), aq(60, 100), :REFERENCE_LIMITED,
+                           nothing, nothing, nothing), converged[3], converged[4]]
+    limited_check = A1H.a1_check_6(limited_row; expected_spins=1,
+                                   expected_alphas=small_alphas)
+    @test limited_check.status == :FAIL
+    @test limited_check.details["unavailable_count"] == 2
+    @test only(limited_check.details["rows"])["adjacent"][end]["status"] == "PASS"
+    first_limited = [
+        A1H.A1NodeResidual("first-limited", aq(2, 100), aq(60, 100),
+                           :REFERENCE_LIMITED, nothing, nothing, nothing),
+        converged[2]]
+    first_limited_check = A1H.a1_check_6(first_limited; expected_spins=1,
+                                         expected_alphas=small_alphas[1:2])
+    @test first_limited_check.status == :FAIL
+    @test first_limited_check.details["unavailable_count"] == 2
+
+    replay = A1H.a1_check_7([evidence(true), evidence(false)];
+        multiplicities=[1, 1], expected_count=2, target=1,
+        overlap_ids=["synthetic-overlap"], original_status="SYNTHETIC_PASS")
+    @test replay.status == :PASS
+    @test replay.details["tally"]["counts"]["C"] == 1
+    @test replay.details["overlap_ids"] == ["synthetic-overlap"]
+
+    held = [A1H.A1HeldoutComparison("hold-1", aq(3, 20), aq(9, 20), :present,
+                                    aq(10005, 10000), aq(1))]
+    held_check = A1H.a1_check_8(held; expected_count=1)
+    @test held_check.status == :PASS
+    @test_throws A1H.A1Error A1H.a1_check_8(held; expected_count=1,
+        node_coordinates=Set([(aq(3, 20), aq(9, 20))]))
+
+    coverage = [A1H.A1CoverageCoordinate("limited-node", aq(1, 10), aq(1, 2),
+                                        ["node"], :reference_limited)]
+    coverage_check = A1H.nb4_coverage(coverage; expected_distinct=1,
+        expected_membership_counts=Dict("node" => 1))
+    @test coverage_check.status == :PASS
+    @test coverage_check.details["reference_limited"] == 1
+    missing_coverage = [A1H.A1CoverageCoordinate("missing", aq(1, 10), aq(1, 2),
+                                                ["node"], :absent)]
+    @test A1H.nb4_coverage(missing_coverage; expected_distinct=1).status == :FAIL
+
+    node_coordinates = [(alpha=alpha, spin=spin) for alpha in A1H.A1_NODE_ALPHAS
+                        for spin in A1H.A1_SPINS]
+    nodes = [A1S3.TensorNode("node-$index", coordinate.alpha, coordinate.spin)
+             for (index, coordinate) in enumerate(node_coordinates)]
+    heldout_coordinates = [(alpha=alpha, spin=spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                           for spin in A1H.A1_MIDPOINT_SPINS]
+    heldouts = [(id="heldout-$index", alpha=coordinate.alpha, spin=coordinate.spin)
+                for (index, coordinate) in enumerate(heldout_coordinates)]
+    all_coordinates = Set((coordinate.alpha, coordinate.spin) for coordinate in node_coordinates)
+    union!(all_coordinates, ((alpha, spin) for alpha in A1H.A1_SEAM_ALPHAS
+                              for spin in A1H.A1_MIDPOINT_SPINS))
+    union!(all_coordinates, ((alpha, spin) for alpha in A1H.A1_GRID_ALPHAS
+                              for spin in A1H.A1_SPINS))
+    push!(all_coordinates, A1H.A1_BLIND_COORDINATE)
+    union!(all_coordinates, ((coordinate.alpha, coordinate.spin)
+                              for coordinate in heldout_coordinates))
+    presence = Dict(coordinate => :present for coordinate in all_coordinates)
+    frozen = A1H.frozen_a1_memberships(nodes, heldouts;
+                                       presence_by_coordinate=presence)
+    @test length(frozen.a1_3_seams) == 21
+    @test length(frozen.pr1_seams) == 18
+    @test length(frozen.a1_4_grid) == 43
+    @test length(frozen.higher_alpha_grid) == 21
+    expected_membership_counts = Dict("node" => 77, "A1-3-seam" => 21,
+        "PR-1-seam" => 18, "A1-4-grid" => 43,
+        "A1-4-higher-alpha" => 21, "blind" => 1, "A1-8-heldout" => 60)
+    frozen_coverage = A1H.nb4_coverage(frozen.coverage;
+        expected_membership_counts)
+    @test frozen_coverage.status == :PASS
+    @test frozen_coverage.details["distinct"] == 177
+    integrated_coverage = synthetic_a1_coverage()
+    @test integrated_coverage.check.status == :PASS
+    @test integrated_coverage.check.details["distinct"] == 177
+    limited_presence = copy(presence)
+    limited = first(heldout_coordinates)
+    limited_presence[(limited.alpha, limited.spin)] = :reference_limited
+    limited_frozen = A1H.frozen_a1_memberships(nodes, heldouts;
+        presence_by_coordinate=limited_presence)
+    @test A1H.nb4_coverage(limited_frozen.coverage;
+        expected_membership_counts).status == :PASS
+    missing_presence = copy(presence)
+    missing = last(heldout_coordinates)
+    delete!(missing_presence, (missing.alpha, missing.spin))
+    missing_frozen = A1H.frozen_a1_memberships(nodes, heldouts;
+        presence_by_coordinate=missing_presence)
+    @test A1H.nb4_coverage(missing_frozen.coverage;
+        expected_membership_counts).status == :FAIL
+
+    tally = A1S3.tally_rows([evidence(true)]; multiplicities=[1838])
+    all_checks = [check1, check2, check3,
+        A1H.a1_check_4(grid_checks; expected_count=1), check5, check6,
+        replay, held_check]
+    verdict = A1H.joint_verdict(all_checks, coverage_check, [tally]; expected_mu_count=1)
+    @test verdict.status == :PASS
+    @test verdict.details["owner_disposition"] == "PENDING"
+end
+
+@testset "CYAX-0252 A1 archive, phase and table custody helpers" begin
+    mktempdir(CYAX252_A1_TMPDIR) do root
+        runtime_identity = A1H._runtime_identity(normpath(joinpath(@__DIR__, "..")))
+        @test runtime_identity["schema"] == "cyax-0252-a1-runtime-identity-v1"
+        @test !isempty(runtime_identity["os_build"])
+        @test !isempty(runtime_identity["architecture"])
+        @test A1H._valid_sha(runtime_identity["julia_binary_sha256"])
+        @test !occursin(Base.Filesystem.path_separator,
+                        runtime_identity["libm"]["library"])
+
+        compressed = UInt8[0x01, 0x02, 0x03]
+        plain = UInt8[0x10, 0x20, 0x30]
+        compressed_sha = bytes2hex(SHA.sha256(compressed))
+        plain_sha = bytes2hex(SHA.sha256(plain))
+        calls = Ref(0)
+        decompressor = bytes -> (calls[] += 1; copy(plain))
+
+        @test_throws A1H.A1Error A1H.verify_asset_bytes("synthetic", compressed,
+            sha_token('0'), plain_sha, decompressor)
+        @test calls[] == 0
+        @test_throws A1H.A1Error A1H.verify_asset_bytes("synthetic", compressed,
+            compressed_sha, sha_token('1'), decompressor)
+        @test calls[] == 1
+        destination = joinpath(root, "geometry", "synthetic.cyaxt")
+        verified = A1H.verify_asset_bytes("synthetic", compressed, compressed_sha,
+            plain_sha, decompressor; destination)
+        @test verified.plain_sha256 == plain_sha
+        @test verified.bytes == plain
+        @test_throws A1H.A1Error A1H.relative_reference(root, joinpath(dirname(root), "escape"))
+
+        clock = Ref(0)
+        now = () -> begin
+            clock[] += 1
+            string("2026-12-02T00:00:", lpad(string(clock[]), 2, '0'), "Z")
+        end
+        recorder = A1H.begin_phase_log(joinpath(root, "run"), "grant1", "synthetic-run"; now)
+        A1H.with_phase!(() -> :synthetic_success, recorder, "launcher_start")
+        A1H.with_phase!(() -> :synthetic_success, recorder, "pre_entry_checks")
+        A1H.with_phase!(() -> :synthetic_success, recorder, "exit"; exit_status=0)
+        events = recorder.events
+        @test length(events) == 6
+        @test [entry["outcome"] for entry in events] ==
+              ["STARTED", "COMPLETE", "STARTED", "COMPLETE", "STARTED", "COMPLETE"]
+        @test issorted([entry["sequence"] for entry in events])
+        @test all(occursin("Z", entry["timestamp_utc"]) for entry in events)
+
+        table = synthetic_a1_table()
+        canonical_sha = A1S3.verify_table(table)
+        serialized = A1H.table_object_bytes(table)
+        object_sha = bytes2hex(SHA.sha256(serialized))
+        loaded = A1H.load_verified_table(serialized, object_sha, canonical_sha)
+        @test loaded.sha256 == canonical_sha
+        @test_throws A1H.A1Error A1H.load_verified_table(serialized,
+            sha_token('f'), canonical_sha)
+
+        record = Dict("schema" => "synthetic", "relative_reference" => "records/result.json")
+        digest = A1H.write_record!(root, "record.json", record)
+        expected_record_bytes = vcat(A1S3._canonical_json_bytes(record), UInt8('\n'))
+        @test bytes2hex(SHA.sha256(expected_record_bytes)) == digest
+        @test_throws A1H.A1Error A1H.write_record!(root, "private.json",
+            Dict("path" => joinpath(root, "secret")))
+
+        ledger_root = joinpath(root, "ledger")
+        mkpath(joinpath(ledger_root, "owner"))
+        owner_bytes = Vector{UInt8}(codeunits("synthetic owner decision"))
+        owner_path = joinpath(ledger_root, "owner", "synthetic-owner-decision.json")
+        write(owner_path, owner_bytes)
+        common = Dict{String,Any}(
+            "schema" => A1H.GRANT_RECORD_SCHEMA,
+            "work_id" => A1H.WORK_ID,
+            "grant" => 1,
+            "run_id" => "synthetic-grant-run",
+            "scope" => A1H.GRANT1_SCOPE,
+            "attempt_limit" => 1,
+            "expires_utc" => "2026-12-03T00:00:00Z",
+            "commit" => repeat("a", 40),
+            "tree" => repeat("b", 40),
+            "file_sha256s" => Dict(path => sha_token('c') for path in A1H.A1_BOUND_FILES),
+            "owner_record" => Dict("locator" => "owner/synthetic-owner-decision.json",
+                                   "sha256" => bytes2hex(SHA.sha256(owner_bytes))),
+            "candidate_sha256" => sha_token('d'),
+            "review_sha256" => sha_token('e'),
+            "input_manifest_sha256" => sha_token('f'),
+            "builder_sha256" => sha_token('1'),
+            "kernel_config_sha256" => sha_token('2'))
+        options = Dict{String,String}(
+            "--work-id" => A1H.WORK_ID,
+            "--run-id" => "synthetic-grant-run",
+            "--grant-sha256" => sha_token('a'),
+            "--candidate-sha256" => common["candidate_sha256"],
+            "--review-sha256" => common["review_sha256"],
+            "--input-manifest-sha256" => common["input_manifest_sha256"],
+            "--builder-sha256" => common["builder_sha256"],
+            "--kernel-config-sha256" => common["kernel_config_sha256"])
+        grant_bytes = A1S3._canonical_json_bytes(common)
+        grant = A1H._validate_grant_record(grant_bytes, options, :grant1, ledger_root)
+        @test grant["grant"] == 1
+        @test grant["file_sha256s"][first(A1H.A1_BOUND_FILES)] == sha_token('c')
+        claim_context = (; ledger_root, grant, options)
+        claimed_context = A1H._claim_attempt!(claim_context, :grant1)
+        @test claimed_context.attempt_claim.relative_path ==
+              string("team-evidence/step3/a1/attempts/grant-1-", sha_token('a'), ".json")
+        @test_throws A1H.A1Error A1H._claim_attempt!(claim_context, :grant1)
+        grant2_record = copy(common)
+        delete!(grant2_record, "builder_sha256")
+        delete!(grant2_record, "kernel_config_sha256")
+        grant2_record["grant"] = 2
+        grant2_record["scope"] = A1H.GRANT2_SCOPE
+        grant2_record["grant1_table_object_sha256"] = sha_token('3')
+        grant2_record["grant1_table_canonical_sha256"] = sha_token('4')
+        grant2_record["grant1_build_record_sha256"] = sha_token('5')
+        grant2_record["grant1_custody_sha256"] = sha_token('6')
+        options2 = copy(options)
+        delete!(options2, "--builder-sha256")
+        delete!(options2, "--kernel-config-sha256")
+        options2["--table-object-sha256"] = grant2_record["grant1_table_object_sha256"]
+        options2["--table-canonical-sha256"] = grant2_record["grant1_table_canonical_sha256"]
+        options2["--build-record-sha256"] = grant2_record["grant1_build_record_sha256"]
+        options2["--grant1-custody-sha256"] = grant2_record["grant1_custody_sha256"]
+        validated_grant2 = A1H._validate_grant_record(
+            A1S3._canonical_json_bytes(grant2_record), options2, :grant2, ledger_root)
+        @test validated_grant2["grant"] == 2
+        extra_field = copy(common)
+        extra_field["unbound"] = true
+        @test_throws A1H.A1Error A1H._validate_grant_record(
+            A1S3._canonical_json_bytes(extra_field), options, :grant1, ledger_root)
+    end
+end
