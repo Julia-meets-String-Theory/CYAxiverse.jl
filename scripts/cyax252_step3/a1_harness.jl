@@ -133,6 +133,13 @@ function exact_rational(value)
     throw(A1Error(:INVALID_RATIONAL, "value must be an exact rational or fixed-point string"))
 end
 
+function _canonical_record_rational(value)
+    value isa AbstractDict ||
+        throw(A1Error(:INVALID_RATIONAL,
+                      "harness rational records require canonical numerator/denominator fields"))
+    return exact_rational(value)
+end
+
 struct A1Point
     id::String
     alpha::BigRational
@@ -2564,7 +2571,8 @@ function _arb_gt(left, right)
     return left > right
 end
 
-function _rate_row_evidence(row, input, rate)
+function _rate_row_evidence(row, input, rate;
+                            ymap_evaluator::Function=S3.superrad_y)
     mass_ok = row.mass_msun > 0
     spin_ok = 0 < row.spin < 1
     coordinates_ok = mass_ok && spin_ok
@@ -2577,7 +2585,7 @@ function _rate_row_evidence(row, input, rate)
     end
     spin64 = Float64(row.spin)
     map = try
-        S3.superrad_y(alpha64, spin64)
+        ymap_evaluator(alpha64, spin64)
     catch err
         err isa S3.Step3Error || rethrow()
         nothing
@@ -2622,7 +2630,8 @@ end
 
 function _population_evidence(runtime_inputs, table, seam_discrepancy;
                               projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
-                              rate_evaluator::Function=_production_result)
+                              rate_evaluator::Function=_production_result,
+                              ymap_evaluator::Function=S3.superrad_y)
     evidence_by_mu = Vector{Vector{S3.RowEvidence}}(undef, length(runtime_inputs.mu_points))
     tallies = Any[]
     replay_evidence = nothing
@@ -2657,7 +2666,8 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
                 row_evidence[row_index] = _unavailable_evidence(row, :rate_unavailable)
                 continue
             end
-            row_evidence[row_index] = _rate_row_evidence(row, input, rate)
+            row_evidence[row_index] = _rate_row_evidence(row, input, rate;
+                ymap_evaluator)
         end
         evidence_by_mu[mu_index] = row_evidence
         push!(tallies, S3.tally_rows(row_evidence))
@@ -2786,7 +2796,8 @@ function _fixture_from_record(value)
         "threshold_eV", "status", "failure", "r_value", "margin", "jobs",
         "pairs", "qualified_component")) ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture qualification fields differ"))
-    alpha, spin = exact_rational(record["alpha"]), exact_rational(record["spin"])
+    alpha = _canonical_record_rational(record["alpha"])
+    spin = _canonical_record_rational(record["spin"])
     node = S3.TensorNode(_required_string(record, "id"), alpha, spin)
     record["status"] in ("QUALIFIED", "REFERENCE_LIMITED") ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture status is invalid"))
@@ -3191,22 +3202,22 @@ end
 function _tally_record(tally, ordinal::Integer, point)
     return Dict{String,Any}(
         "ordinal" => Int(ordinal),
-        "mu25_eV25" => string(numerator(point.mu25_ev25), "/", denominator(point.mu25_ev25)),
+        "mu25_eV25" => _json_safe(point.mu25_ev25),
         "counts" => Dict("C" => tally.counts.C, "X" => tally.counts.X,
                          "B" => tally.counts.B, "U" => tally.counts.U),
         "total" => tally.total,
-        "lower_compatible_weight" => string(tally.lower_compatible_weight),
-        "upper_compatible_weight" => string(tally.upper_compatible_weight),
-        "unresolved_weight" => string(tally.unresolved_weight))
+        "lower_compatible_weight" => _json_safe(tally.lower_compatible_weight),
+        "upper_compatible_weight" => _json_safe(tally.upper_compatible_weight),
+        "unresolved_weight" => _json_safe(tally.unresolved_weight))
 end
 
 function _run_grant2!(context;
-                      kernel_evaluator::Function=_a1_production_kernel_evaluator,
                       nlo_evaluator::Function=_nlo_node_value,
                       fit_evaluator::Function=_fit_rate,
                       rate_evaluator::Function=_production_result,
                       grid_reference::Function=_grid_reference,
                       seam_discrepancy_evaluator::Function=_seam_discrepancy,
+                      ymap_evaluator::Function=S3.superrad_y,
                       runtime_input_provider::Function=_load_runtime_inputs)
     recorder = context.recorder
     try
@@ -3325,7 +3336,8 @@ function _run_grant2!(context;
         _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-7",
             closed_reason, () -> begin
                 population_state[] = _population_evidence(runtime_inputs, context.table,
-                    seam_state[].discrepancy; projection_cache, rate_evaluator)
+                    seam_state[].discrepancy; projection_cache, rate_evaluator,
+                    ymap_evaluator)
                 population_state[].check
             end)
 
