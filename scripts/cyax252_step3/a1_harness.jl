@@ -678,7 +678,8 @@ function a1_check_2(fit_comparisons::AbstractVector,
                      fit_limit=BigInt(2)//BigInt(100),
                      nlo_limit=BigInt(5)//BigInt(100),
                      expected_fit_count::Union{Nothing,Integer}=1899,
-                     expected_nlo_count::Union{Nothing,Integer}=77)
+                     expected_nlo_count::Union{Nothing,Integer}=77,
+                     census_root_supplementary_comparison::AbstractString="NONE_BOUND")
     allunique([String(item.id) for item in fit_comparisons]) &&
         allunique([String(item.id) for item in nlo_comparisons]) ||
         throw(A1Error(:DUPLICATE_COMPARISON_ID, "A1-2 comparison identities must be unique"))
@@ -700,7 +701,8 @@ function a1_check_2(fit_comparisons::AbstractVector,
         superrad_fit=(results=fit, count=length(fit), failed=fit_fail,
                       unavailable=fit_unavailable, expected_count=expected_fit_count),
         nlo=(results=nlo, count=length(nlo), failed=nlo_fail,
-             unavailable=nlo_unavailable, expected_count=expected_nlo_count))
+             unavailable=nlo_unavailable, expected_count=expected_nlo_count),
+        census_root_supplementary_comparison)
 end
 
 function a1_check_3(seam_comparisons::AbstractVector;
@@ -2295,7 +2297,8 @@ end
 
 function _grid_comparisons(table, runtime_inputs, seams, fixtures;
                            w_lookup=(mu25, row) -> nothing, seam_discrepancy=nothing,
-                           projection_cache=Dict{Tuple{Int,Int},S3.RTable}())
+                           projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
+                           rate_evaluator::Function=_production_result)
     membership = frozen_a1_memberships(table.node_list.nodes, runtime_inputs.heldouts;
         presence_by_coordinate=Dict((node.alpha, node.spin) => :present
             for node in table.node_list.nodes))
@@ -2314,8 +2317,8 @@ function _grid_comparisons(table, runtime_inputs, seams, fixtures;
         selected = kernel.jobs[4]
         rate = if kernel_qualified
             input = _point_rate_input(coordinate.alpha, coordinate.spin, mass)
-            _production_result(input, table, runtime_inputs, discrepancy, w_lookup;
-                               projection_cache)
+            rate_evaluator(input, table, runtime_inputs, discrepancy, w_lookup;
+                           projection_cache)
         else
             nothing
         end
@@ -2586,7 +2589,8 @@ function _replay_node_overlap_ids(rows, nodes, replay_mu)
 end
 
 function _population_evidence(runtime_inputs, table, seam_discrepancy;
-                              projection_cache=Dict{Tuple{Int,Int},S3.RTable}())
+                              projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
+                              rate_evaluator::Function=_production_result)
     evidence_by_mu = Vector{Vector{S3.RowEvidence}}(undef, length(runtime_inputs.mu_points))
     tallies = Any[]
     replay_evidence = nothing
@@ -2614,8 +2618,8 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
                 continue
             end
             rate = try
-                _production_result(input, table, runtime_inputs, seam_discrepancy,
-                                   w_lookup; projection_cache)
+                rate_evaluator(input, table, runtime_inputs, seam_discrepancy,
+                               w_lookup; projection_cache)
             catch err
                 err isa S3.Step3Error || err isa A1Error || rethrow()
                 row_evidence[row_index] = _unavailable_evidence(row, :rate_unavailable)

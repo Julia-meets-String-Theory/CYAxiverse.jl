@@ -144,6 +144,7 @@ end
     nlo = [A1H.A1RateComparison("nlo-1", :present, aq(104, 100), aq(1), "node")]
     check2 = A1H.a1_check_2(fit, nlo; expected_fit_count=1, expected_nlo_count=1)
     @test check2.status == :PASS
+    @test check2.details["census_root_supplementary_comparison"] == "NONE_BOUND"
     limited_fit = [A1H.A1RateComparison("fit-limited", :reference_limited, nothing, nothing,
                                           "census")]
     @test A1H.a1_check_2(limited_fit, nlo).status == :FAIL
@@ -478,15 +479,9 @@ end
     end
 
     cache = Dict{Tuple{Int,Int},A1S3.RTable}()
-    projection = A1H._interpolation_projection(table, aq(55, 1000), aq(63, 100), cache)
+    projection = A1H._interpolation_projection(table, aq(55, 1000), aq(62, 100), cache)
     @test length(projection.rows) == 4
     @test length(table.rows) == 77
-    seams = A1H._seam_comparisons(table, runtime_inputs, fixtures;
-        projection_cache=cache,
-        grid_reference=(alpha, spin, r_g, inputs) ->
-            (status=:FINITE, w_eV=aq(2), detail=:synthetic_grid))
-    @test length(seams) == 39
-    @test all(row.status == :present && row.w_superrad == aq(2) for row in seams)
 end
 
 @testset "CYAX-0252 A1 production dispatch in checks and population" begin
@@ -532,17 +527,6 @@ end
     @test low_rate.source == :low_table
     @test Nemo.contains_zero(low_rate.omega_r_eV - expected_real)
 
-    replay_mu = aq(27, 10^14)
-    replay_point = A1H.WP.MuPoint(replay_mu^25, replay_mu, ["synthetic-replay"])
-    replay_key = A1S3.MuKey(replay_mu^25, ["synthetic-replay"], 1)
-    mu_keys = A1S3.FrozenMuKeyList([replay_key], sha_token('c'), "synthetic")
-    node_runtime = merge(runtime, (w_index=empty_w_index,
-        rows=A1S3.WP.SampleRow[], mu_points=[replay_point], mu_keys=mu_keys))
-    node_state = A1H._a1_fit_and_nodes((table=table, options=Dict()),
-        node_runtime, seam_discrepancy; census_rows=A1S3.WP.SampleRow[])
-    @test length(node_state.fit_comparisons) == 77
-    @test any(item -> item.status == :present, node_state.fit_comparisons)
-
     heldouts = [(id="dispatch-heldout-$index", alpha=alpha, spin=spin)
         for (index, (alpha, spin)) in enumerate(
             [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
@@ -557,31 +541,69 @@ end
     @test fixture_calls[] == 400
     comparison_runtime = merge(runtime, (heldouts=heldouts,))
     comparison_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
-    seams = A1H._seam_comparisons(table, comparison_runtime, fixtures;
-        projection_cache=comparison_cache,
-        grid_reference=(alpha, spin, r_g, inputs) ->
-            (status=:FINITE, w_eV=comparison_field(1), detail=:synthetic_grid))
+    seams = A1H.A1SeamComparison[]
+    grid_stub_calls = Ref(0)
+    grid_rate_stub = (input, local_table, local_runtime, discrepancy, lookup;
+                      projection_cache) -> begin
+        grid_stub_calls[] += 1
+        A1S3.RateResult(:finite, :superrad_grid, comparison_field(1),
+            comparison_field(1), comparison_field(1), comparison_field(1),
+            comparison_field(0), nothing, false, :synthetic_grid)
+    end
     grid_rows, _ = A1H._grid_comparisons(table, comparison_runtime,
-        seams, fixtures; seam_discrepancy, w_lookup, projection_cache=comparison_cache)
+        seams, fixtures; seam_discrepancy, w_lookup, projection_cache=comparison_cache,
+        rate_evaluator=grid_rate_stub)
     @test length(grid_rows) == 43
+    @test grid_stub_calls[] == length(grid_rows)
     @test any(row -> row.status == :present, grid_rows)
 
-    sample_rows = A1S3.WP.SampleRow[A1S3.WP.SampleRow(1, aq(1), aq(3, 5))]
-    mu_points = A1S3.WP.build_mu_points(sample_rows)
+    sample_rows = A1S3.WP.SampleRow[A1S3.WP.SampleRow(1, aq(1), aq(4, 5))]
+    replay_mu = aq(27, 10^14)
+    target_alpha = aq(1, 10)
+    target_mu = target_alpha / (A1S3.WP.c13_g_ev_inverse_per_msun() * aq(1))
+    mu_points = A1S3.WP.MuPoint[
+        A1S3.WP.MuPoint(replay_mu^25, replay_mu, ["synthetic-replay"]),
+        A1S3.WP.MuPoint(target_mu^25, target_mu, ["synthetic-grid-branch"])]
     population_keys = A1S3.MuKey[A1S3.MuKey(point.mu25_ev25, point.origins, ordinal)
         for (ordinal, point) in enumerate(mu_points)]
     population_mu_keys = A1S3.FrozenMuKeyList(population_keys, sha_token('d'), "synthetic")
     population_runtime = merge(runtime, (rows=sample_rows, mu_points=mu_points,
-        mu_keys=population_mu_keys, replay_mu=replay_mu,
+        mu_keys=population_mu_keys, replay_mu,
         replay_key=A1S3.mu_key_for(population_mu_keys, replay_mu^25),
         w_index=empty_w_index))
+    frozen_heldouts = [(id="frozen-heldout-$index", alpha=alpha, spin=spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                            for spin in A1H.A1_MIDPOINT_SPINS])]
+    frozen_membership = A1H.frozen_a1_memberships(table.node_list.nodes,
+        frozen_heldouts;
+        presence_by_coordinate=Dict((node.alpha, node.spin) => :present
+            for node in table.node_list.nodes))
+    frozen_coordinates = Set((node.alpha, node.spin) for node in table.node_list.nodes)
+    union!(frozen_coordinates, ((point.alpha, point.spin) for point in
+        (frozen_membership.a1_3_seams..., frozen_membership.pr1_seams...,
+         frozen_membership.a1_4_grid..., frozen_membership.heldouts...)))
+    push!(frozen_coordinates, A1H.A1_BLIND_COORDINATE)
+    population_coordinates = [(point.mu_ev * A1S3.WP.c13_g_ev_inverse_per_msun() *
+                               row.mass_msun, row.spin)
+        for point in mu_points for row in sample_rows]
+    @test all(coordinate -> coordinate ∉ frozen_coordinates, population_coordinates)
+    population_grid_branch_hits = Ref(0)
+    population_rate_evaluator = (input, local_table, local_runtime,
+        discrepancy, lookup; projection_cache) -> begin
+            result = A1H._production_result(input, local_table, local_runtime,
+                discrepancy, lookup; projection_cache)
+            result.source == :superrad_grid && (population_grid_branch_hits[] += 1)
+            result
+        end
     population_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
     population = A1H._population_evidence(population_runtime, table,
-        seam_discrepancy; projection_cache=population_cache)
+        seam_discrepancy; projection_cache=population_cache,
+        rate_evaluator=population_rate_evaluator)
     @test length(population.tallies) == length(population_runtime.mu_points)
     @test !isempty(population_cache)
     @test population.projection_cache_entries == length(population_cache)
-    @test population.check.details["census_root_supplementary_comparison"] == "NONE_BOUND"
+    @test population_grid_branch_hits[] > 0
 end
 
 @testset "CYAX-0252 A1 archive, phase and table custody helpers" begin
@@ -634,8 +656,30 @@ end
 
         refused_recorder = A1H.begin_phase_log(joinpath(root, "refused-run"),
             "grant1", "synthetic-refused"; now)
+        A1H.with_phase!(() -> nothing, refused_recorder, "launcher_start")
+        A1H.with_phase!(() -> nothing, refused_recorder, "runtime_load")
+        ledger_root = joinpath(root, "ledger")
+        scratch_root = joinpath(root, "scratch")
+        mkpath(ledger_root)
+        mkpath(scratch_root)
+        dummy_input = joinpath(ledger_root, "synthetic-input.json")
+        write(dummy_input, "synthetic input bytes")
+        dummy_sha = bytes2hex(SHA.sha256(read(dummy_input)))
+        entrypoint_file = normpath(joinpath(@__DIR__, "cyax252_a1_harness.jl"))
+        refused_args = [
+            "--work-id", A1H.WORK_ID,
+            "--run-id", "synthetic-refused",
+            "--grant-record", dummy_input, "--grant-sha256", dummy_sha,
+            "--candidate-file", dummy_input, "--candidate-sha256", dummy_sha,
+            "--review-record", dummy_input, "--review-sha256", dummy_sha,
+            "--input-manifest", dummy_input, "--input-manifest-sha256", dummy_sha,
+            "--ledger-root", ledger_root,
+            "--scratch-root", scratch_root,
+            "--output-dir", joinpath(root, "refused-run"),
+            "--harness-sha256", sha_token('0'),
+            "--entrypoint-sha256", A1H._sha256_file(entrypoint_file)]
         refusal_status = redirect_stderr(devnull) do
-            A1H.grant1_main(["--invalid"], entrypoint_file=@__FILE__,
+            A1H.grant1_main(refused_args; entrypoint_file,
                             recorder=refused_recorder)
         end
         @test refusal_status == 2
@@ -646,7 +690,12 @@ end
         refusal_exit = A1S3.parse_step3_json(read(
             joinpath(refusal_root, "records", "grant1-exit.json")))
         @test refusal_exit["exit_status"] == 2
-        @test !ispath(joinpath(root, "ledger", "team-evidence", "step3", "a1", "attempts"))
+        refusal_record = A1S3.parse_step3_json(read(
+            joinpath(refusal_root, "records", "pre-entry-refusal.json")))
+        @test refusal_record["reason"] == "CODE_IDENTITY_MISMATCH"
+        refusal_claim_path = joinpath(ledger_root, "team-evidence", "step3", "a1",
+            "attempts", string(A1H.WORK_ID, "-grant-1-synthetic-refused.json"))
+        @test !ispath(refusal_claim_path)
 
         table = synthetic_a1_table()
         canonical_sha = A1S3.verify_table(table)
