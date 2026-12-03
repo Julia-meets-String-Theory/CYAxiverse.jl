@@ -18,6 +18,9 @@ const A1S3 = A1H.S3
 const A1BR = Rational{BigInt}
 const A1_TEST_ROOT_VALUE_SENTINEL = "CENSUS_ROOT_VALUE_SENTINEL"
 aq(n::Integer, d::Integer=1) = BigInt(n)//BigInt(d)
+const A1_TEST_FROZEN_SEAM_ALPHAS = A1BR[aq(1, 20), aq(3, 50), aq(7, 100)]
+const A1_TEST_FROZEN_PUBLIC_MASSES = A1BR[
+    aq(1095393879, 10^8), aq(1566121950, 10^8), aq(2120064482, 10^8)]
 sha_token(char::Char) = repeat(string(char), 64)
 
 function a1_test_frozen_coordinates()
@@ -30,15 +33,16 @@ function a1_test_frozen_coordinates()
                             for spin in A1H.A1_MIDPOINT_SPINS])]
     memberships = A1H.frozen_a1_memberships(nodes, heldouts;
         presence_by_coordinate=Dict((node.alpha, node.spin) => :present for node in nodes))
-    coordinates = Set{Tuple{Float64,Float64}}()
+    coordinates = Set{Tuple{A1BR,A1BR}}()
     frozen_points = (nodes..., memberships.a1_3_seams..., memberships.pr1_seams...,
         memberships.a1_4_grid..., memberships.higher_alpha_grid...,
         memberships.heldouts...)
     for point in frozen_points
-        push!(coordinates, (Float64(point.alpha), Float64(point.spin)))
+        push!(coordinates, (A1H.exact_rational(point.alpha),
+                            A1H.exact_rational(point.spin)))
     end
-    push!(coordinates, (Float64(A1H.A1_BLIND_COORDINATE[1]),
-                        Float64(A1H.A1_BLIND_COORDINATE[2])))
+    push!(coordinates, (A1H.exact_rational(A1H.A1_BLIND_COORDINATE[1]),
+                        A1H.exact_rational(A1H.A1_BLIND_COORDINATE[2])))
     return coordinates
 end
 
@@ -46,31 +50,63 @@ function a1_test_frozen_mu_guard()
     mu_values = Set(Float64(10.0^(-14 + 4 * index / 100)) for index in 0:100)
     replay_mu = aq(27, 10^14)
     push!(mu_values, Float64(replay_mu))
+    gravitational_scale = A1S3.WP.c13_g_ev_inverse_per_msun()
+    seam_mu_values = A1BR[seam_alpha / (gravitational_scale * mass)
+        for seam_alpha in A1_TEST_FROZEN_SEAM_ALPHAS
+        for mass in A1_TEST_FROZEN_PUBLIC_MASSES]
+    union!(mu_values, Float64.(seam_mu_values))
     mu25_values = Set{A1BR}(A1S3.WP.power_of_ten(index - 350) for index in 0:100)
     push!(mu25_values, replay_mu^25)
-    return (; mu_values, mu25_values)
+    union!(mu25_values, (mu^25 for mu in seam_mu_values))
+    return (; mu_values, mu25_values, seam_mu_values)
 end
 
 struct A1TestEvaluatorGuard
-    coordinates::Set{Tuple{Float64,Float64}}
+    coordinates25::Set{Tuple{A1BR,A1BR}}
     mu_values::Set{Float64}
     mu25_values::Set{A1BR}
+    trips::Base.RefValue{Int}
 end
 
 a1_test_evaluator_guard() = begin
     mus = a1_test_frozen_mu_guard()
-    A1TestEvaluatorGuard(a1_test_frozen_coordinates(), mus.mu_values,
-                         mus.mu25_values)
+    coordinates25 = Set((alpha^25, spin)
+        for (alpha, spin) in a1_test_frozen_coordinates())
+    A1TestEvaluatorGuard(coordinates25, mus.mu_values, mus.mu25_values, Ref(0))
+end
+
+function a1_test_guard_violation!(guard::A1TestEvaluatorGuard,
+                                  evaluator::Symbol, message::AbstractString)
+    guard.trips[] += 1
+    throw(A1H.A1Error(:FROZEN_EVALUATOR_GUARD,
+        string(evaluator, " ", message)))
+end
+
+function a1_test_exact_coordinate_key(guard::A1TestEvaluatorGuard,
+        evaluator::Symbol, coordinate, coordinate25)
+    exact(value) = try
+        A1H.exact_rational(value)
+    catch
+        a1_test_guard_violation!(guard, evaluator,
+            "received a coordinate that cannot be checked exactly")
+    end
+    if !isnothing(coordinate25)
+        return (exact(coordinate25[1]), exact(coordinate25[2]))
+    end
+    alpha, spin = coordinate
+    return (exact(alpha)^25, exact(spin))
 end
 
 function assert_a1_test_evaluator_allowed(guard::A1TestEvaluatorGuard,
-        evaluator::Symbol; coordinate=nothing, mu_eV=nothing,
+        evaluator::Symbol; coordinate=nothing, coordinate25=nothing,
+        mu_eV=nothing,
         mu25_eV25=nothing, mu_origins=())
-    if !isnothing(coordinate)
-        alpha64, spin64 = Float64(coordinate[1]), Float64(coordinate[2])
-        (alpha64, spin64) in guard.coordinates &&
-            throw(A1H.A1Error(:FROZEN_EVALUATOR_GUARD,
-                string(evaluator, " reached a frozen (alpha, spin) coordinate")))
+    if !isnothing(coordinate) || !isnothing(coordinate25)
+        key = a1_test_exact_coordinate_key(guard, evaluator, coordinate,
+                                           coordinate25)
+        key in guard.coordinates25 &&
+            a1_test_guard_violation!(guard, evaluator,
+                "reached a frozen (alpha^25, spin) coordinate")
     end
     frozen_origin(origin) = startswith(String(origin), "grid:j=") ||
         startswith(String(origin), "replay:mu=") ||
@@ -83,16 +119,15 @@ function assert_a1_test_evaluator_allowed(guard::A1TestEvaluatorGuard,
         mu64 = try
             Float64(mu_eV)
         catch
-            throw(A1H.A1Error(:FROZEN_EVALUATOR_GUARD,
-                string(evaluator, " received a μ that cannot be checked")))
+            a1_test_guard_violation!(guard, evaluator,
+                "received a μ that cannot be checked")
         end
         frozen_mu = isfinite(mu64) && any(guard.mu_values) do frozen
             isapprox(mu64, frozen; rtol=32 * eps(Float64), atol=0)
         end
     end
     (frozen_mu_origin || frozen_mu25 || frozen_mu) &&
-        throw(A1H.A1Error(:FROZEN_EVALUATOR_GUARD,
-            string(evaluator, " reached a frozen μ input")))
+        a1_test_guard_violation!(guard, evaluator, "reached a frozen μ input")
     return nothing
 end
 
@@ -106,49 +141,63 @@ function a1_test_guarded_evaluator(guard, evaluator_name, evaluator, input_detai
 end
 
 function a1_test_guarded_real_evaluators(guard::A1TestEvaluatorGuard;
-                                         active_input=Ref{Any}(nothing))
+        active_input=Ref{Any}(nothing),
+        kernel_evaluator::Function=A1H._a1_production_kernel_evaluator,
+        nlo_evaluator::Function=A1H._nlo_node_value,
+        fit_evaluator::Function=A1H._fit_rate,
+        production_rate_evaluator::Function=A1H._production_result,
+        grid_point_evaluator::Function=A1S3.superrad_grid_point,
+        grid_reference_evaluator::Function=A1H._grid_reference,
+        fit_real_evaluator::Function=A1S3.fit_real,
+        ymap_evaluator::Function=A1S3.superrad_y)
     kernel = a1_test_guarded_evaluator(guard, :kernel,
-        A1H._a1_production_kernel_evaluator,
+        kernel_evaluator,
         (node, job, context) -> (; coordinate=(node.alpha, node.spin),
                                   mu_eV=context.mu_eV))
-    nlo = a1_test_guarded_evaluator(guard, :nlo, A1H._nlo_node_value,
+    nlo = a1_test_guarded_evaluator(guard, :nlo, nlo_evaluator,
         (node, mass) -> (; coordinate=(node.alpha, node.spin),
             mu_eV=node.alpha / (A1H.WP.c13_g_ev_inverse_per_msun() * mass)))
-    fit = a1_test_guarded_evaluator(guard, :fit, A1H._fit_rate,
+    fit = a1_test_guarded_evaluator(guard, :fit, fit_evaluator,
         (alpha, spin, r_g, fits) -> (; coordinate=(alpha, spin),
                                      mu_eV=alpha / r_g))
-    grid_point = function(alpha, spin, r_g, grid, triangulations)
+    grid_point = function(alpha, spin, r_g, grid, triangulations;
+                          coordinate25=nothing)
         mu_eV = alpha / r_g
         assert_a1_test_evaluator_allowed(guard, :superrad_grid_point;
-            coordinate=(alpha, spin), mu_eV)
+            coordinate=(alpha, spin), coordinate25, mu_eV)
         assert_a1_test_evaluator_allowed(guard, :superrad_y;
-            coordinate=(alpha, spin), mu_eV)
-        return A1S3.superrad_grid_point(alpha, spin, r_g, grid, triangulations)
+            coordinate=(alpha, spin), coordinate25, mu_eV)
+        return grid_point_evaluator(alpha, spin, r_g, grid, triangulations)
     end
     grid_reference = a1_test_guarded_evaluator(guard, :superrad_grid_point,
-        A1H._grid_reference,
+        grid_reference_evaluator,
         (alpha, spin, r_g, runtime) -> (; coordinate=(alpha, spin),
                                         mu_eV=alpha / r_g))
     fit_real = function(alpha, spin, fits; input=nothing)
+        coordinate25 = isnothing(input) ? nothing :
+            (input.alpha25, input.spin)
         assert_a1_test_evaluator_allowed(guard, :fit_real;
-            coordinate=(alpha, spin),
+            coordinate=(alpha, spin), coordinate25,
             mu_eV=isnothing(input) ? nothing : input.mu_eV,
             mu25_eV25=isnothing(input) ? nothing : input.mu25_eV25,
             mu_origins=isnothing(input) ? () : input.mu_origins)
-        return A1S3.fit_real(alpha, spin, fits)
+        return fit_real_evaluator(alpha, spin, fits)
     end
     ymap = function(alpha, spin)
         input = active_input[]
+        coordinate25 = isnothing(input) ? nothing :
+            (input.alpha25, input.spin)
         assert_a1_test_evaluator_allowed(guard, :superrad_y;
-            coordinate=(alpha, spin),
+            coordinate=(alpha, spin), coordinate25,
             mu_eV=isnothing(input) ? nothing : input.mu_eV,
             mu25_eV25=isnothing(input) ? nothing : input.mu25_eV25,
             mu_origins=isnothing(input) ? () : input.mu_origins)
-        return A1S3.superrad_y(alpha, spin)
+        return ymap_evaluator(alpha, spin)
     end
     rate = function(input, table, runtime_inputs, seam_discrepancy, w_lookup;
                     kwargs...)
         metadata = (; coordinate=(input.alpha, input.spin), mu_eV=input.mu_eV,
+                    coordinate25=(input.alpha25, input.spin),
                     mu25_eV25=input.mu25_eV25, mu_origins=input.mu_origins)
         assert_a1_test_evaluator_allowed(guard, :production_rate; metadata...)
         if input.alpha25 < A1S3.GRID_SWITCH^25
@@ -158,7 +207,7 @@ function a1_test_guarded_real_evaluators(guard::A1TestEvaluatorGuard;
             assert_a1_test_evaluator_allowed(guard, :superrad_y; metadata...)
         end
         active_input[] = input
-        return A1H._production_result(input, table, runtime_inputs,
+        return production_rate_evaluator(input, table, runtime_inputs,
             seam_discrepancy, w_lookup; kwargs...)
     end
     return (; kernel, nlo, fit, rate, ymap, grid_point, grid_reference, fit_real,
@@ -171,12 +220,19 @@ function synthetic_a1_private_identity_strings()
     catch
         strip(get(ENV, "HOSTNAME", get(ENV, "COMPUTERNAME", "")))
     end
+    short_hostname = try
+        strip(read(`hostname -s`, String))
+    catch
+        ""
+    end
+    isempty(short_hostname) &&
+        (short_hostname = isempty(hostname) ? "" : first(split(hostname, '.')))
     username = try
         strip(read(`id -un`, String))
     catch
         strip(get(ENV, "USER", get(ENV, "USERNAME", "")))
     end
-    return filter(value -> !isempty(value), [hostname, username])
+    return filter(value -> !isempty(value), [hostname, short_hostname, username])
 end
 
 const A1_TEST_PRIVATE_IDENTITIES = synthetic_a1_private_identity_strings()
@@ -346,29 +402,70 @@ end
 
 @testset "CYAX-0252 A1 test guard blocks frozen evaluator inputs" begin
     guard = a1_test_evaluator_guard()
-    @test length(A1_TEST_PRIVATE_IDENTITIES) == 2
+    @test length(A1_TEST_PRIVATE_IDENTITIES) == 3
+    @test !isempty(A1_TEST_PRIVATE_IDENTITIES[2])
+    frozen_mu_construction = a1_test_frozen_mu_guard()
+    gravitational_scale = A1S3.WP.c13_g_ev_inverse_per_msun()
+    expected_seam_mu_values = Set{A1BR}(
+        seam_alpha / (gravitational_scale * mass)
+        for seam_alpha in A1_TEST_FROZEN_SEAM_ALPHAS
+        for mass in A1_TEST_FROZEN_PUBLIC_MASSES)
+    expected_mu25_values = Set{A1BR}(
+        A1S3.WP.power_of_ten(index - 350) for index in 0:100)
+    replay_mu = aq(27, 10^14)
+    push!(expected_mu25_values, replay_mu^25)
+    union!(expected_mu25_values, (mu^25 for mu in expected_seam_mu_values))
+    expected_mu_values = Set(Float64(10.0^(-14 + 4 * index / 100))
+        for index in 0:100)
+    push!(expected_mu_values, Float64(replay_mu))
+    union!(expected_mu_values, Float64.(expected_seam_mu_values))
+    @test length(expected_seam_mu_values) == 9
+    @test Set(frozen_mu_construction.seam_mu_values) == expected_seam_mu_values
+    @test length(guard.mu25_values) == 111
+    @test guard.mu25_values == expected_mu25_values
+    @test length(guard.mu_values) == 111
+    @test guard.mu_values == expected_mu_values
+
     frozen_coordinate = (first(A1H.A1_NODE_ALPHAS), first(A1H.A1_SPINS))
     blocked_calls = Ref(0)
-    never_reached = (args...; kwargs...) -> (blocked_calls[] += 1)
+    never_reached = (args...; kwargs...) -> begin
+        blocked_calls[] += 1
+        error("frozen-input self-test reached its evaluator stub")
+    end
     coordinate_guarded = a1_test_guarded_evaluator(guard, :fit_real,
         never_reached, args -> (; coordinate=frozen_coordinate))
     @test_throws A1H.A1Error coordinate_guarded(:synthetic)
     @test blocked_calls[] == 0
 
+    midpoint_coordinate_guarded = a1_test_guarded_evaluator(guard, :fit_real,
+        never_reached, args -> (; coordinate=(nextfloat(Float64(frozen_coordinate[1])),
+            Float64(frozen_coordinate[2])),
+            coordinate25=(frozen_coordinate[1]^25, frozen_coordinate[2])))
+    @test_throws A1H.A1Error midpoint_coordinate_guarded(:synthetic)
+    @test blocked_calls[] == 0
+
     frozen_mu25 = A1S3.WP.power_of_ten(-350)
     mu_guarded = a1_test_guarded_evaluator(guard, :production_rate,
-        never_reached, args -> (; coordinate=(0.111, 0.812),
+        never_reached, args -> (; coordinate=(aq(111, 1000), aq(203, 250)),
                                  mu25_eV25=frozen_mu25))
     @test_throws A1H.A1Error mu_guarded(:synthetic)
     @test blocked_calls[] == 0
 
     seam_mu_guarded = a1_test_guarded_evaluator(guard, :production_rate,
-        never_reached, args -> (; coordinate=(0.111, 0.812),
+        never_reached, args -> (; coordinate=(aq(111, 1000), aq(203, 250)),
             mu_origins=("seam:s0=0.05:mass_ref=min",)))
     @test_throws A1H.A1Error seam_mu_guarded(:synthetic)
     @test blocked_calls[] == 0
 
-    real_evaluators = a1_test_guarded_real_evaluators(guard)
+    real_evaluators = a1_test_guarded_real_evaluators(guard;
+        kernel_evaluator=never_reached,
+        nlo_evaluator=never_reached,
+        fit_evaluator=never_reached,
+        production_rate_evaluator=never_reached,
+        grid_point_evaluator=never_reached,
+        grid_reference_evaluator=never_reached,
+        fit_real_evaluator=never_reached,
+        ymap_evaluator=never_reached)
     frozen_node = A1S3.TensorNode("guard-self-test",
         frozen_coordinate[1], frozen_coordinate[2])
     @test_throws A1H.A1Error real_evaluators.kernel(
@@ -385,13 +482,23 @@ end
     @test_throws A1H.A1Error real_evaluators.fit_real(
         frozen_coordinate[1], frozen_coordinate[2], nothing)
 
-    frozen_mu_input = (alpha=0.111, spin=0.812, alpha25=aq(111, 1000)^25,
+    untagged_seam_mu = first(A1_TEST_FROZEN_SEAM_ALPHAS) /
+        (gravitational_scale * first(A1_TEST_FROZEN_PUBLIC_MASSES))
+    untagged_seam_node = A1S3.TensorNode("untagged-seam-mu",
+        aq(111, 1000), aq(203, 250))
+    @test_throws A1H.A1Error real_evaluators.kernel(
+        untagged_seam_node, nothing, (mu_eV=Float64(untagged_seam_mu),))
+    @test blocked_calls[] == 0
+
+    frozen_mu_input = (alpha=aq(111, 1000), spin=aq(203, 250),
+        alpha25=aq(111, 1000)^25,
         mu_eV=Float64(aq(1, 10^14)), mu25_eV25=A1S3.WP.power_of_ten(-350),
         mu_origins=("grid:j=0",))
     @test_throws A1H.A1Error real_evaluators.rate(
         frozen_mu_input, nothing, nothing, nothing, nothing)
     real_evaluators.active_input[] = frozen_mu_input
     @test_throws A1H.A1Error real_evaluators.ymap(0.111, 0.812)
+    @test blocked_calls[] == 0
 end
 
 @testset "CYAX-0252 A1 harness checks and identity boundaries" begin
@@ -782,7 +889,8 @@ end
     grid_point = real_evaluators.grid_point(Float64(grid_input.alpha),
         Float64(grid_input.spin),
         Float64(grid_input.alpha) / Float64(grid_input.mu_eV),
-        grid, triangulations)
+        grid, triangulations;
+        coordinate25=(grid_input.alpha25, grid_input.spin))
     @test grid_point.status == :FINITE
 
     low_input = A1H._point_rate_input(aq(1, 100), aq(4, 5),
@@ -961,8 +1069,8 @@ end
     @test all(coordinate -> coordinate ∉ frozen_coordinates, population_coordinates)
     population_grid_branch_hits = Ref(0)
     population_ymap_calls = Ref(0)
-    population_evaluators = a1_test_guarded_real_evaluators(
-        a1_test_evaluator_guard())
+    population_guard = a1_test_evaluator_guard()
+    population_evaluators = a1_test_guarded_real_evaluators(population_guard)
     population_evaluated_mu25 = A1BR[]
     population_evaluated_nodes = Tuple{A1BR,A1BR}[]
     population_rate_evaluator = (input, local_table, local_runtime,
@@ -989,6 +1097,7 @@ end
     @test population_grid_branch_hits[] > 0
     @test population_ymap_calls[] ==
           length(population_runtime.mu_points) * length(population_runtime.rows)
+    @test population_guard.trips[] == 0
     @test all(mu25 -> mu25 != aq(27, 10^14)^25, population_evaluated_mu25)
     frozen_alpha25_coordinates = Set((alpha^25, spin) for (alpha, spin) in frozen_coordinates)
     @test all(coordinate -> coordinate ∉ frozen_alpha25_coordinates,
@@ -1472,9 +1581,9 @@ end
 
 @testset "CYAX-0252 A1 synthetic end-to-end grant orchestration" begin
     runtime_inputs = synthetic_a1_end_to_end_inputs()
-    frozen_mu25 = Set(point.mu25_ev25 for point in runtime_inputs.mu_points)
-    @test length(frozen_mu25) == 111
-    @test runtime_inputs.replay_key.mu25_eV25 in frozen_mu25
+    synthetic_build_mu25_values = Set(point.mu25_ev25 for point in runtime_inputs.mu_points)
+    @test length(synthetic_build_mu25_values) == 111
+    @test runtime_inputs.replay_key.mu25_eV25 in synthetic_build_mu25_values
     @test runtime_inputs.census_root_value_sentinel == A1_TEST_ROOT_VALUE_SENTINEL
 
     synthetic_rows = runtime_inputs.rows
