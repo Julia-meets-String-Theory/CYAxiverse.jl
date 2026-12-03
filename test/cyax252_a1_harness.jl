@@ -2,6 +2,7 @@ using Test
 using Nemo
 using SHA
 using Dates
+using InteractiveUtils
 
 const CYAX252_A1_TMPDIR = get(ENV, "CYAX252_STEP3_TMPDIR", "")
 isempty(CYAX252_A1_TMPDIR) &&
@@ -61,7 +62,8 @@ function synthetic_full_a1_table()
 end
 
 function synthetic_fixture_runner(input, job)
-    node = A1S3.TensorNode("fixture", input.alpha, input.spin)
+    node = A1S3.TensorNode(A1H._coordinate_id((input.alpha, input.spin)),
+                           input.alpha, input.spin)
     mu = A1S3._node_mu_eV(node, input.mass_msun, 402)
     return A1S3.KernelObservation(:ROOT_QUALIFIED, mu / 2,
         mu * input.alpha^8 * input.spin / 48;
@@ -93,6 +95,32 @@ function synthetic_a1_coverage()
                                        grid_rows, heldout_rows)
 end
 
+function synthetic_a1_superrad()
+    fits = A1S3.SuperRadFits(zeros(3, 4), zeros(4, 3), zeros(4, 3))
+    fit_data = A1S3.SuperRadFitData(fits, repeat("a", 64),
+        A1S3._superrad_float_arrays_sha256(fits.amat1, fits.bmat1, fits.cmat1))
+    points = Float64[0.0 0.6; 1.0 0.6; 0.0 0.995; 1.0 0.995]
+    simplices = Int64[0 1 3; 0 3 2]
+    y = [0.0, 1.0, 0.0, 1.0]
+    spins = [0.6, 0.6, 0.995, 0.995]
+    wr = [1.0, 2.0, 1.0, 2.0]
+    wi = [-2.0, -3.0, -2.0, -3.0]
+    order_sha = A1S3._ordered_superrad_grid_sha256(y, spins, wr, wi)
+    grid = A1S3.SuperRadGridData(y, spins, wr, wi, repeat("b", 64),
+        order_sha, (320, 320))
+    wr_tri = A1S3.bind_superrad_triangulation(
+        A1S3.parse_superrad_triangulation(
+            A1S3.encode_superrad_triangulation(:wr, points, simplices);
+            expected_role=:wr), grid)
+    wi_tri = A1S3.bind_superrad_triangulation(
+        A1S3.parse_superrad_triangulation(
+            A1S3.encode_superrad_triangulation(:wi, points, simplices);
+            expected_role=:wi), grid)
+    triangulations = A1S3.SuperRadTriangulationSet(wr_tri, wi_tri;
+        boundary_binding=:shared_hull)
+    return (grid, triangulations, fit_data)
+end
+
 function evidence(compatible::Bool)
     return A1S3.RowEvidence(true, true, true, true, true, 0.5, false, true,
         false, compatible ? (true, true) : (false, false), false, :synthetic)
@@ -122,6 +150,14 @@ end
 
     comparison_field = Nemo.ArbField(128)
     ambiguous_zero = A1S3._parse_canonical_arb("1p-1+/-1p0", comparison_field)
+    ambiguous_fit = [A1H.A1RateComparison("ambiguous-fit", :present,
+        comparison_field(1) + comparison_field(Nemo.QQ(aq(1, 50))) + ambiguous_zero,
+        comparison_field(1), "node")]
+    ambiguous_fit_check = A1H.a1_check_2(ambiguous_fit, nlo;
+        expected_fit_count=1, expected_nlo_count=1)
+    @test ambiguous_fit_check.status == :FAIL
+    @test only(ambiguous_fit_check.details["superrad_fit"]["results"])["status"] ==
+          "AMBIGUOUS"
     @test A1H._endpoint_compatibility(comparison_field(Nemo.QQ(aq(1, 2))),
         comparison_field(Nemo.QQ(aq(3, 4))), comparison_field(1)) == (true, true)
     @test A1H._endpoint_compatibility(comparison_field(Nemo.QQ(aq(5, 4))),
@@ -134,22 +170,30 @@ end
     seams = [A1H.A1SeamComparison("seam-1", :present, aq(1), aq(101, 100), aq(1, 1000))]
     check3 = A1H.a1_check_3(seams; expected_count=1)
     @test check3.status == :PASS
-    @test check3.details["D"] == "1/100"
+    encoded_d = check3.details["D"]
+    @test encoded_d isa String
+    @test occursin("+/-", encoded_d)
+    parsed_d = A1H._parse_c2_scalar(encoded_d)
+    @test parsed_d isa Nemo.ArbFieldElem
+    @test A1S3.canonical_scalar(parsed_d) == encoded_d
     @test A1H.a1_check_3([A1H.A1SeamComparison("seam-missing", :reference_limited,
         nothing, nothing, nothing)]).status == :FAIL
-    synthetic_seam = [A1H.A1SeamComparison("synthetic-bound", :present,
-        aq(1), aq(101, 100), aq(1, 1000))]
-    synthetic_seam_check = A1H.a1_check_3(synthetic_seam; expected_count=1)
-    @test A1H._grant1_bound_check(synthetic_seam_check, synthetic_seam,
-                                  aq(2, 100)).status == :PASS
-    @test A1H._grant1_bound_check(synthetic_seam_check, synthetic_seam,
-                                  aq(5, 1000)).status == :FAIL
-    upper_ball = Nemo.ArbField(128)(Nemo.QQ(aq(1, 10)))
-    @test parse(Float64, A1H._upper_float_token(upper_ball)) > 0.1
+    ambiguous_seam = [A1H.A1SeamComparison("ambiguous-seam", :present,
+        comparison_field(1), comparison_field(1) + ambiguous_zero,
+        comparison_field(0))]
+    ambiguous_seam_check = A1H.a1_check_3(ambiguous_seam; expected_count=1)
+    @test ambiguous_seam_check.status == :FAIL
+    @test only(ambiguous_seam_check.details["results"])["status"] == "AMBIGUOUS"
 
     grid_checks = [A1H.A1GridComparison("grid-1", aq(1, 10), aq(96, 100), :present,
         aq(1001, 1000), aq(1), aq(100001, 100000), aq(1))]
     @test A1H.a1_check_4(grid_checks; expected_count=1).status == :PASS
+    ambiguous_grid = [A1H.A1GridComparison("ambiguous-grid", aq(1, 10), aq(4, 5),
+        :present, comparison_field(1) + ambiguous_zero, comparison_field(1),
+        comparison_field(1), comparison_field(1))]
+    ambiguous_grid_check = A1H.a1_check_4(ambiguous_grid; expected_count=1)
+    @test ambiguous_grid_check.status == :FAIL
+    @test only(ambiguous_grid_check.details["results"])["status"] == "AMBIGUOUS"
     high_spin_bad = [A1H.A1GridComparison("blind", aq(85, 1000), aq(9725, 10000),
         :present, aq(1), aq(1), aq(1), aq(1); high_spin_provenance_ok=false)]
     high_spin_diagnostic = A1H.a1_check_4(high_spin_bad; expected_count=1)
@@ -304,6 +348,70 @@ end
     @test verdict.details["owner_disposition"] == "PENDING"
 end
 
+@testset "CYAX-0252 Grant 2 verifies the Grant 1 build record" begin
+    table = synthetic_full_a1_table()
+    recipe = A1H._r_table_recipe()
+    identities = Dict{String,String}(key => sha_token('a')
+        for key in A1H.A1_IDENTITY_FIELDS)
+    identities["recipe"] = bytes2hex(SHA.sha256(A1S3._canonical_json_bytes(recipe)))
+    build_record = Dict{String,Any}(
+        "table_canonical_sha256" => table.sha256,
+        "identities" => identities, "recipe" => recipe,
+        "node_list_content_sha256" => table.node_list.content_sha256,
+        "node_list_compressed_sha256" => table.node_list.compressed_sha256,
+        "node_list_canonical_sha256" => table.node_list.canonical_sha256)
+    custody = Dict{String,Any}("identity_sha256s" => identities)
+    options = Dict{String,String}("--table-canonical-sha256" => table.sha256)
+    @test A1H._verify_grant1_build_record(build_record, custody, options, table)
+    changed_build = copy(build_record)
+    changed_build["node_list_content_sha256"] = sha_token('f')
+    @test_throws A1H.A1Error A1H._verify_grant1_build_record(
+        changed_build, custody, options, table)
+
+    runtime_nodes = A1S3.synthetic_node_list(
+        [A1S3.TensorNode("runtime-node", aq(1, 3), aq(3, 5))])
+    runtime_inputs = (node_list=runtime_nodes,
+        fit_identity=(source_sha256=sha_token('b'),),
+        grid_identity=(source_sha256=sha_token('c'),),
+        geometry=Dict("wr" => Dict("plain_sha256" => sha_token('d')),
+                      "wi" => Dict("plain_sha256" => sha_token('e'))))
+    source_identity = (file_sha256s=Dict(path => sha_token('f')
+        for path in A1H.A1_BOUND_FILES),)
+    identity_values = A1H._a1_identity_values(
+        (node_list=(content_sha256=sha_token('0'),),), runtime_inputs, source_identity)
+    @test identity_values["node_list"] == runtime_nodes.content_sha256
+    @test identity_values["node_list"] != table.node_list.content_sha256
+end
+
+@testset "CYAX-0252 A1 ordered first-failure closure" begin
+    mktempdir(CYAX252_A1_TMPDIR) do root
+        recorder = A1H.begin_phase_log(joinpath(root, "grant2"), "grant2",
+                                       "synthetic-closure")
+        for phase in ("launcher_start", "runtime_load", "pre_entry_checks",
+                      "input_and_geometry_verification",
+                      "frozen_table_digest_verification")
+            A1H.with_phase!(() -> nothing, recorder, phase)
+        end
+        checks = A1H.A1CheckResult[]
+        closed = Ref{Union{Nothing,String}}(nothing)
+        calls = Ref(0)
+        first = A1H._evaluate_ordered_check!(checks, recorder, root, "A1-1", closed,
+            () -> A1H._check_result("A1-1", :PASS))
+        failing = A1H._evaluate_ordered_check!(checks, recorder, root, "A1-3", closed,
+            () -> A1H._check_result("A1-3", :FAIL; diagnosis="synthetic failure"))
+        later_ids = ("A1-2", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8")
+        later = [A1H._evaluate_ordered_check!(checks, recorder, root, id, closed,
+            () -> (calls[] += 1; A1H._check_result(id, :PASS))) for id in later_ids]
+        @test first.status == :PASS
+        @test failing.status == :FAIL
+        @test getfield.(later, :status) == fill(:NOT_RUN, length(later_ids))
+        @test calls[] == 0
+        @test all(check.details["reason"] == closed[] for check in later)
+        coverage = A1H._not_run_check("NB-4"; reason=closed[])
+        @test A1H.joint_verdict(checks, coverage, Any[]).status == :FAIL
+    end
+end
+
 @testset "CYAX-0252 A1 synthetic fixture qualification and projection" begin
     table = synthetic_full_a1_table()
     heldouts = [(id="heldout-$index", alpha=alpha, spin=spin)
@@ -326,6 +434,48 @@ end
     @test calls[] == 400
     @test all(result.status == :QUALIFIED && length(result.jobs) == 4 &&
               length(result.pairs) == 4 for result in values(fixtures))
+    @test A1H._verify_fixture_coverage(table, runtime_inputs, fixtures)
+    mismatched_fixtures = copy(fixtures)
+    fixture_key = first(keys(mismatched_fixtures))
+    fixture = mismatched_fixtures[fixture_key]
+    mismatched_fixtures[fixture_key] = A1S3.NodeBuildResult(
+        A1S3.TensorNode("wrong-fixture-id", fixture.node.alpha, fixture.node.spin),
+        fixture.mass_msun, fixture.mu_eV, fixture.threshold_eV, fixture.status,
+        fixture.jobs, fixture.pairs, fixture.r_value, fixture.margin, fixture.failure)
+    @test_throws A1H.A1Error A1H._verify_fixture_coverage(
+        table, runtime_inputs, mismatched_fixtures)
+    fixture_records = A1H._fixture_qualification_records(fixtures)
+    @test length(fixture_records) == 100
+    @test all(length(record["jobs"]) == 4 && length(record["pairs"]) == 4 &&
+              record["qualified_component"]["bits"] == 402 &&
+              record["qualified_component"]["depth"] == 16000
+              for record in fixture_records)
+    roundtripped_fixture = A1H._fixture_from_record(first(fixture_records))
+    @test length(roundtripped_fixture.jobs) == 4
+    @test length(roundtripped_fixture.pairs) == 4
+    @test A1S3.canonical_scalar(roundtripped_fixture.jobs[4].w_eV) ==
+          A1S3.canonical_scalar(
+              fixtures[(roundtripped_fixture.node.alpha,
+                        roundtripped_fixture.node.spin)].jobs[4].w_eV)
+
+    mktempdir(CYAX252_A1_TMPDIR) do root
+        qualification = Dict("schema" => "cyax-0252-a1-grant1-qualification-v2",
+            "work_id" => A1H.WORK_ID, "run_id" => "synthetic-grant1",
+            "fixtures" => fixture_records)
+        qualification_sha = A1H.write_record!(root,
+            "records/grant1-qualification.json", qualification)
+        custody = Dict{String,Any}("run_id" => "synthetic-grant1",
+            "qualification_record_reference" => "records/grant1-qualification.json",
+            "qualification_record_sha256" => qualification_sha)
+        context = (custody,
+            options=Dict("--grant1-custody" => joinpath(root, "records",
+                                                         "grant1-custody.json")))
+        verified = A1H._load_grant1_qualification(context)
+        @test length(verified.fixtures) == 100
+        @test all(length(row.jobs) == 4 && length(row.pairs) == 4
+                  for row in values(verified.fixtures))
+        @test Set(keys(verified.record)) == Set(("schema", "work_id", "run_id", "fixtures"))
+    end
 
     cache = Dict{Tuple{Int,Int},A1S3.RTable}()
     projection = A1H._interpolation_projection(table, aq(55, 1000), aq(63, 100), cache)
@@ -337,6 +487,101 @@ end
             (status=:FINITE, w_eV=aq(2), detail=:synthetic_grid))
     @test length(seams) == 39
     @test all(row.status == :present && row.w_superrad == aq(2) for row in seams)
+end
+
+@testset "CYAX-0252 A1 production dispatch in checks and population" begin
+    table = synthetic_full_a1_table()
+    grid, triangulations, fits = synthetic_a1_superrad()
+    comparison_field = Nemo.ArbField(402)
+    seam_discrepancy = comparison_field(Nemo.QQ(aq(1, 100)))
+    empty_w_index = A1S3.FrozenWBindingIndex(
+        Dict{Tuple{A1BR,Int},A1S3.WBinding}(),
+        A1S3.FROZEN_W_IDENTITIES.run_record_content_sha256,
+        A1S3.FROZEN_W_IDENTITIES.results_content_sha256,
+        A1S3.FROZEN_W_IDENTITIES.run_record_compressed_sha256,
+        A1S3.FROZEN_W_IDENTITIES.results_compressed_sha256, 0)
+    runtime = (grid=grid, triangulations=triangulations, fits=fits,
+               w_index=empty_w_index)
+    w_lookup = A1S3.production_w_lookup(empty_w_index)
+    grid_input = A1H._point_rate_input(aq(1, 10), aq(4, 5),
+                                       A1S3.PREREGISTERED_NODE_MASS_MSUN)
+    dispatched = @which A1S3.production_rate(grid_input, table, grid,
+        triangulations, fits; w_lookup, seam_discrepancy)
+    @test dispatched.module == A1S3
+    @test dispatched.sig.parameters[end - 2] == typeof(grid)
+    @test dispatched.sig.parameters[end - 1] == typeof(triangulations)
+    @test dispatched.sig.parameters[end] == typeof(fits)
+    grid_rate = A1H._production_result(grid_input, table, runtime,
+        seam_discrepancy, w_lookup)
+    @test grid_rate.status == :finite
+    @test grid_rate.source == :superrad_grid
+
+    low_input = A1H._point_rate_input(aq(1, 100), aq(4, 5),
+                                      A1S3.PREREGISTERED_NODE_MASS_MSUN)
+    identities = A1S3.FROZEN_W_IDENTITIES
+    low_w_lookup = (key, row_id) -> A1S3.WBinding(:COMPLETE, key, row_id,
+        low_input.mu_origins, comparison_field(0), 402,
+        identities.run_record_content_sha256, identities.run_record_compressed_sha256,
+        identities.results_content_sha256, identities.results_compressed_sha256)
+    low_rate = A1H._production_result(low_input, table, runtime,
+        seam_discrepancy, low_w_lookup)
+    expected_real = comparison_field(A1S3.fit_real(Float64(low_input.alpha),
+        Float64(low_input.spin), fits.fits)) * low_input.mu_eV /
+        comparison_field(Nemo.QQ(low_input.alpha))
+    @test low_rate.status == :finite
+    @test low_rate.source == :low_table
+    @test Nemo.contains_zero(low_rate.omega_r_eV - expected_real)
+
+    replay_mu = aq(27, 10^14)
+    replay_point = A1H.WP.MuPoint(replay_mu^25, replay_mu, ["synthetic-replay"])
+    replay_key = A1S3.MuKey(replay_mu^25, ["synthetic-replay"], 1)
+    mu_keys = A1S3.FrozenMuKeyList([replay_key], sha_token('c'), "synthetic")
+    node_runtime = merge(runtime, (w_index=empty_w_index,
+        rows=A1S3.WP.SampleRow[], mu_points=[replay_point], mu_keys=mu_keys))
+    node_state = A1H._a1_fit_and_nodes((table=table, options=Dict()),
+        node_runtime, seam_discrepancy; census_rows=A1S3.WP.SampleRow[])
+    @test length(node_state.fit_comparisons) == 77
+    @test any(item -> item.status == :present, node_state.fit_comparisons)
+
+    heldouts = [(id="dispatch-heldout-$index", alpha=alpha, spin=spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                            for spin in A1H.A1_MIDPOINT_SPINS])]
+    fixture_calls = Ref(0)
+    fixture_runner = (input, job) -> begin
+        fixture_calls[] += 1
+        synthetic_fixture_runner(input, job)
+    end
+    fixtures = A1H._qualify_fixtures(table, (heldouts=heldouts,);
+        job_runner=fixture_runner, mass=aq(1))
+    @test fixture_calls[] == 400
+    comparison_runtime = merge(runtime, (heldouts=heldouts,))
+    comparison_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+    seams = A1H._seam_comparisons(table, comparison_runtime, fixtures;
+        projection_cache=comparison_cache,
+        grid_reference=(alpha, spin, r_g, inputs) ->
+            (status=:FINITE, w_eV=comparison_field(1), detail=:synthetic_grid))
+    grid_rows, _ = A1H._grid_comparisons(table, comparison_runtime,
+        seams, fixtures; seam_discrepancy, w_lookup, projection_cache=comparison_cache)
+    @test length(grid_rows) == 43
+    @test any(row -> row.status == :present, grid_rows)
+
+    sample_rows = A1S3.WP.SampleRow[A1S3.WP.SampleRow(1, aq(1), aq(3, 5))]
+    mu_points = A1S3.WP.build_mu_points(sample_rows)
+    population_keys = A1S3.MuKey[A1S3.MuKey(point.mu25_ev25, point.origins, ordinal)
+        for (ordinal, point) in enumerate(mu_points)]
+    population_mu_keys = A1S3.FrozenMuKeyList(population_keys, sha_token('d'), "synthetic")
+    population_runtime = merge(runtime, (rows=sample_rows, mu_points=mu_points,
+        mu_keys=population_mu_keys, replay_mu=replay_mu,
+        replay_key=A1S3.mu_key_for(population_mu_keys, replay_mu^25),
+        w_index=empty_w_index))
+    population_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+    population = A1H._population_evidence(population_runtime, table,
+        seam_discrepancy; projection_cache=population_cache)
+    @test length(population.tallies) == length(population_runtime.mu_points)
+    @test !isempty(population_cache)
+    @test population.projection_cache_entries == length(population_cache)
+    @test population.check.details["census_root_supplementary_comparison"] == "NONE_BOUND"
 end
 
 @testset "CYAX-0252 A1 archive, phase and table custody helpers" begin
@@ -498,6 +743,30 @@ end
               string("team-evidence/step3/a1/attempts/", A1H.WORK_ID,
                      "-grant-1-synthetic-grant-run.json")
         @test_throws A1H.A1Error A1H._claim_attempt!(claim_context, :grant1)
+
+        preentry_ledger = joinpath(root, "preentry-ledger")
+        preentry_scratch = joinpath(root, "preentry-scratch")
+        geometry_archive = UInt8[0x01, 0x02, 0x03]
+        geometry_plain = UInt8[0x10, 0x20, 0x30]
+        geometry_sha = bytes2hex(SHA.sha256(geometry_archive))
+        geometry_dir = joinpath(preentry_ledger, "geometry")
+        mkpath(geometry_dir)
+        mkpath(preentry_scratch)
+        write(joinpath(geometry_dir, "synthetic.zst"), geometry_archive)
+        geometry_asset = (relative_path="geometry/synthetic.zst",
+            compressed_sha256=geometry_sha, plain_sha256=sha_token('1'))
+        preentry_context = (; ledger_root=preentry_ledger, grant, options)
+        claim_path = joinpath(preentry_ledger, "team-evidence", "step3", "a1",
+            "attempts", string(A1H.WORK_ID, "-grant-1-synthetic-grant-run.json"))
+        claim_calls = Ref(0)
+        @test_throws A1H.A1Error A1H._verify_before_claim(
+            () -> A1H._verify_geometry_asset(:wr, preentry_ledger,
+                preentry_scratch, geometry_asset;
+                decompress=bytes -> (bytes == geometry_archive ? geometry_plain : UInt8[])),
+            verified -> (claim_calls[] += 1; A1H._claim_attempt!(preentry_context, :grant1)))
+        @test claim_calls[] == 0
+        @test !ispath(claim_path)
+
         grant2_record = copy(common)
         grant2_record["grant"] = 2
         grant2_record["scope"] = A1H.GRANT2_SCOPE

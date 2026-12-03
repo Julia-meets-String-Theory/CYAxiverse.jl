@@ -53,7 +53,7 @@ const GRANT1_PHASES = (
 const GRANT2_PHASES = (
     "launcher_start", "runtime_load", "pre_entry_checks",
     "input_and_geometry_verification", "frozen_table_digest_verification",
-    "A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8",
+    "A1-1", "A1-3", "A1-2", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8",
     "NB-4_distinct_coverage_count", "tallies", "verdict_write", "exit")
 const A1_CHECK_IDS = ("A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8")
 const A1_IDENTITY_FIELDS = (
@@ -274,13 +274,16 @@ end
 
 function _relative_difference(left, right)
     (_finite_number(left) && _finite_number(right)) || return nothing
+    if left isa Nemo.ArbFieldElem || right isa Nemo.ArbFieldElem
+        field = left isa Nemo.ArbFieldElem ? parent(left) : parent(right)
+        left_ball, right_ball = S3._arb(field, left), S3._arb(field, right)
+        denominator = S3._max_enclosed(abs(left_ball), abs(right_ball))
+        (Nemo.isfinite(denominator) && !Nemo.is_zero(denominator)) || return nothing
+        return abs(left_ball - right_ball) / denominator
+    end
     denominator = max(abs(left), abs(right))
     (isfinite(denominator) && denominator > 0) || return nothing
     return abs(left - right) / denominator
-end
-
-function _within(value, limit)
-    _finite_number(value) && value >= 0 && value <= limit
 end
 
 function _valid_sha(value)
@@ -604,12 +607,9 @@ function _zstd_decompress(compressed::AbstractVector{UInt8}, scratch_root::Abstr
     end
 end
 
-function verify_geometry_role(role::Symbol, ledger_root::AbstractString,
-                              scratch_root::AbstractString; decompress::Function=
-        bytes -> _zstd_decompress(bytes, scratch_root))
-    hasproperty(GEOMETRY_ASSETS, role) ||
-        throw(A1Error(:INVALID_GEOMETRY_ROLE, "geometry role is not bound"))
-    asset = getproperty(GEOMETRY_ASSETS, role)
+function _verify_geometry_asset(role::Symbol, ledger_root::AbstractString,
+                                scratch_root::AbstractString, asset;
+                                decompress::Function=bytes -> _zstd_decompress(bytes, scratch_root))
     archive_path = _safe_join(ledger_root, asset.relative_path)
     compressed = read(archive_path)
     destination = _safe_join(scratch_root, string("geometry/", role, ".cyaxt"))
@@ -619,6 +619,15 @@ function verify_geometry_role(role::Symbol, ledger_root::AbstractString,
             scratch_reference=string("geometry/", role, ".cyaxt"),
             compressed_sha256=verified.compressed_sha256,
             plain_sha256=verified.plain_sha256, bytes=verified.bytes)
+end
+
+function verify_geometry_role(role::Symbol, ledger_root::AbstractString,
+                              scratch_root::AbstractString; decompress::Function=
+        bytes -> _zstd_decompress(bytes, scratch_root))
+    hasproperty(GEOMETRY_ASSETS, role) ||
+        throw(A1Error(:INVALID_GEOMETRY_ROLE, "geometry role is not bound"))
+    return _verify_geometry_asset(role, ledger_root, scratch_root,
+        getproperty(GEOMETRY_ASSETS, role); decompress)
 end
 
 function _failed_items(tolerance::Function, items)
@@ -633,6 +642,10 @@ function _failed_items(tolerance::Function, items)
         if status != :present || isnothing(result)
             unavailable += 1
             push!(results, (id=id, status="UNAVAILABLE", relative_error=result, diagnosis))
+        elseif isnothing(result.passed)
+            unavailable += 1
+            push!(results, (id=id, status="AMBIGUOUS", relative_error=result.error,
+                            limit=result.limit, diagnosis=result.diagnosis))
         else
             passed = result.passed
             failures += passed ? 0 : 1
@@ -672,12 +685,12 @@ function a1_check_2(fit_comparisons::AbstractVector,
     fit, fit_fail, fit_unavailable = _failed_items(fit_comparisons) do item
         error_value = relative_to_reference(item.production_w, item.reference_w)
         (isnothing(error_value) ? nothing :
-         (passed=_within(error_value, fit_limit), error=error_value, limit=fit_limit))
+         _bound_decision(error_value, fit_limit))
     end
     nlo, nlo_fail, nlo_unavailable = _failed_items(nlo_comparisons) do item
         error_value = relative_to_reference(item.production_w, item.reference_w)
         (isnothing(error_value) ? nothing :
-         (passed=_within(error_value, nlo_limit), error=error_value, limit=nlo_limit))
+         _bound_decision(error_value, nlo_limit))
     end
     fit_count_ok = isnothing(expected_fit_count) || length(fit_comparisons) == expected_fit_count
     nlo_count_ok = isnothing(expected_nlo_count) || length(nlo_comparisons) == expected_nlo_count
@@ -695,7 +708,6 @@ function a1_check_3(seam_comparisons::AbstractVector;
                     b_int=BigInt(1)//BigInt(1000),
                     expected_count::Union{Nothing,Integer}=39)
     results = Any[]
-    discrepancies = Any[]
     failures = 0
     unavailable = 0
     allunique([String(item.id) for item in seam_comparisons]) ||
@@ -703,8 +715,15 @@ function a1_check_3(seam_comparisons::AbstractVector;
     for item in seam_comparisons
         error_value = relative_to_reference(item.w_low_r, item.w_superrad)
         margin = item.kernel_margin
-        if item.status != :present || isnothing(error_value) ||
-           !_finite_number(margin) || margin < 0
+        margin_decision = _a1_nonnegative_decision(margin)
+        if margin_decision === nothing && _finite_number(margin)
+            unavailable += 1
+            push!(results, (id=String(item.id), status="AMBIGUOUS",
+                reference_status=String(item.status), relative_error=error_value,
+                kernel_margin=margin, diagnosis="AMBIGUOUS_KERNEL_MARGIN"))
+            continue
+        elseif item.status != :present || isnothing(error_value) ||
+               !_finite_number(margin) || margin_decision !== true
             unavailable += 1
             push!(results, (id=String(item.id), status="UNAVAILABLE",
                 reference_status=String(item.status), relative_error=error_value,
@@ -712,17 +731,24 @@ function a1_check_3(seam_comparisons::AbstractVector;
             continue
         end
         limit = reference_limit + margin + b_int
-        passed = _within(error_value, limit)
-        failures += passed ? 0 : 1
-        push!(discrepancies, error_value)
-        push!(results, (id=String(item.id), status=passed ? "PASS" : "FAIL",
+        decision = _a1_leq_decision(error_value, limit)
+        if isnothing(decision)
+            unavailable += 1
+            push!(results, (id=String(item.id), status="AMBIGUOUS",
+                reference_status=String(item.status), relative_error=error_value,
+                kernel_margin=margin, limit, diagnosis="AMBIGUOUS_BOUND_COMPARISON"))
+            continue
+        end
+        failures += decision ? 0 : 1
+        push!(results, (id=String(item.id), status=decision ? "PASS" : "FAIL",
             reference_status=String(item.status), relative_error=error_value,
             kernel_margin=margin, limit, diagnosis=String(item.diagnosis)))
     end
     count_ok = isnothing(expected_count) || length(seam_comparisons) == expected_count
     status = !isempty(seam_comparisons) && failures == 0 && unavailable == 0 && count_ok ?
         :PASS : :FAIL
-    discrepancy = status == :PASS ? maximum(discrepancies) : nothing
+    discrepancy = status == :PASS ? _seam_discrepancy(seam_comparisons) : nothing
+    isnothing(discrepancy) && (status = :FAIL)
     return _check_result("A1-3", status; results, failed=failures, unavailable,
         count=length(seam_comparisons), expected_count, count_ok,
         discrepancy_eligible=status == :PASS, D=discrepancy)
@@ -748,7 +774,18 @@ function a1_check_4(grid_comparisons::AbstractVector;
                 diagnosis=String(item.diagnosis)))
             continue
         end
-        passed = _within(w_error, w_limit) && _within(omega_error, omega_limit)
+        w_decision = _a1_leq_decision(w_error, w_limit)
+        omega_decision = _a1_leq_decision(omega_error, omega_limit)
+        if isnothing(w_decision) || isnothing(omega_decision)
+            unavailable += 1
+            push!(results, (id=item.id, status="AMBIGUOUS", w_error, w_limit,
+                omega_error, omega_limit,
+                reference_status=String(item.status),
+                high_spin_provenance_diagnostic=item.high_spin_provenance_ok,
+                diagnosis="AMBIGUOUS_BOUND_COMPARISON"))
+            continue
+        end
+        passed = w_decision && omega_decision
         failed += passed ? 0 : 1
         push!(results, (id=item.id, status=passed ? "PASS" : "FAIL",
             w_error, w_limit, omega_error, omega_limit,
@@ -761,6 +798,12 @@ function a1_check_4(grid_comparisons::AbstractVector;
         :PASS : :FAIL
     return _check_result("A1-4", status; results, failed, unavailable,
                          count=length(grid_comparisons), expected_count)
+end
+
+function _bound_decision(value, limit)
+    decision = _a1_leq_decision(value, limit)
+    return (passed=decision, error=value, limit,
+            diagnosis=isnothing(decision) ? "AMBIGUOUS_BOUND_COMPARISON" : "none")
 end
 
 function a1_check_5(; label::AbstractString="RECON_SATURATION_EDGE_SINGLE_SOURCE")
@@ -930,7 +973,8 @@ function a1_check_7(evidence_rows::AbstractVector{<:S3.RowEvidence};
                     overlap_ids=String[],
                     overlap_diagnostic=(status="NOT_EVALUATED",
                         reason="synthetic-only implementation"),
-                    original_status::AbstractString="NOT_SUPPLIED_BY_V4")
+                    original_status::AbstractString="NOT_SUPPLIED_BY_V4",
+                    census_root_supplementary_comparison::AbstractString="NONE_BOUND")
     tally = S3.tally_rows(evidence_rows; multiplicities)
     interval_contains = tally.counts.C <= target <=
                         tally.counts.C + tally.counts.B + tally.counts.U
@@ -941,6 +985,7 @@ function a1_check_7(evidence_rows::AbstractVector{<:S3.RowEvidence};
                upper=tally.upper_compatible_weight,
                unresolved=tally.unresolved_weight),
         target, interval_contains, overlap_ids, overlap_diagnostic, original_status,
+        census_root_supplementary_comparison,
         note="regression check; no census-root nodes are selected")
 end
 
@@ -1702,81 +1747,52 @@ function _load_grant1_qualification(context)
                     "grant-1 qualification digest"),
         "grant-1 qualification record")
     qualification = _record_object(bytes, "grant-1 qualification record")
-    qualification["schema"] == "cyax-0252-a1-grant1-qualification-v1" &&
+    qualification["schema"] == "cyax-0252-a1-grant1-qualification-v2" &&
         qualification["work_id"] == WORK_ID &&
         qualification["run_id"] == custody["run_id"] ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, "grant-1 qualification identity differs"))
-    Set(keys(qualification)) == Set(("schema", "work_id", "run_id", "checks",
-        "fixtures", "coverage_presence", "seam_discrepancy_upper",
-        "seam_discrepancy_eligible")) ||
+    Set(keys(qualification)) == Set(("schema", "work_id", "run_id", "fixtures")) ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, "grant-1 qualification fields differ"))
-    checks = _required_object(qualification["checks"], "grant-1 qualification checks")
-    Set(keys(checks)) == Set(("A1-3", "A1-4", "A1-8")) ||
-        throw(A1Error(:INVALID_CUSTODY_RECORD, "grant-1 qualification check set differs"))
-    decoded_checks = Dict(id => _check_from_record(checks[id], id)
-                          for id in ("A1-3", "A1-4", "A1-8"))
-    seam_check = decoded_checks["A1-3"]
     fixture_records = qualification["fixtures"]
     fixture_records isa AbstractVector && length(fixture_records) == 100 ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, "Grant 1 fixture qualification count differs"))
     fixture_keys = Set{Tuple{BigRational,BigRational}}()
+    fixtures = Dict{Tuple{BigRational,BigRational},S3.NodeBuildResult}()
     for item in fixture_records
-        fixture = _required_object(item, "Grant 1 fixture qualification")
-        Set(keys(fixture)) == Set(("id", "alpha", "spin", "status", "failure",
-                                   "jobs", "pairs", "margin")) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture qualification fields differ"))
-        alpha, spin = exact_rational(fixture["alpha"]), exact_rational(fixture["spin"])
-        fixture["id"] == _coordinate_id((alpha, spin)) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture coordinate identity differs"))
+        fixture = _fixture_from_record(item)
+        alpha, spin = fixture.node.alpha, fixture.node.spin
         (alpha, spin) in fixture_keys &&
             throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture coordinate is duplicated"))
         push!(fixture_keys, (alpha, spin))
-        fixture["status"] in ("QUALIFIED", "REFERENCE_LIMITED") ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture status is invalid"))
-        fixture["jobs"] isa AbstractVector && length(fixture["jobs"]) == 4 &&
-            fixture["pairs"] isa AbstractVector && length(fixture["pairs"]) == 4 ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture does not retain four jobs and pairs"))
+        fixtures[(alpha, spin)] = fixture
     end
-    coverage_presence = qualification["coverage_presence"]
-    coverage_presence isa AbstractVector && length(coverage_presence) == 177 ||
-        throw(A1Error(:INVALID_CUSTODY_RECORD, "Grant 1 coverage coordinate count differs"))
-    coverage_keys = Set{Tuple{BigRational,BigRational}}()
-    for item in coverage_presence
-        coverage = _required_object(item, "Grant 1 coverage presence")
-        Set(keys(coverage)) == Set(("id", "alpha", "spin", "presence")) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "coverage presence fields differ"))
-        key = (exact_rational(coverage["alpha"]), exact_rational(coverage["spin"]))
-        coverage["id"] == _coordinate_id(key) && !(key in coverage_keys) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "coverage coordinate identity differs"))
-        coverage["presence"] in ("present", "reference_limited", "absent") ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "coverage presence status is invalid"))
-        push!(coverage_keys, key)
-    end
-    seam_upper = get(qualification, "seam_discrepancy_upper", nothing)
-    eligibility_value = get(qualification, "seam_discrepancy_eligible", nothing)
-    eligibility_value isa Bool ||
-        throw(A1Error(:INVALID_CUSTODY_RECORD, "seam-bound eligibility must be a Boolean"))
-    eligible = eligibility_value
-    if eligible
-        seam_check.status == :PASS ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "eligible seam bound lacks a passing A1-3 check"))
-        seam_upper isa AbstractString ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "qualified seam discrepancy is missing"))
-        value = tryparse(Float64, String(seam_upper))
-        (!isnothing(value) && isfinite(value) && value >= 0) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "qualified seam discrepancy is invalid"))
-        repr(value) == seam_upper ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "qualified seam discrepancy token is not canonical"))
-        return (record=qualification, sha256=custody["qualification_record_sha256"],
-                seam_discrepancy=value, eligible=true, checks=decoded_checks,
-                fixtures=fixture_records, coverage_presence)
-    end
-    seam_check.status != :PASS && isnothing(seam_upper) ||
-        throw(A1Error(:INVALID_CUSTODY_RECORD, "unqualified seam record has an inconsistent bound"))
-    return (record=qualification, sha256=custody["qualification_record_sha256"],
-            seam_discrepancy=nothing, eligible=false, checks=decoded_checks,
-            fixtures=fixture_records, coverage_presence)
+    return (record=qualification, sha256=custody["qualification_record_sha256"], fixtures)
 end
+
+function _verify_grant1_build_record(build_record::AbstractDict,
+                                    custody::AbstractDict,
+                                    options::AbstractDict, table::S3.RTable)
+    build_record["table_canonical_sha256"] == options["--table-canonical-sha256"] &&
+        build_record["identities"] == custody["identity_sha256s"] ||
+        throw(A1Error(:TABLE_DIGEST_MISMATCH, "grant-1 build record does not bind the table"))
+    build_record["node_list_content_sha256"] == table.node_list.content_sha256 &&
+        build_record["node_list_compressed_sha256"] == table.node_list.compressed_sha256 &&
+        build_record["node_list_canonical_sha256"] == table.node_list.canonical_sha256 ||
+        throw(A1Error(:NODE_LIST_IDENTITY_MISMATCH,
+                      "Grant 1 build record does not bind the table node list"))
+    identities = _required_object(build_record["identities"], "grant-1 identities")
+    Set(keys(identities)) == Set(A1_IDENTITY_FIELDS) &&
+        all(_valid_sha(value) for value in values(identities)) ||
+        throw(A1Error(:INVALID_CUSTODY_RECORD, "Grant 1 identity fields or digests differ"))
+    expected_recipe = _r_table_recipe()
+    build_record["recipe"] == expected_recipe &&
+        identities["recipe"] == _sha256_bytes(S3._canonical_json_bytes(expected_recipe)) ||
+        throw(A1Error(:RECIPE_IDENTITY_MISMATCH,
+                      "Grant 1 build recipe differs from the frozen recipe"))
+    return true
+end
+
+_verify_before_claim(verify::Function, claim::Function) = claim(verify())
 
 function _verify_cli_files(options::AbstractDict, grant::Symbol, entrypoint_file;
                            allow_bootstrap_output::Bool=false)
@@ -1863,23 +1879,7 @@ function _verify_cli_files(options::AbstractDict, grant::Symbol, entrypoint_file
             options["--table-object-sha256"], "grant-1 table object")
         table = load_verified_table(table_bytes, options["--table-object-sha256"],
                                     options["--table-canonical-sha256"])
-        build_record["table_canonical_sha256"] == options["--table-canonical-sha256"] &&
-            build_record["identities"] == custody["identity_sha256s"] ||
-            throw(A1Error(:TABLE_DIGEST_MISMATCH, "grant-1 build record does not bind the table"))
-        build_record["node_list_content_sha256"] == table.node_list.content_sha256 &&
-            build_record["node_list_compressed_sha256"] == table.node_list.compressed_sha256 &&
-            build_record["node_list_canonical_sha256"] == table.node_list.canonical_sha256 ||
-            throw(A1Error(:NODE_LIST_IDENTITY_MISMATCH,
-                          "Grant 1 build record does not bind the table node list"))
-        identities = _required_object(build_record["identities"], "grant-1 identities")
-        Set(keys(identities)) == Set(A1_IDENTITY_FIELDS) &&
-            all(_valid_sha(value) for value in values(identities)) ||
-            throw(A1Error(:INVALID_CUSTODY_RECORD, "Grant 1 identity fields or digests differ"))
-        expected_recipe = _r_table_recipe()
-        build_record["recipe"] == expected_recipe &&
-            identities["recipe"] == _sha256_bytes(S3._canonical_json_bytes(expected_recipe)) ||
-            throw(A1Error(:RECIPE_IDENTITY_MISMATCH,
-                          "Grant 1 build recipe differs from the frozen recipe"))
+        _verify_grant1_build_record(build_record, custody, options, table)
     end
     base = (grant=grant_record, source=source_identity, code_identity,
             manifest=manifest,
@@ -2199,16 +2199,6 @@ end
 
 function _production_result(input, table, runtime_inputs, seam_discrepancy, w_lookup;
                             projection_cache=Dict{Tuple{Int,Int},S3.RTable}())
-    r_g = input.alpha / input.mu_eV
-    fits = runtime_inputs.fits
-    grid = runtime_inputs.grid
-    triangulations = runtime_inputs.triangulations
-    superrad_grid = value -> S3.superrad_grid_point(value.alpha, value.spin,
-        r_g, grid, triangulations)
-    low_real = value -> begin
-        real_dimensionless = S3.fit_real(Float64(value.alpha), Float64(value.spin), fits)
-        real_dimensionless / Float64(r_g)
-    end
     table_view = if input.alpha25 < S3.GRID_SWITCH^25
         projected_alpha = input.alpha25 < BigRational(S3.ALPHA_LOW)^25 ?
             S3.ALPHA_LOW : input.alpha
@@ -2222,7 +2212,8 @@ function _production_result(input, table, runtime_inputs, seam_discrepancy, w_lo
     else
         table
     end
-    return S3.production_rate(input, table_view; superrad_grid, low_real_frequency=low_real,
+    return S3.production_rate(input, table_view, runtime_inputs.grid,
+        runtime_inputs.triangulations, runtime_inputs.fits;
         w_lookup, seam_discrepancy)
 end
 
@@ -2308,9 +2299,11 @@ function _grid_comparisons(table, runtime_inputs, seams, fixtures;
     membership = frozen_a1_memberships(table.node_list.nodes, runtime_inputs.heldouts;
         presence_by_coordinate=Dict((node.alpha, node.spin) => :present
             for node in table.node_list.nodes))
-    seam_check = a1_check_3(seams)
-    discrepancy = isnothing(seam_discrepancy) && seam_check.status == :PASS ?
-        _seam_discrepancy(seams) : seam_discrepancy
+    discrepancy = seam_discrepancy
+    if isnothing(discrepancy)
+        seam_check = a1_check_3(seams)
+        seam_check.status == :PASS && (discrepancy = _seam_discrepancy(seams))
+    end
     coordinates = membership.a1_4_grid
     results = A1GridComparison[]
     mass = S3.PREREGISTERED_NODE_MASS_MSUN
@@ -2420,14 +2413,15 @@ function _table_low_rate(table, alpha, spin, mass::Rational;
     return carrier * interpolation.r
 end
 
-function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy)
+function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
+                           projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
+                           census_rows=nothing)
     table = context.table
     options = context.options
     w_lookup = S3.production_w_lookup(runtime_inputs.w_index)
     fit_comparisons = A1RateComparison[]
     nlo_comparisons = A1RateComparison[]
     residuals = A1NodeResidual[]
-    projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
     low_side_cache = Dict{Tuple{Int,Int},S3.RTable}()
     mass = S3.PREREGISTERED_NODE_MASS_MSUN
 
@@ -2495,7 +2489,8 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy)
     replay_mu = BigInt(27)//BigInt(10)^14
     replay_point = only(filter(point -> point.mu_ev == replay_mu, runtime_inputs.mu_points))
     replay_key = S3.mu_key_for(runtime_inputs.mu_keys, replay_mu^25)
-    for row in _unique_census_rows(runtime_inputs.rows)
+    rows = isnothing(census_rows) ? _unique_census_rows(runtime_inputs.rows) : census_rows
+    for row in rows
         input = _point_rate_input(replay_mu, row.spin, row.mass_msun;
             mu_key=replay_key, mu_point=replay_point, row_id=row.row_id)
         result = _production_result(input, table, runtime_inputs,
@@ -2532,30 +2527,6 @@ function _arb_gt(left, right)
     end
     (left isa Real && right isa Real && isfinite(left) && isfinite(right)) || return nothing
     return left > right
-end
-
-function _proved_leq(left, right)
-    (left isa Nemo.ArbFieldElem || right isa Nemo.ArbFieldElem) && begin
-        field = left isa Nemo.ArbFieldElem ? parent(left) : parent(right)
-        left_ball = S3._arb(field, left)
-        right_ball = S3._arb(field, right)
-        difference = left_ball - right_ball
-        return Nemo.is_negative(difference) || Nemo.is_zero(difference)
-    end
-    (left isa Real && right isa Real && isfinite(left) && isfinite(right)) || return false
-    return left <= right
-end
-
-function _grant1_bound_check(check::A1CheckResult, seams, recorded_upper)
-    discrepancy = _seam_discrepancy(seams)
-    details = copy(check.details)
-    details["grant1_discrepancy_upper"] = isnothing(recorded_upper) ? nothing : repr(recorded_upper)
-    details["observed_discrepancy_upper"] = isnothing(discrepancy) ? nothing :
-        _upper_float_token(discrepancy)
-    passed = check.status == :PASS && !isnothing(recorded_upper) &&
-        !isnothing(discrepancy) && _proved_leq(discrepancy, recorded_upper)
-    details["grant1_bound_verified"] = passed
-    return A1CheckResult(check.id, passed ? :PASS : :FAIL, details)
 end
 
 function _rate_row_evidence(row, input, rate)
@@ -2614,7 +2585,8 @@ function _replay_node_overlap_ids(rows, nodes, replay_mu)
     return unique!(overlap_ids)
 end
 
-function _population_evidence(runtime_inputs, table, seam_discrepancy)
+function _population_evidence(runtime_inputs, table, seam_discrepancy;
+                              projection_cache=Dict{Tuple{Int,Int},S3.RTable}())
     evidence_by_mu = Vector{Vector{S3.RowEvidence}}(undef, length(runtime_inputs.mu_points))
     tallies = Any[]
     replay_evidence = nothing
@@ -2642,7 +2614,8 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy)
                 continue
             end
             rate = try
-                _production_result(input, table, runtime_inputs, seam_discrepancy, w_lookup)
+                _production_result(input, table, runtime_inputs, seam_discrepancy,
+                                   w_lookup; projection_cache)
             catch err
                 err isa S3.Step3Error || err isa A1Error || rethrow()
                 row_evidence[row_index] = _unavailable_evidence(row, :rate_unavailable)
@@ -2663,7 +2636,8 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy)
     replay_check = a1_check_7(replay_evidence; multiplicities=ones(Int, length(replay_evidence)),
         expected_count=1838, target=47,
         overlap_ids, overlap_diagnostic, original_status="NOT_SUPPLIED_BY_V4")
-    return (check=replay_check, evidence_by_mu, tallies)
+    return (check=replay_check, evidence_by_mu, tallies,
+            projection_cache_entries=length(projection_cache))
 end
 
 function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldouts)
@@ -2705,34 +2679,168 @@ function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldout
         expected_distinct=177, expected_membership_counts=expected))
 end
 
-function _coverage_from_qualification(table, runtime_inputs, qualification)
-    presence = Dict{Tuple{BigRational,BigRational},Symbol}()
-    for item in qualification.coverage_presence
-        key = (exact_rational(item["alpha"]), exact_rational(item["spin"]))
-        presence[key] = Symbol(item["presence"])
-    end
-    frozen = frozen_a1_memberships(table.node_list.nodes, runtime_inputs.heldouts;
-                                   presence_by_coordinate=presence)
-    expected = Dict("node" => 77, "A1-3-seam" => 21, "PR-1-seam" => 18,
-        "A1-4-grid" => 43, "A1-4-higher-alpha" => 21, "blind" => 1,
-        "A1-8-heldout" => 60)
-    return (memberships=frozen, check=nb4_coverage(frozen.coverage;
-        expected_distinct=177, expected_membership_counts=expected))
-end
-
 _not_run_check(id::AbstractString; reason="A1-1 did not pass") =
     _check_result(id, :NOT_RUN; reason)
 
-function _fixture_qualification_records(fixtures)
-    return [Dict{String,Any}(
-        "id" => _coordinate_id(key),
-        "alpha" => key[1], "spin" => key[2],
+_fixture_scalar(value) = S3.canonical_scalar(value)
+
+function _fixture_job_record(observation, ordinal::Integer)
+    job = S3.KERNEL_JOBS[ordinal]
+    return Dict{String,Any}(
+        "ordinal" => Int(ordinal), "bits" => job.bits, "depth" => job.depth,
+        "status" => String(observation.status),
+        "omega_r_eV" => _fixture_scalar(observation.omega_r_eV),
+        "w_eV" => _fixture_scalar(observation.w_eV),
+        "diagnostics" => S3._canonical_diagnostics(observation.diagnostics))
+end
+
+function _fixture_pair_record(pair::S3.PairCheck)
+    fields = ("left_omega_r_eV", "right_omega_r_eV", "left_w_eV", "right_w_eV",
+        "real_numerator_eV", "real_denominator_eV", "relative_real",
+        "w_numerator_eV", "w_denominator_eV", "relative_w",
+        "scaled_numerator_eV", "scaled_denominator_eV", "threshold_scaled",
+        "real_limit", "w_relative_limit", "threshold_scaled_limit", "accepted_clause")
+    record = Dict{String,Any}(
+        "left_job" => pair.left_job, "right_job" => pair.right_job,
+        "kind" => String(pair.kind), "status" => String(pair.status),
+        "detail" => String(pair.detail))
+    for field in fields
+        record[field] = _fixture_scalar(getproperty(pair, Symbol(field)))
+    end
+    return record
+end
+
+function _fixture_qualification_record(key, row::S3.NodeBuildResult)
+    (row.node.alpha, row.node.spin) == key && !isempty(row.node.id) ||
+        throw(A1Error(:INVALID_FIXTURE_EVIDENCE,
+                      "fixture row coordinates or ID are invalid"))
+    length(row.jobs) == length(S3.KERNEL_JOBS) && length(row.pairs) == 4 ||
+        throw(A1Error(:INVALID_FIXTURE_EVIDENCE, "fixture must retain all four kernel jobs"))
+    jobs = [_fixture_job_record(job, ordinal) for (ordinal, job) in enumerate(row.jobs)]
+    qualified_component = if row.status == :QUALIFIED
+        Dict{String,Any}(jobs[end])
+    else
+        nothing
+    end
+    return Dict{String,Any}(
+        "id" => row.node.id, "alpha" => key[1], "spin" => key[2],
+        "mass_msun" => _fixture_scalar(row.mass_msun),
+        "mu_eV" => _fixture_scalar(row.mu_eV),
+        "threshold_eV" => _fixture_scalar(row.threshold_eV),
         "status" => String(row.status),
-        "failure" => row.failure,
-        "jobs" => String.(getfield.(row.jobs, :status)),
-        "pairs" => String.(getfield.(row.pairs, :status)),
-        "margin" => row.margin)
-        for (key, row) in sort!(collect(fixtures); by=first)]
+        "failure" => _fixture_scalar(row.failure),
+        "r_value" => _fixture_scalar(row.r_value),
+        "margin" => _fixture_scalar(row.margin),
+        "jobs" => jobs,
+        "pairs" => [_fixture_pair_record(pair) for pair in row.pairs],
+        "qualified_component" => qualified_component)
+end
+
+function _fixture_from_record(value)
+    record = _required_object(value, "Grant 1 fixture qualification")
+    job_fields = Set(("ordinal", "bits", "depth", "status", "omega_r_eV", "w_eV",
+                      "diagnostics"))
+    pair_fields = Set(("left_job", "right_job", "kind", "status", "detail",
+        "left_omega_r_eV", "right_omega_r_eV", "left_w_eV", "right_w_eV",
+        "real_numerator_eV", "real_denominator_eV", "relative_real",
+        "w_numerator_eV", "w_denominator_eV", "relative_w",
+        "scaled_numerator_eV", "scaled_denominator_eV", "threshold_scaled",
+        "real_limit", "w_relative_limit", "threshold_scaled_limit", "accepted_clause"))
+    Set(keys(record)) == Set(("id", "alpha", "spin", "mass_msun", "mu_eV",
+        "threshold_eV", "status", "failure", "r_value", "margin", "jobs",
+        "pairs", "qualified_component")) ||
+        throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture qualification fields differ"))
+    alpha, spin = exact_rational(record["alpha"]), exact_rational(record["spin"])
+    node = S3.TensorNode(_required_string(record, "id"), alpha, spin)
+    record["status"] in ("QUALIFIED", "REFERENCE_LIMITED") ||
+        throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture status is invalid"))
+    job_records, pair_records = record["jobs"], record["pairs"]
+    job_records isa AbstractVector && length(job_records) == length(S3.KERNEL_JOBS) &&
+        pair_records isa AbstractVector && length(pair_records) == 4 ||
+        throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture job or pair evidence count differs"))
+    jobs = Any[]
+    for (ordinal, item) in enumerate(job_records)
+        job = _required_object(item, "fixture kernel job")
+        Set(keys(job)) == job_fields ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture kernel job fields differ"))
+        specification = S3.KERNEL_JOBS[ordinal]
+        _record_integer(job["ordinal"], "fixture job ordinal") == ordinal &&
+            _record_integer(job["bits"], "fixture job bits") == specification.bits &&
+            _record_integer(job["depth"], "fixture job depth") == specification.depth ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture kernel job identity differs"))
+        diagnostics = _required_string(job, "diagnostics", "fixture kernel diagnostics")
+        push!(jobs, S3.KernelObservation(Symbol(_required_string(job, "status")),
+            _parse_c2_scalar(_required_string(job, "omega_r_eV")),
+            _parse_c2_scalar(_required_string(job, "w_eV"));
+            diagnostics=C2Diagnostics(diagnostics)))
+    end
+    pairs = Any[]
+    for item in pair_records
+        pair = _required_object(item, "fixture pair margin")
+        Set(keys(pair)) == pair_fields ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "fixture pair fields differ"))
+        parsed = Dict{String,Any}(String(key) => _parse_c2_scalar(
+            _required_string(pair, String(key), "fixture pair $(key)"))
+            for key in pair_fields if key ∉
+                ("left_job", "right_job", "kind", "status", "detail"))
+        push!(pairs, S3.PairCheck(_record_integer(pair["left_job"], "left job"),
+            _record_integer(pair["right_job"], "right job"), Symbol(pair["kind"]),
+            Symbol(pair["status"]);
+            left_omega_r_eV=parsed["left_omega_r_eV"],
+            right_omega_r_eV=parsed["right_omega_r_eV"],
+            left_w_eV=parsed["left_w_eV"], right_w_eV=parsed["right_w_eV"],
+            real_numerator_eV=parsed["real_numerator_eV"],
+            real_denominator_eV=parsed["real_denominator_eV"],
+            relative_real=parsed["relative_real"],
+            w_numerator_eV=parsed["w_numerator_eV"],
+            w_denominator_eV=parsed["w_denominator_eV"],
+            relative_w=parsed["relative_w"],
+            scaled_numerator_eV=parsed["scaled_numerator_eV"],
+            scaled_denominator_eV=parsed["scaled_denominator_eV"],
+            threshold_scaled=parsed["threshold_scaled"],
+            real_limit=parsed["real_limit"],
+            w_relative_limit=parsed["w_relative_limit"],
+            threshold_scaled_limit=parsed["threshold_scaled_limit"],
+            accepted_clause=parsed["accepted_clause"], detail=Symbol(pair["detail"])))
+    end
+    component = record["qualified_component"]
+    if record["status"] == "QUALIFIED"
+        component = _required_object(component, "qualified 402/16000 component")
+        Set(keys(component)) == job_fields ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "qualified component fields differ"))
+        expected = _fixture_job_record(last(jobs), 4)
+        component == expected ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "qualified component differs from job 4"))
+    else
+        isnothing(component) ||
+            throw(A1Error(:INVALID_CUSTODY_RECORD, "unqualified fixture has a selected component"))
+    end
+    return S3.NodeBuildResult(node,
+        _parse_c2_scalar(_required_string(record, "mass_msun")),
+        _parse_c2_scalar(_required_string(record, "mu_eV")),
+        _parse_c2_scalar(_required_string(record, "threshold_eV")),
+        Symbol(record["status"]), jobs, pairs,
+        _parse_c2_scalar(_required_string(record, "r_value")),
+        _parse_c2_scalar(_required_string(record, "margin")),
+        _parse_c2_scalar(_required_string(record, "failure")))
+end
+
+function _fixture_qualification_records(fixtures)
+    return [_fixture_qualification_record(key, row)
+            for (key, row) in sort!(collect(fixtures); by=first)]
+end
+
+function _verify_fixture_coverage(table, runtime_inputs, fixtures)
+    expected = Dict((point.alpha, point.spin) => String(point.id)
+        for point in _fixture_coordinates(table, runtime_inputs))
+    actual = Set(keys(fixtures))
+    Set(keys(expected)) == actual ||
+        throw(A1Error(:FIXTURE_IDENTITY_MISMATCH,
+                      "Grant 1 fixture coordinates differ from the frozen Grant 2 set"))
+    all(fixtures[key].node.id == expected[key] for key in keys(expected)) ||
+        throw(A1Error(:FIXTURE_IDENTITY_MISMATCH,
+                      "Grant 1 fixture IDs differ from the frozen Grant 2 set"))
+    return true
 end
 
 function _check_record(check::A1CheckResult; started_utc=nothing, finished_utc=nothing)
@@ -2760,12 +2868,25 @@ function _check_from_record(value, expected_id::AbstractString)
 end
 
 function _check_with_phase!(recorder, output_root, id::AbstractString, action::Function)
-    result = with_phase!(recorder, id, action)
+    result = with_phase!(action, recorder, id)
     pair = [event for event in recorder.events if event["phase"] == id]
     starts = [event["timestamp_utc"] for event in pair if event["outcome"] == "STARTED"]
     finishes = [event["timestamp_utc"] for event in pair if event["outcome"] != "STARTED"]
     write_record!(output_root, string("checks/", id, ".json"),
         _check_record(result; started_utc=only(starts), finished_utc=only(finishes)))
+    return result
+end
+
+function _evaluate_ordered_check!(checks::AbstractVector{A1CheckResult}, recorder,
+                                  output_root, id::AbstractString,
+                                  closed_reason::Base.RefValue, action::Function)
+    result = _check_with_phase!(recorder, output_root, id, () ->
+        isnothing(closed_reason[]) ? action() :
+            _not_run_check(id; reason=closed_reason[]))
+    push!(checks, result)
+    if isnothing(closed_reason[]) && result.status == :FAIL
+        closed_reason[] = string(id, " failed; subsequent check computation was closed")
+    end
     return result
 end
 
@@ -2813,29 +2934,11 @@ function _a1_identity_values(table, runtime_inputs, source_identity)
         "kernel_config" => code.kernel_config,
         "builder" => code.builder,
         "recipe" => _sha256_bytes(S3._canonical_json_bytes(recipe)),
-        "node_list" => table.node_list.content_sha256)
+        "node_list" => runtime_inputs.node_list.content_sha256)
 end
 
 function _phase!(recorder::PhaseRecorder, phase::AbstractString, action::Function; kwargs...)
     return with_phase!(action, recorder, phase; kwargs...)
-end
-
-function _upper_float_token(value)
-    if value isa Nemo.ArbFieldElem
-        midpoint = Float64(Nemo.midpoint(value))
-        radius = Float64(Nemo.radius(value))
-        isfinite(midpoint) && isfinite(radius) && radius >= 0 ||
-            throw(A1Error(:INVALID_SEAM_BOUND, "seam bound is not finite"))
-        scale = max(abs(midpoint), abs(radius), 1.0)
-        upper = nextfloat(midpoint + radius + 4eps(scale))
-    elseif value isa Real
-        isfinite(value) && value >= 0 ||
-            throw(A1Error(:INVALID_SEAM_BOUND, "seam bound is not finite and nonnegative"))
-        upper = nextfloat(Float64(value))
-    else
-        throw(A1Error(:INVALID_SEAM_BOUND, "seam bound has an unsupported type"))
-    end
-    return repr(upper)
 end
 
 function _preentry_record(context, grant::Symbol)
@@ -2956,40 +3059,10 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
     qualification_sha = Ref{String}("")
     _phase!(recorder, "fixture_and_seam_qualification", () -> begin
         fixtures = _qualify_fixtures(table, runtime_inputs)
-        projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
-        seams = _seam_comparisons(table, runtime_inputs, fixtures; projection_cache)
-        seam_raw = a1_check_3(seams)
-        discrepancy = seam_raw.status == :PASS ? _seam_discrepancy(seams) : nothing
-        seam_upper = seam_raw.status == :PASS && !isnothing(discrepancy) ?
-            _upper_float_token(discrepancy) : nothing
-        seam_check = _grant1_bound_check(seam_raw, seams,
-            isnothing(seam_upper) ? nothing : parse(Float64, seam_upper))
-        w_lookup = (mu25, row) -> nothing
-        grid_rows, _ = _grid_comparisons(table, runtime_inputs, seams, fixtures;
-            seam_discrepancy=seam_check.status == :PASS ? discrepancy : nothing,
-            w_lookup, projection_cache)
-        grid_check = a1_check_4(grid_rows)
-        held_rows = _heldout_comparisons(table, runtime_inputs, fixtures;
-                                         projection_cache)
-        held_check = a1_check_8(held_rows;
-            node_coordinates=Set((node.alpha, node.spin) for node in table.node_list.nodes))
-        seam_eligible = seam_check.status == :PASS && !isnothing(discrepancy)
-        coverage = _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, held_rows)
-        coverage_presence = [Dict("id" => item.id, "alpha" => item.alpha,
-            "spin" => item.spin, "presence" => String(item.presence))
-            for item in coverage.memberships.coverage]
-        record = Dict("schema" => "cyax-0252-a1-grant1-qualification-v1",
+        record = Dict("schema" => "cyax-0252-a1-grant1-qualification-v2",
             "work_id" => WORK_ID, "run_id" => context.grant["run_id"],
-            "checks" => Dict("A1-3" => _check_record(seam_check),
-                             "A1-4" => _check_record(grid_check),
-                             "A1-8" => _check_record(held_check)),
-            "fixtures" => _fixture_qualification_records(fixtures),
-            "coverage_presence" => coverage_presence,
-            "seam_discrepancy_upper" => seam_upper,
-            "seam_discrepancy_eligible" => seam_eligible)
-        qualification[] = (record=record, seams=seams, seam_check=seam_check,
-                           grid_check=grid_check, held_check=held_check,
-                           coverage=coverage, fixtures=fixtures)
+            "fixtures" => _fixture_qualification_records(fixtures))
+        qualification[] = (record=record, fixtures=fixtures)
         qualification_sha[] = write_record!(context.output_root,
             "records/grant1-qualification.json", record)
         nothing
@@ -3093,6 +3166,8 @@ function _run_grant2!(context)
                                 context.custody["qualification_record_sha256"]))
             scratch = context.preflight.run_scratch_root
             loaded = _load_runtime_inputs(context, scratch, :grant2)
+            _verify_fixture_coverage(context.table, loaded,
+                                     context.grant1_qualification.fixtures)
             write_record!(context.output_root, "records/grant2-inputs.json",
                           _runtime_inputs_record(loaded, runtime_identity))
             (runtime_identity=runtime_identity, inputs=loaded)
@@ -3121,15 +3196,21 @@ function _run_grant2!(context)
                 "table_canonical_sha256" => canonical_sha,
                 "table_object_sha256" => object_sha,
                 "build_record_sha256" => context.options["--build-record-sha256"],
-                "qualification_record_sha256" => qualification.sha256,
-                "seam_discrepancy_upper" => isnothing(qualification.seam_discrepancy) ?
-                    nothing : repr(qualification.seam_discrepancy),
-                "seam_discrepancy_eligible" => qualification.eligible))
+                "qualification_record_sha256" => qualification.sha256))
             (canonical_sha256=canonical_sha, object_sha256=object_sha)
         end)
 
         checks = A1CheckResult[]
-        check1 = _check_with_phase!(recorder, context.output_root, "A1-1", () -> begin
+        closed_reason = Ref{Union{Nothing,String}}(nothing)
+        projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
+        seam_state = Ref{Any}(nothing)
+        fit_state = Ref{Any}(nothing)
+        grid_state = Ref{Any}(nothing)
+        heldout_state = Ref{Any}(nothing)
+        population_state = Ref{Any}(nothing)
+
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-1",
+            closed_reason, () -> begin
             expected = context.build_record["identities"]
             observed = _a1_identity_values(context.table, runtime_inputs, context.source)
             a1_check_1(expected, observed;
@@ -3137,65 +3218,84 @@ function _run_grant2!(context)
                 recorded_table_sha256=context.build_record["table_canonical_sha256"],
                 consumed_table_sha256=table_identity.canonical_sha256)
         end)
-        push!(checks, check1)
-        later_reason = check1.status == :PASS ? nothing :
-            "A1-1 failed; subsequent check computation was closed"
-        seam_check = context.grant1_qualification.checks["A1-3"]
-        grid_check = context.grant1_qualification.checks["A1-4"]
-        heldout_check = context.grant1_qualification.checks["A1-8"]
 
-        fit_state = Ref{Any}(nothing)
-        check2 = _check_with_phase!(recorder, context.output_root, "A1-2", () -> begin
-            if isnothing(later_reason)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-3",
+            closed_reason, () -> begin
+                seams = _seam_comparisons(context.table, runtime_inputs,
+                    context.grant1_qualification.fixtures; projection_cache)
+                check = a1_check_3(seams)
+                discrepancy = check.status == :PASS ? _seam_discrepancy(seams) : nothing
+                if check.status == :PASS && isnothing(discrepancy)
+                    check = _check_result("A1-3", :FAIL;
+                        reason="D could not be represented as an exact Arb value")
+                end
+                seam_state[] = (seams=seams, check, discrepancy)
+                check
+            end)
+
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-2",
+            closed_reason, () -> begin
+                seam = seam_state[]
+                (isnothing(seam) || isnothing(seam.discrepancy)) &&
+                    throw(A1Error(:SEAM_DISCREPANCY_UNAVAILABLE,
+                        "A1-2 requires the exact Grant 2 A1-3 discrepancy"))
                 fit_state[] = _a1_fit_and_nodes(context, runtime_inputs,
-                    context.grant1_qualification.seam_discrepancy)
+                    seam.discrepancy; projection_cache)
                 fit_state[].check
-            else
-                _not_run_check("A1-2"; reason=later_reason)
-            end
-        end)
-        push!(checks, check2)
+            end)
 
-        check3 = _check_with_phase!(recorder, context.output_root, "A1-3", () ->
-            isnothing(later_reason) ? seam_check : _not_run_check("A1-3"; reason=later_reason))
-        push!(checks, check3)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-4",
+            closed_reason, () -> begin
+                seam = seam_state[]
+                grid_rows, _ = _grid_comparisons(context.table, runtime_inputs,
+                    seam.seams, context.grant1_qualification.fixtures;
+                    seam_discrepancy=seam.discrepancy,
+                    w_lookup=S3.production_w_lookup(runtime_inputs.w_index),
+                    projection_cache)
+                check = a1_check_4(grid_rows)
+                grid_state[] = (rows=grid_rows, check)
+                check
+            end)
 
-        check4 = _check_with_phase!(recorder, context.output_root, "A1-4", () ->
-            isnothing(later_reason) ? grid_check : _not_run_check("A1-4"; reason=later_reason))
-        push!(checks, check4)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-5",
+            closed_reason, () -> a1_check_5())
 
-        check5 = _check_with_phase!(recorder, context.output_root, "A1-5",
-            () -> isnothing(later_reason) ? a1_check_5() :
-                _not_run_check("A1-5"; reason=later_reason))
-        push!(checks, check5)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-6",
+            closed_reason, () -> a1_check_6(fit_state[].residuals))
 
-        check6 = _check_with_phase!(recorder, context.output_root, "A1-6", () ->
-            isnothing(later_reason) ? a1_check_6(fit_state[].residuals) :
-                _not_run_check("A1-6"; reason=later_reason))
-        push!(checks, check6)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-7",
+            closed_reason, () -> begin
+                population_state[] = _population_evidence(runtime_inputs, context.table,
+                    seam_state[].discrepancy; projection_cache)
+                population_state[].check
+            end)
 
-        population_state = Ref{Any}(nothing)
-        check7 = _check_with_phase!(recorder, context.output_root, "A1-7", () -> begin
-            isnothing(later_reason) || return _not_run_check("A1-7"; reason=later_reason)
-            population_state[] = _population_evidence(runtime_inputs, context.table,
-                context.grant1_qualification.seam_discrepancy)
-            population_state[].check
-        end)
-        push!(checks, check7)
-
-        check8 = _check_with_phase!(recorder, context.output_root, "A1-8", () ->
-            isnothing(later_reason) ? heldout_check : _not_run_check("A1-8"; reason=later_reason))
-        push!(checks, check8)
+        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-8",
+            closed_reason, () -> begin
+                held_rows = _heldout_comparisons(context.table, runtime_inputs,
+                    context.grant1_qualification.fixtures; projection_cache)
+                check = a1_check_8(held_rows;
+                    node_coordinates=Set((node.alpha, node.spin)
+                                         for node in context.table.node_list.nodes))
+                heldout_state[] = (rows=held_rows, check)
+                check
+            end)
 
         coverage = _check_with_phase!(recorder, context.output_root,
-            "NB-4_distinct_coverage_count", () -> isnothing(later_reason) ?
-                _coverage_from_qualification(context.table, runtime_inputs,
-                    context.grant1_qualification).check :
-                _not_run_check("NB-4"; reason=later_reason))
+            "NB-4_distinct_coverage_count", () -> if isnothing(closed_reason[])
+                (isnothing(seam_state[]) || isnothing(grid_state[]) ||
+                    isnothing(heldout_state[])) &&
+                    throw(A1Error(:COVERAGE_EVIDENCE_UNAVAILABLE,
+                        "Grant 2 comparison evidence is incomplete"))
+                _coverage_from_outputs(context.table, runtime_inputs,
+                    seam_state[].seams, grid_state[].rows, heldout_state[].rows).check
+            else
+                _not_run_check("NB-4"; reason=closed_reason[])
+            end)
 
         _phase!(recorder, "tallies", () -> begin
-            tallies = isnothing(later_reason) ? population_state[].tallies : Any[]
-            if isnothing(later_reason)
+            tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
+            if !isnothing(population_state[])
                 length(tallies) == length(runtime_inputs.mu_points) == 111 ||
                     throw(A1Error(:TALLY_COUNT_MISMATCH, "population tally count differs from 111"))
             end
@@ -3204,13 +3304,13 @@ function _run_grant2!(context)
             write_record!(context.output_root, "records/per-mu-tallies.json", Dict(
                 "schema" => "cyax-0252-a1-per-mu-tallies-v1", "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
-                "status" => isnothing(later_reason) ? "COMPLETE" : "NOT_RUN",
+                "status" => isnothing(population_state[]) ? "NOT_RUN" : "COMPLETE",
                 "tallies" => records))
             nothing
         end)
 
         verdict = _phase!(recorder, "verdict_write", () -> begin
-            tallies = isnothing(later_reason) ? population_state[].tallies : Any[]
+            tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
             result = joint_verdict(checks, coverage, tallies)
             write_record!(context.output_root, "records/grant2-verdict.json", Dict(
                 "schema" => "cyax-0252-a1-joint-verdict-v1", "work_id" => WORK_ID,
@@ -3255,13 +3355,19 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
     output_root = normpath(joinpath(dirname(recorder.event_path), ".."))
     context = try
         with_phase!(recorder, "pre_entry_checks"; refused_on_error=true) do
-            options = validate_cli_args(args, grant)
-            context = _verify_cli_files(options, grant, entrypoint_file;
-                                        allow_bootstrap_output=true)
-            context = merge(context, (recorder=recorder,))
-            write_record!(context.output_root,
-                string("records/", grant, "-pre-entry.json"), _preentry_record(context, grant))
-            _claim_attempt!(context, grant)
+            _verify_before_claim(
+                () -> begin
+                    options = validate_cli_args(args, grant)
+                    verified = _verify_cli_files(options, grant, entrypoint_file;
+                                                  allow_bootstrap_output=true)
+                    merge(verified, (recorder=recorder,))
+                end,
+                verified -> begin
+                    write_record!(verified.output_root,
+                        string("records/", grant, "-pre-entry.json"),
+                        _preentry_record(verified, grant))
+                    _claim_attempt!(verified, grant)
+                end)
         end
     catch err
         reason = err isa A1Error ? String(err.category) : "PRE_ENTRY_REFUSED"
