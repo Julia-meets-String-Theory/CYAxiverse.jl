@@ -1,6 +1,7 @@
 using Test
 using Nemo
 using SHA
+using Dates
 
 const CYAX252_A1_TMPDIR = get(ENV, "CYAX252_STEP3_TMPDIR", "")
 isempty(CYAX252_A1_TMPDIR) &&
@@ -37,6 +38,34 @@ function synthetic_a1_table()
                                                          mass_msun=aq(1)),
         kernel_job, builder_identity=sha_token('a'),
         kernel_config_identity=sha_token('b'), comparison_bits=402)
+end
+
+function synthetic_full_a1_table()
+    nodes = [A1S3.TensorNode("fixture-node-$index", alpha, spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_NODE_ALPHAS for spin in A1H.A1_SPINS])]
+    node_list = A1S3.synthetic_node_list(nodes)
+    grid = A1S3.GridSpec(A1H.A1_NODE_ALPHAS, A1H.A1_SPINS, 77,
+                         node_list.content_sha256)
+    kernel_job = (node, job, context) -> A1S3.KernelObservation(
+        :ROOT_QUALIFIED, context.mu_eV / 2,
+        context.mu_eV * node.alpha^8 * node.spin / 48;
+        diagnostics=(synthetic=true, job=[job.bits, job.depth]))
+    return A1S3.build_r_table(node_list, grid;
+        expected_identity_sha256=node_list.content_sha256,
+        mass_for_node=node -> aq(1),
+        threshold_for_node=node -> A1S3.pair_threshold_eV(Nemo.ArbField(402);
+                                                         mass_msun=aq(1)),
+        kernel_job, builder_identity=sha_token('a'),
+        kernel_config_identity=sha_token('b'), comparison_bits=402)
+end
+
+function synthetic_fixture_runner(input, job)
+    node = A1S3.TensorNode("fixture", input.alpha, input.spin)
+    mu = A1S3._node_mu_eV(node, input.mass_msun, 402)
+    return A1S3.KernelObservation(:ROOT_QUALIFIED, mu / 2,
+        mu * input.alpha^8 * input.spin / 48;
+        diagnostics=(synthetic=true, depth=job.depth, bits=job.bits))
 end
 
 function synthetic_a1_coverage()
@@ -91,6 +120,17 @@ end
                                           "census")]
     @test A1H.a1_check_2(limited_fit, nlo).status == :FAIL
 
+    comparison_field = Nemo.ArbField(128)
+    ambiguous_zero = A1S3._parse_canonical_arb("1p-1+/-1p0", comparison_field)
+    @test A1H._endpoint_compatibility(comparison_field(Nemo.QQ(aq(1, 2))),
+        comparison_field(Nemo.QQ(aq(3, 4))), comparison_field(1)) == (true, true)
+    @test A1H._endpoint_compatibility(comparison_field(Nemo.QQ(aq(5, 4))),
+        comparison_field(Nemo.QQ(aq(3, 2))), comparison_field(1)) == (false, false)
+    @test A1H._endpoint_compatibility(ambiguous_zero, ambiguous_zero,
+        comparison_field(1)) == (nothing, nothing)
+    @test A1H._registered_domain(aq(1, 2), aq(3, 4))
+    @test !A1H._registered_domain(aq(1000), aq(3, 4))
+
     seams = [A1H.A1SeamComparison("seam-1", :present, aq(1), aq(101, 100), aq(1, 1000))]
     check3 = A1H.a1_check_3(seams; expected_count=1)
     @test check3.status == :PASS
@@ -112,7 +152,9 @@ end
     @test A1H.a1_check_4(grid_checks; expected_count=1).status == :PASS
     high_spin_bad = [A1H.A1GridComparison("blind", aq(85, 1000), aq(9725, 10000),
         :present, aq(1), aq(1), aq(1), aq(1); high_spin_provenance_ok=false)]
-    @test A1H.a1_check_4(high_spin_bad; expected_count=1).status == :FAIL
+    high_spin_diagnostic = A1H.a1_check_4(high_spin_bad; expected_count=1)
+    @test high_spin_diagnostic.status == :PASS
+    @test only(high_spin_diagnostic.details["results"])["high_spin_provenance_diagnostic"] == false
     check5 = A1H.a1_check_5()
     @test check5.status == :UNGATED
     @test check5.details["label"] == "RECON_SATURATION_EDGE_SINGLE_SOURCE"
@@ -151,12 +193,42 @@ end
     @test first_limited_check.status == :FAIL
     @test first_limited_check.details["unavailable_count"] == 2
 
+    ambiguous_residuals = [
+        A1H.A1NodeResidual("ambiguous", aq(2, 100), aq(60, 100), :QUALIFIED,
+            comparison_field(1) + ambiguous_zero, comparison_field(1),
+            comparison_field(Nemo.QQ(aq(1, 1000)))),
+        A1H.A1NodeResidual("known", aq(3, 100), aq(60, 100), :QUALIFIED,
+            comparison_field(2), comparison_field(1),
+            comparison_field(Nemo.QQ(aq(1, 1000))))]
+    ambiguous_check = A1H.a1_check_6(ambiguous_residuals; expected_spins=1,
+        expected_alphas=A1BR[aq(2, 100), aq(3, 100)])
+    @test ambiguous_check.status == :FAIL
+    @test only(ambiguous_check.details["rows"])["first_test"]["status"] == "UNAVAILABLE"
+    @test only(ambiguous_check.details["rows"])["adjacent"][1]["status"] == "UNAVAILABLE"
+    ambiguous_margin = [
+        A1H.A1NodeResidual("margin-a", aq(2, 100), aq(60, 100), :QUALIFIED,
+            comparison_field(1), comparison_field(1), ambiguous_zero),
+        A1H.A1NodeResidual("margin-b", aq(3, 100), aq(60, 100), :QUALIFIED,
+            comparison_field(1), comparison_field(1),
+            comparison_field(Nemo.QQ(aq(1, 1000))))]
+    ambiguous_margin_check = A1H.a1_check_6(ambiguous_margin; expected_spins=1,
+        expected_alphas=A1BR[aq(2, 100), aq(3, 100)])
+    @test only(ambiguous_margin_check.details["rows"])["adjacent"][1]["status"] == "UNAVAILABLE"
+
     replay = A1H.a1_check_7([evidence(true), evidence(false)];
         multiplicities=[1, 1], expected_count=2, target=1,
         overlap_ids=["synthetic-overlap"], original_status="SYNTHETIC_PASS")
     @test replay.status == :PASS
     @test replay.details["tally"]["counts"]["C"] == 1
     @test replay.details["overlap_ids"] == ["synthetic-overlap"]
+
+    replay_mu = aq(27, 10^14)
+    replay_alpha = replay_mu * A1H.WP.c13_g_ev_inverse_per_msun()
+    overlap_nodes = [A1S3.TensorNode("replay-overlap", replay_alpha, aq(3, 5))]
+    overlap_rows = [(row_id="synthetic-overlap", mass_msun=aq(1), spin=aq(3, 5)),
+                    (row_id="synthetic-nonoverlap", mass_msun=aq(1), spin=aq(2, 3))]
+    @test A1H._replay_node_overlap_ids(overlap_rows, overlap_nodes, replay_mu) ==
+          ["synthetic-overlap"]
 
     held = [A1H.A1HeldoutComparison("hold-1", aq(3, 20), aq(9, 20), :present,
                                     aq(10005, 10000), aq(1))]
@@ -232,6 +304,41 @@ end
     @test verdict.details["owner_disposition"] == "PENDING"
 end
 
+@testset "CYAX-0252 A1 synthetic fixture qualification and projection" begin
+    table = synthetic_full_a1_table()
+    heldouts = [(id="heldout-$index", alpha=alpha, spin=spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                            for spin in A1H.A1_MIDPOINT_SPINS])]
+    runtime_inputs = (heldouts=heldouts,)
+    membership = A1H.frozen_a1_memberships(table.node_list.nodes, heldouts;
+        presence_by_coordinate=Dict((node.alpha, node.spin) => :present
+            for node in table.node_list.nodes))
+    node_keys = Set((node.alpha, node.spin) for node in table.node_list.nodes)
+    @test count(point -> (point.alpha, point.spin) ∉ node_keys, membership.pr1_seams) == 18
+    @test count(point -> (point.alpha, point.spin) ∉ node_keys, membership.a1_4_grid) == 22
+    @test length(membership.heldouts) == 60
+
+    calls = Ref(0)
+    runner = (input, job) -> (calls[] += 1; synthetic_fixture_runner(input, job))
+    fixtures = A1H._qualify_fixtures(table, runtime_inputs; job_runner=runner, mass=aq(1))
+    @test length(fixtures) == 100
+    @test calls[] == 400
+    @test all(result.status == :QUALIFIED && length(result.jobs) == 4 &&
+              length(result.pairs) == 4 for result in values(fixtures))
+
+    cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+    projection = A1H._interpolation_projection(table, aq(55, 1000), aq(63, 100), cache)
+    @test length(projection.rows) == 4
+    @test length(table.rows) == 77
+    seams = A1H._seam_comparisons(table, runtime_inputs, fixtures;
+        projection_cache=cache,
+        grid_reference=(alpha, spin, r_g, inputs) ->
+            (status=:FINITE, w_eV=aq(2), detail=:synthetic_grid))
+    @test length(seams) == 39
+    @test all(row.status == :present && row.w_superrad == aq(2) for row in seams)
+end
+
 @testset "CYAX-0252 A1 archive, phase and table custody helpers" begin
     mktempdir(CYAX252_A1_TMPDIR) do root
         runtime_identity = A1H._runtime_identity(normpath(joinpath(@__DIR__, "..")))
@@ -269,14 +376,32 @@ end
         end
         recorder = A1H.begin_phase_log(joinpath(root, "run"), "grant1", "synthetic-run"; now)
         A1H.with_phase!(() -> :synthetic_success, recorder, "launcher_start")
+        A1H.with_phase!(() -> :synthetic_success, recorder, "runtime_load")
         A1H.with_phase!(() -> :synthetic_success, recorder, "pre_entry_checks")
         A1H.with_phase!(() -> :synthetic_success, recorder, "exit"; exit_status=0)
         events = recorder.events
-        @test length(events) == 6
+        @test length(events) == 8
         @test [entry["outcome"] for entry in events] ==
-              ["STARTED", "COMPLETE", "STARTED", "COMPLETE", "STARTED", "COMPLETE"]
+              ["STARTED", "COMPLETE", "STARTED", "COMPLETE",
+               "STARTED", "COMPLETE", "STARTED", "COMPLETE"]
         @test issorted([entry["sequence"] for entry in events])
         @test all(occursin("Z", entry["timestamp_utc"]) for entry in events)
+
+        refused_recorder = A1H.begin_phase_log(joinpath(root, "refused-run"),
+            "grant1", "synthetic-refused"; now)
+        refusal_status = redirect_stderr(devnull) do
+            A1H.grant1_main(["--invalid"], entrypoint_file=@__FILE__,
+                            recorder=refused_recorder)
+        end
+        @test refusal_status == 2
+        refusal_events = refused_recorder.events
+        @test only(filter(event -> event["phase"] == "pre_entry_checks" &&
+            event["outcome"] == "REFUSED", refusal_events))["outcome"] == "REFUSED"
+        refusal_root = dirname(dirname(refused_recorder.event_path))
+        refusal_exit = A1S3.parse_step3_json(read(
+            joinpath(refusal_root, "records", "grant1-exit.json")))
+        @test refusal_exit["exit_status"] == 2
+        @test !ispath(joinpath(root, "ledger", "team-evidence", "step3", "a1", "attempts"))
 
         table = synthetic_a1_table()
         canonical_sha = A1S3.verify_table(table)
@@ -286,6 +411,44 @@ end
         @test loaded.sha256 == canonical_sha
         @test_throws A1H.A1Error A1H.load_verified_table(serialized,
             sha_token('f'), canonical_sha)
+
+        table_path = joinpath(root, "synthetic-r-table.c2")
+        write(table_path, serialized)
+        child_script = joinpath(root, "read-c2-in-fresh-process.jl")
+        repo_root = normpath(joinpath(@__DIR__, ".."))
+        write(child_script, """
+            ENV["CYAX252_STEP3_TMPDIR"] = ARGS[1]
+            include(joinpath(ARGS[2], "scripts", "cyax252_step3", "a1_harness.jl"))
+            loaded = Cyax252A1Harness.load_verified_table(read(ARGS[3]), ARGS[4], ARGS[4])
+            println(loaded.sha256)
+            """)
+        child_output = read(`$(Base.julia_cmd()) --startup-file=no --project=$repo_root --compiled-modules=strict $child_script $root $repo_root $table_path $object_sha`, String)
+        @test strip(child_output) == canonical_sha
+
+        for (grant, launcher) in (("grant1", "a1_build_qualify.jl"),
+                                  ("grant2", "a1_run_checks.jl"))
+            output_root = joinpath(root, string("launcher-", grant))
+            ledger_for_launcher = joinpath(root, string("launcher-ledger-", grant))
+            mkpath(ledger_for_launcher)
+            launcher_path = joinpath(repo_root, "scripts", "cyax252_step3", launcher)
+            command = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$repo_root --compiled-modules=strict $launcher_path --run-id synthetic-launcher --output-dir $output_root --ledger-root $ledger_for_launcher --invalid value`,
+                             "CYAX252_STEP3_TMPDIR" => root)
+            process = run(pipeline(ignorestatus(command), stdout=devnull, stderr=devnull))
+            @test process.exitcode == 2
+            event_path = joinpath(output_root, "events", string(grant, ".jsonl"))
+            event_rows = [A1S3.parse_step3_json(Vector{UInt8}(codeunits(line)))
+                          for line in split(read(event_path, String), '\n'; keepempty=false)]
+            @test length(event_rows) == 8
+            @test [event["phase"] for event in event_rows] ==
+                ["launcher_start", "launcher_start", "runtime_load", "runtime_load",
+                 "pre_entry_checks", "pre_entry_checks", "exit", "exit"]
+            @test [event["outcome"] for event in event_rows] ==
+                ["STARTED", "COMPLETE", "STARTED", "COMPLETE",
+                 "STARTED", "REFUSED", "STARTED", "COMPLETE"]
+            exit_record = A1S3.parse_step3_json(read(joinpath(output_root,
+                "records", string(grant, "-exit.json"))))
+            @test exit_record["exit_status"] == process.exitcode
+        end
 
         record = Dict("schema" => "synthetic", "relative_reference" => "records/result.json")
         digest = A1H.write_record!(root, "record.json", record)
@@ -314,30 +477,28 @@ end
                                    "sha256" => bytes2hex(SHA.sha256(owner_bytes))),
             "candidate_sha256" => sha_token('d'),
             "review_sha256" => sha_token('e'),
-            "input_manifest_sha256" => sha_token('f'),
-            "builder_sha256" => sha_token('1'),
-            "kernel_config_sha256" => sha_token('2'))
+            "input_manifest_sha256" => sha_token('f'))
         options = Dict{String,String}(
             "--work-id" => A1H.WORK_ID,
             "--run-id" => "synthetic-grant-run",
             "--grant-sha256" => sha_token('a'),
             "--candidate-sha256" => common["candidate_sha256"],
             "--review-sha256" => common["review_sha256"],
-            "--input-manifest-sha256" => common["input_manifest_sha256"],
-            "--builder-sha256" => common["builder_sha256"],
-            "--kernel-config-sha256" => common["kernel_config_sha256"])
+            "--input-manifest-sha256" => common["input_manifest_sha256"])
         grant_bytes = A1S3._canonical_json_bytes(common)
-        grant = A1H._validate_grant_record(grant_bytes, options, :grant1, ledger_root)
+        grant = A1H._validate_grant_record(grant_bytes, options, :grant1, ledger_root;
+            now=() -> DateTime(2026, 12, 2))
+        @test_throws A1H.A1Error A1H._validate_grant_record(grant_bytes,
+            options, :grant1, ledger_root; now=() -> DateTime(2026, 12, 4))
         @test grant["grant"] == 1
         @test grant["file_sha256s"][first(A1H.A1_BOUND_FILES)] == sha_token('c')
         claim_context = (; ledger_root, grant, options)
         claimed_context = A1H._claim_attempt!(claim_context, :grant1)
         @test claimed_context.attempt_claim.relative_path ==
-              string("team-evidence/step3/a1/attempts/grant-1-", sha_token('a'), ".json")
+              string("team-evidence/step3/a1/attempts/", A1H.WORK_ID,
+                     "-grant-1-synthetic-grant-run.json")
         @test_throws A1H.A1Error A1H._claim_attempt!(claim_context, :grant1)
         grant2_record = copy(common)
-        delete!(grant2_record, "builder_sha256")
-        delete!(grant2_record, "kernel_config_sha256")
         grant2_record["grant"] = 2
         grant2_record["scope"] = A1H.GRANT2_SCOPE
         grant2_record["grant1_table_object_sha256"] = sha_token('3')
@@ -345,14 +506,13 @@ end
         grant2_record["grant1_build_record_sha256"] = sha_token('5')
         grant2_record["grant1_custody_sha256"] = sha_token('6')
         options2 = copy(options)
-        delete!(options2, "--builder-sha256")
-        delete!(options2, "--kernel-config-sha256")
         options2["--table-object-sha256"] = grant2_record["grant1_table_object_sha256"]
         options2["--table-canonical-sha256"] = grant2_record["grant1_table_canonical_sha256"]
         options2["--build-record-sha256"] = grant2_record["grant1_build_record_sha256"]
         options2["--grant1-custody-sha256"] = grant2_record["grant1_custody_sha256"]
         validated_grant2 = A1H._validate_grant_record(
-            A1S3._canonical_json_bytes(grant2_record), options2, :grant2, ledger_root)
+            A1S3._canonical_json_bytes(grant2_record), options2, :grant2, ledger_root;
+            now=() -> DateTime(2026, 12, 2))
         @test validated_grant2["grant"] == 2
         extra_field = copy(common)
         extra_field["unbound"] = true
