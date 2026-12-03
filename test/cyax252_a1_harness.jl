@@ -31,7 +31,8 @@ function synthetic_a1_table()
     kernel_job = (node, job, context) -> A1S3.KernelObservation(
         :ROOT_QUALIFIED, context.mu_eV/2,
         context.mu_eV * node.alpha^8 * node.spin / 48;
-        diagnostics=(synthetic=true, depth=job.depth, bits=job.bits))
+        diagnostics=(synthetic=true, precision=job.precision,
+                     depth=job.depth, bits=job.bits))
     return A1S3.build_r_table(node_list, grid;
         expected_identity_sha256=node_list.content_sha256,
         mass_for_node=node -> aq(1),
@@ -128,6 +129,39 @@ end
 function evidence(compatible::Bool)
     return A1S3.RowEvidence(true, true, true, true, true, 0.5, false, true,
         false, compatible ? (true, true) : (false, false), false, :synthetic)
+end
+
+@testset "CYAX-0252 A1 canonical record values" begin
+    rational = aq(2, 4)
+    arb_value = Nemo.ArbField(402)(Nemo.QQ(aq(1, 3)))
+    acb_field = Nemo.AcbField(402)
+    acb_value = acb_field(arb_value, Nemo.ArbField(402)(2))
+    values = Dict{String,Any}(
+        "rational" => rational,
+        "bigint" => BigInt(2)^100,
+        "symbol" => :synthetic_status,
+        "arb" => arb_value,
+        "acb" => acb_value,
+        "not_finite" => NaN)
+    safe = A1H._json_safe(values)
+    @test safe["rational"] == Dict("numerator" => "1", "denominator" => "2")
+    @test safe["bigint"] == string(BigInt(2)^100)
+    @test safe["symbol"] == "synthetic_status"
+    @test safe["arb"] == A1S3.canonical_scalar(arb_value)
+    @test safe["acb"] == A1S3.canonical_scalar(acb_value)
+    @test safe["not_finite"] == "NaN"
+    @test A1H.exact_rational(safe["rational"]) == aq(1, 2)
+    @test_throws A1H.A1Error A1H.exact_rational(
+        Dict("numerator" => "2", "denominator" => "4"))
+    @test A1S3.parse_step3_json(A1S3._canonical_json_bytes(safe))["bigint"] ==
+          string(BigInt(2)^100)
+
+    table = synthetic_a1_table()
+    job = first(A1H._table_job_record(table))
+    @test job["alpha"] == Dict("numerator" => "1", "denominator" => "10")
+    @test job["spin"] == Dict("numerator" => "1", "denominator" => "2")
+    @test A1S3.parse_step3_json(A1S3._canonical_json_bytes(job))["alpha"] ==
+          job["alpha"]
 end
 
 @testset "CYAX-0252 A1 harness checks and identity boundaries" begin
@@ -946,4 +980,517 @@ end
         @test_throws A1H.A1Error A1H._validate_grant_record(
             A1S3._canonical_json_bytes(extra_field), options, :grant1, ledger_root)
     end
+end
+
+function synthetic_a1_end_to_end_inputs()
+    rows = A1S3.WP.SampleRow[]
+    for row_id in 1:1838
+        source_id = row_id <= 1822 ? row_id : row_id - 1822
+        mass = aq(10000 + source_id - 1, 10000)
+        spin = aq(source_id, 2000)
+        push!(rows, A1S3.WP.SampleRow(row_id, mass, spin))
+    end
+    mu_points = A1S3.WP.build_mu_points(rows)
+    @assert length(mu_points) == 111
+    mu_keys = A1S3.MuKey[A1S3.MuKey(point.mu25_ev25, point.origins, index)
+        for (index, point) in enumerate(mu_points)]
+    mu_key_list = A1S3.FrozenMuKeyList(mu_keys, sha_token('d'),
+        "synthetic-mu-key-list")
+    replay_mu = aq(27, 10^14)
+    replay_key = A1S3.mu_key_for(mu_key_list, replay_mu^25)
+    replay_point = only(filter(point -> point.mu_ev == replay_mu, mu_points))
+
+    nodes = A1S3.TensorNode[A1S3.TensorNode("synthetic-e2e-node-$index", alpha, spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_NODE_ALPHAS for spin in A1H.A1_SPINS])]
+    node_list = A1S3.synthetic_node_list(nodes)
+    r_table_grid = A1S3.GridSpec(A1H.A1_NODE_ALPHAS, A1H.A1_SPINS,
+        length(nodes), node_list.content_sha256)
+    heldouts = [(id="synthetic-e2e-heldout-$index", alpha=alpha, spin=spin)
+        for (index, (alpha, spin)) in enumerate(
+            [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
+                            for spin in A1H.A1_MIDPOINT_SPINS])]
+    grid, triangulations, fits = synthetic_a1_superrad()
+    empty_w_index = A1S3.FrozenWBindingIndex(
+        Dict{Tuple{A1BR,Int},A1S3.WBinding}(),
+        A1S3.FROZEN_W_IDENTITIES.run_record_content_sha256,
+        A1S3.FROZEN_W_IDENTITIES.results_content_sha256,
+        A1S3.FROZEN_W_IDENTITIES.run_record_compressed_sha256,
+        A1S3.FROZEN_W_IDENTITIES.results_compressed_sha256, 0)
+    return (
+        rows, mu_points, mu_keys=mu_key_list, replay_mu, replay_key, replay_point,
+        node_list, r_table_grid, heldouts, grid, triangulations, fits,
+        w_index=empty_w_index,
+        fit_identity=(relative_path="synthetic-fit", source_sha256=sha_token('1'),
+                      coefficients_sha256=sha_token('2')),
+        grid_identity=(relative_path="synthetic-grid", source_sha256=sha_token('3'),
+                       ordered_data_sha256=sha_token('4')),
+        geometry=Dict("wr" => Dict("relative_path" => "synthetic-wr",
+                                   "compressed_sha256" => sha_token('5'),
+                                   "plain_sha256" => sha_token('6')),
+                      "wi" => Dict("relative_path" => "synthetic-wi",
+                                   "compressed_sha256" => sha_token('7'),
+                                   "plain_sha256" => sha_token('8'))),
+        identity=Dict("source" => "synthetic", "content_sha256" => sha_token('9')),
+        identities=Dict("sample_sha256" => sha_token('a'),
+            "sample_row_count" => 1838, "mu_key_sha256" => sha_token('b'),
+            "w_run_record_content_sha256" => sha_token('c'),
+            "w_results_content_sha256" => sha_token('d')))
+end
+
+function synthetic_a1_grant_source()
+    file_sha256s = Dict{String,String}(path => sha_token('c')
+        for path in A1H.A1_BOUND_FILES)
+    source = (commit=repeat("a", 40), tree=repeat("b", 40), file_sha256s)
+    return source, A1H._computed_code_identities(source)
+end
+
+function synthetic_a1_enter_run(context, grant::Symbol)
+    A1H.with_phase!(() -> nothing, context.recorder, "launcher_start")
+    A1H.with_phase!(() -> nothing, context.recorder, "runtime_load")
+    claimed = Ref{Any}(nothing)
+    A1H.with_phase!(() -> begin
+        A1H.write_record!(context.output_root,
+            string("records/", grant, "-pre-entry.json"),
+            A1H._preentry_record(context, grant))
+        claimed[] = A1H._verify_before_claim(() -> context,
+            verified -> A1H._claim_attempt!(verified, grant))
+        nothing
+    end, context.recorder, "pre_entry_checks")
+    return merge(context, (attempt_claim=claimed[].attempt_claim,))
+end
+
+function synthetic_a1_context(root, runtime_inputs, grant::Symbol, run_id::String)
+    ledger_root = joinpath(root, string("fake-ledger-", run_id))
+    scratch_root = joinpath(root, string("fake-scratch-", run_id))
+    output_root = joinpath(root, string("fake-output-", run_id))
+    mkpath(ledger_root)
+    mkpath(scratch_root)
+    clock = Ref(DateTime(2026, 12, 3, 0, 0, 0))
+    now = () -> begin
+        clock[] += Second(1)
+        Dates.format(clock[], dateformat"yyyy-mm-ddTHH:MM:SS") * "Z"
+    end
+    recorder = A1H.begin_phase_log(output_root, String(grant), run_id; now)
+    source, code_identity = synthetic_a1_grant_source()
+    candidate_sha = sha_token('d')
+    review_sha = sha_token('e')
+    grant_record = Dict{String,Any}(
+        "run_id" => run_id,
+        "scope" => grant == :grant1 ? A1H.GRANT1_SCOPE : A1H.GRANT2_SCOPE,
+        "candidate_sha256" => candidate_sha,
+        "review_sha256" => review_sha)
+    options = Dict{String,String}(
+        "--grant-sha256" => sha_token('a'),
+        "--candidate-sha256" => candidate_sha,
+        "--review-sha256" => review_sha,
+        "--input-manifest-sha256" => sha_token('f'))
+    context = (
+        recorder, output_root, ledger_root, source, code_identity,
+        grant=grant_record, options,
+        preflight=(run_scratch_root=scratch_root,))
+    return synthetic_a1_enter_run(context, grant)
+end
+
+function synthetic_a1_grant2_context(root, runtime_inputs, grant1, run_id::String)
+    context = synthetic_a1_context(root, runtime_inputs, :grant2, run_id)
+    custody_path = joinpath(grant1.output_root, "records", "grant1-custody.json")
+    custody_bytes = read(custody_path)
+    custody = A1S3.parse_step3_json(custody_bytes)
+    custody_sha = bytes2hex(SHA.sha256(custody_bytes))
+    build_path = joinpath(grant1.output_root, "records", "grant1-build.json")
+    build_bytes = read(build_path)
+    build_record = A1S3.parse_step3_json(build_bytes)
+    build_sha = bytes2hex(SHA.sha256(build_bytes))
+    object_path = joinpath(grant1.output_root, "objects", "grant1-r-table.c2")
+    canonical_sha = custody["table_canonical_sha256"]
+    object_sha = custody["table_object_sha256"]
+    table_bytes = read(object_path)
+    table = A1H.load_verified_table(table_bytes, object_sha, canonical_sha)
+    options = merge(context.options, Dict(
+        "--grant1-custody" => custody_path,
+        "--grant1-custody-sha256" => custody_sha,
+        "--build-record-sha256" => build_sha,
+        "--table-object" => object_path,
+        "--table-object-sha256" => object_sha,
+        "--table-canonical-sha256" => canonical_sha))
+    grant_record = merge(context.grant, Dict{String,Any}(
+        "grant1_table_canonical_sha256" => canonical_sha))
+    base = merge(context, (options, grant=grant_record, custody, build_record, table))
+    qualification = A1H._load_grant1_qualification(base)
+    return merge(base, (grant1_qualification=qualification,))
+end
+
+function synthetic_a1_kernel_evaluator(node, job, context)
+    factor = BigInt(1) + BigInt(job.depth)//BigInt(10)^9
+    omega_r = context.mu_eV / 2
+    growth = context.mu_eV * node.alpha^8 * node.spin / 48 * factor
+    return A1S3.KernelObservation(:ROOT_QUALIFIED, omega_r, growth;
+        diagnostics=(synthetic_end_to_end=true, precision=job.precision,
+                     bits=job.bits, depth=job.depth))
+end
+
+function synthetic_a1_record_text(root)
+    texts = String[]
+    for (directory, _, files) in walkdir(root), file in files
+        endswith(file, ".json") || endswith(file, ".jsonl") || continue
+        path = joinpath(directory, file)
+        text = read(path, String)
+        push!(texts, text)
+        for line in split(text, '\n'; keepempty=false)
+            parsed = A1S3.parse_step3_json(Vector{UInt8}(codeunits(line)))
+            A1H._assert_path_free(parsed)
+            @test !synthetic_a1_private_identity_key(parsed)
+        end
+    end
+    return join(texts, "\n")
+end
+
+function synthetic_a1_private_identity_key(value)
+    if value isa AbstractDict
+        for (key, child) in value
+            lowercase(String(key)) in ("hostname", "username", "user", "host") &&
+                return true
+            synthetic_a1_private_identity_key(child) && return true
+        end
+    elseif value isa AbstractVector || value isa Tuple
+        any(synthetic_a1_private_identity_key, value) && return true
+    end
+    return false
+end
+
+function synthetic_a1_stubs(table, runtime_inputs)
+    node_rates = Dict((row.node.alpha, row.node.spin) =>
+        A1H._table_low_rate(table, row.node.alpha, row.node.spin,
+                            A1S3.PREREGISTERED_NODE_MASS_MSUN)
+        for row in table.rows)
+    one = Nemo.ArbField(402)(1)
+    rate_calls = Ref(0)
+    kernel_calls = Ref(0)
+    nlo_calls = Ref(0)
+    fit_calls = Ref(0)
+    grid_reference_calls = Ref(0)
+    kernel_evaluator = (node, job, context) -> begin
+        kernel_calls[] += 1
+        synthetic_a1_kernel_evaluator(node, job, context)
+    end
+    nlo_evaluator = (node, mass) -> begin
+        nlo_calls[] += 1
+        A1H._table_low_rate(table, node.alpha, node.spin, mass)
+    end
+    fit_evaluator = (alpha, spin, r_g, fits) -> begin
+        fit_calls[] += 1
+        get(node_rates, (alpha, spin), 1.0)
+    end
+    rate_evaluator = (input, local_table, local_runtime, discrepancy, lookup;
+                      projection_cache) -> begin
+        rate_calls[] += 1
+        if isempty(input.mu_origins)
+            table_w = A1H._table_low_rate(local_table, input.alpha, input.spin,
+                A1S3.PREREGISTERED_NODE_MASS_MSUN; projection_cache)
+            factor = BigInt(1) + BigInt(A1S3.KERNEL_JOBS[4].depth)//BigInt(10)^9
+            base_w = isnothing(table_w) ?
+                input.mu_eV * input.alpha^8 * input.spin / 48 * factor : table_w
+            w = base_w * aq(1001, 1000)
+        else
+            w = one
+        end
+        compatible = input.mu25_eV25 == runtime_inputs.replay_key.mu25_eV25 &&
+                     input.row_id <= 47
+        threshold = input.threshold_gamma_eV
+        gamma_low = compatible ? threshold / 2 : threshold * 2
+        gamma_high = compatible ? threshold / 2 : threshold * 2
+        A1S3.RateResult(:finite, :superrad_grid, w,
+            gamma_low, gamma_high, input.mu_eV / 2, zero(one), nothing,
+            false, :synthetic_end_to_end)
+    end
+    grid_reference = (alpha, spin, r_g, inputs) -> begin
+        grid_reference_calls[] += 1
+        low = A1H._table_low_rate(table, alpha, spin,
+            A1S3.PREREGISTERED_NODE_MASS_MSUN)
+        (; status=:FINITE, w_eV=low * Nemo.QQ(aq(201, 200)),
+           detail=:synthetic_end_to_end)
+    end
+    return (; kernel_evaluator, nlo_evaluator, fit_evaluator, rate_evaluator,
+            grid_reference, rate_calls, kernel_calls, nlo_calls, fit_calls,
+            grid_reference_calls)
+end
+
+@testset "CYAX-0252 A1 synthetic end-to-end grant orchestration" begin
+    runtime_inputs = synthetic_a1_end_to_end_inputs()
+    frozen_mu25 = Set(point.mu25_ev25 for point in runtime_inputs.mu_points)
+    @test length(frozen_mu25) == 111
+    @test runtime_inputs.replay_key.mu25_eV25 in frozen_mu25
+
+    synthetic_rows = runtime_inputs.rows
+    unique_rows = A1H._unique_census_rows(synthetic_rows)
+    @test length(unique_rows) == 1822
+    @test allunique([(row.mass_msun, row.spin) for row in unique_rows])
+    @test_throws A1H.A1Error A1H._unique_census_rows(synthetic_rows[1:1821])
+
+    mktempdir(CYAX252_A1_TMPDIR) do root
+        mkpath(joinpath(root, "fake-ledger-grant1"))
+        grant1_context = synthetic_a1_context(root, runtime_inputs, :grant1,
+                                               "synthetic-a-i23-grant1")
+        calls1 = synthetic_a1_stubs(synthetic_a1_table(), runtime_inputs)
+        grant1_status = A1H._run_grant1!(grant1_context;
+            kernel_evaluator=calls1.kernel_evaluator,
+            runtime_input_provider=(context, scratch, grant) -> runtime_inputs,
+            r_table_grid=runtime_inputs.r_table_grid)
+        @test grant1_status == 0
+        @test calls1.kernel_calls[] == 4 * (77 + 100)
+        @test isfile(joinpath(grant1_context.ledger_root,
+            "team-evidence", "step3", "a1", "attempts",
+            string(A1H.WORK_ID, "-grant-1-synthetic-a-i23-grant1.json")))
+        @test [event["phase"] for event in grant1_context.recorder.events] ==
+              [phase for phase in A1H.GRANT1_PHASES for _ in 1:2]
+        @test issorted([event["timestamp_utc"] for event in grant1_context.recorder.events])
+        @test [event["sequence"] for event in grant1_context.recorder.events] ==
+              collect(1:length(grant1_context.recorder.events))
+        grant1_exit = A1S3.parse_step3_json(read(joinpath(grant1_context.output_root,
+            "records", "grant1-exit.json")))
+        @test grant1_exit["exit_status"] == 0
+        grant1_text = synthetic_a1_record_text(grant1_context.output_root)
+        @test !occursin(root, grant1_text)
+        @test !occursin("census_root_value", grant1_text)
+        @test !occursin("CENSUS_ROOT_VALUE_SENTINEL", grant1_text)
+
+        custody_path = joinpath(grant1_context.output_root, "records", "grant1-custody.json")
+        custody = A1S3.parse_step3_json(read(custody_path))
+        build_path = joinpath(grant1_context.output_root, "records", "grant1-build.json")
+        build_record = A1S3.parse_step3_json(read(build_path))
+        grant1 = (output_root=grant1_context.output_root, custody, build_record)
+        table_path = joinpath(grant1_context.output_root,
+            "objects", "grant1-r-table.c2")
+        table = A1H.load_verified_table(read(table_path),
+            custody["table_object_sha256"], custody["table_canonical_sha256"])
+
+        stubs = synthetic_a1_stubs(table, runtime_inputs)
+        provider = (context, scratch, grant) -> begin
+            @test isdir(scratch)
+            @test grant in (:grant1, :grant2)
+            runtime_inputs
+        end
+        grid_reference_pass = stubs.grid_reference
+
+        # A1-3 reference-limited paths remain failures, with explicit evidence.
+        first_seam = first(A1H.frozen_a1_memberships(runtime_inputs.node_list.nodes,
+            runtime_inputs.heldouts;
+            presence_by_coordinate=Dict((node.alpha, node.spin) => :present
+                for node in runtime_inputs.node_list.nodes)).pr1_seams)
+        limited_fixtures = copy(A1H._load_grant1_qualification(
+            synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+                                        "synthetic-a-i23-a1-3-limited")).fixtures)
+        original_fixture = limited_fixtures[(first_seam.alpha, first_seam.spin)]
+        limited_fixtures[(first_seam.alpha, first_seam.spin)] = A1S3.NodeBuildResult(
+            original_fixture.node, original_fixture.mass_msun, original_fixture.mu_eV,
+            original_fixture.threshold_eV, :REFERENCE_LIMITED, original_fixture.jobs,
+            original_fixture.pairs, nothing, original_fixture.margin,
+            :SYNTHETIC_REFERENCE_LIMITED)
+        seam_rows_limited = A1H._seam_comparisons(table, runtime_inputs,
+            limited_fixtures; grid_reference=grid_reference_pass)
+        seam_check_limited = A1H.a1_check_3(seam_rows_limited)
+        @test seam_check_limited.status == :FAIL
+        @test any(row -> row.status == :reference_limited, seam_rows_limited)
+
+        heldout_fixtures = copy(A1H._load_grant1_qualification(
+            synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+                                        "synthetic-a-i23-a1-8-limited")).fixtures)
+        first_heldout = first(runtime_inputs.heldouts)
+        original_fixture = heldout_fixtures[(first_heldout.alpha, first_heldout.spin)]
+        heldout_fixtures[(first_heldout.alpha, first_heldout.spin)] = A1S3.NodeBuildResult(
+            original_fixture.node, original_fixture.mass_msun, original_fixture.mu_eV,
+            original_fixture.threshold_eV, :REFERENCE_LIMITED, original_fixture.jobs,
+            original_fixture.pairs, nothing, original_fixture.margin,
+            :SYNTHETIC_REFERENCE_LIMITED)
+        heldout_rows_limited = A1H._heldout_comparisons(table, runtime_inputs,
+            heldout_fixtures)
+        heldout_check_limited = A1H.a1_check_8(heldout_rows_limited;
+            node_coordinates=Set((node.alpha, node.spin) for node in table.node_list.nodes))
+        @test heldout_check_limited.status == :FAIL
+        @test heldout_check_limited.details["unavailable"] == 1
+        @test count(row -> row.status == :reference_limited, heldout_rows_limited) == 1
+
+        # Grant 2 PASS: reads exactly the Grant 1 custody artifacts back from disk.
+        pass_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+                                                    "synthetic-a-i23-grant2-pass")
+        pass_stubs = synthetic_a1_stubs(pass_context.table, runtime_inputs)
+        pass_status = A1H._run_grant2!(pass_context;
+            kernel_evaluator=pass_stubs.kernel_evaluator,
+            nlo_evaluator=pass_stubs.nlo_evaluator,
+            fit_evaluator=pass_stubs.fit_evaluator,
+            rate_evaluator=pass_stubs.rate_evaluator,
+            grid_reference=pass_stubs.grid_reference,
+            runtime_input_provider=provider)
+        @test pass_status == 0
+        checks = A1S3.parse_step3_json(read(joinpath(pass_context.output_root,
+            "records", "grant2-verdict.json")))["checks"]
+        @test checks["A1-1"]["status"] == "PASS"
+        @test checks["A1-2"]["status"] == "PASS"
+        @test checks["A1-3"]["status"] == "PASS"
+        @test checks["A1-4"]["status"] == "PASS"
+        @test checks["A1-6"]["status"] == "PASS"
+        @test checks["A1-7"]["status"] == "PASS"
+        @test checks["A1-8"]["status"] == "PASS"
+        @test checks["A1-5"]["status"] == "UNGATED"
+        @test !iszero(A1H._parse_c2_scalar(checks["A1-3"]["details"]["D"]))
+        pass_verdict = A1S3.parse_step3_json(read(joinpath(pass_context.output_root,
+            "records", "grant2-verdict.json")))
+        @test pass_verdict["joint"]["status"] == "PASS"
+        @test isfile(joinpath(pass_context.ledger_root, "team-evidence", "step3",
+            "a1", "attempts", string(A1H.WORK_ID,
+                "-grant-2-synthetic-a-i23-grant2-pass.json")))
+        @test [event["phase"] for event in pass_context.recorder.events] ==
+              [phase for phase in A1H.GRANT2_PHASES for _ in 1:2]
+        @test issorted([event["timestamp_utc"] for event in pass_context.recorder.events])
+        @test [event["sequence"] for event in pass_context.recorder.events] ==
+              collect(1:length(pass_context.recorder.events))
+        pass_exit = A1S3.parse_step3_json(read(joinpath(pass_context.output_root,
+            "records", "grant2-exit.json")))
+        @test pass_exit["exit_status"] == 0
+        @test pass_stubs.rate_calls[] > 200_000
+        @test pass_stubs.kernel_calls[] == 0
+        @test pass_stubs.nlo_calls[] == 77
+        @test pass_stubs.fit_calls[] == 1899
+        @test pass_stubs.grid_reference_calls[] == 39
+        pass_text = synthetic_a1_record_text(pass_context.output_root)
+        @test !occursin(root, pass_text)
+        @test !occursin("census_root_value", pass_text)
+        @test !occursin("CENSUS_ROOT_VALUE_SENTINEL", pass_text)
+
+        # A1-3 numeric failure closes the run; all later checks are NOT_RUN.
+        failure_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+            "synthetic-a-i23-grant2-a1-3-failure")
+        failure_stubs = synthetic_a1_stubs(failure_context.table, runtime_inputs)
+        bad_reference = (alpha, spin, r_g, inputs) -> begin
+            low = A1H._table_low_rate(failure_context.table, alpha, spin,
+                                      A1S3.PREREGISTERED_NODE_MASS_MSUN)
+            (; status=:FINITE, w_eV=2 * low, detail=:synthetic_failure)
+        end
+        failure_status = A1H._run_grant2!(failure_context;
+            kernel_evaluator=failure_stubs.kernel_evaluator,
+            nlo_evaluator=failure_stubs.nlo_evaluator,
+            fit_evaluator=failure_stubs.fit_evaluator,
+            rate_evaluator=failure_stubs.rate_evaluator,
+            grid_reference=bad_reference,
+            runtime_input_provider=provider)
+        @test failure_status == 0
+        failure_verdict = A1S3.parse_step3_json(read(joinpath(failure_context.output_root,
+            "records", "grant2-verdict.json")))
+        failure_checks = failure_verdict["checks"]
+        @test failure_checks["A1-3"]["status"] == "FAIL"
+        @test all(failure_checks[id]["status"] == "NOT_RUN"
+                  for id in ("A1-2", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8"))
+        @test failure_verdict["coverage"]["status"] == "NOT_RUN"
+        @test failure_stubs.rate_calls[] == 0
+        @test A1S3.parse_step3_json(read(joinpath(failure_context.output_root,
+            "records", "grant2-exit.json")))["exit_status"] == 0
+
+        # All 39 seam comparisons pass, but a non-formable D closes the run.
+        d_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+            "synthetic-a-i23-grant2-d-not-formable")
+        d_stubs = synthetic_a1_stubs(d_context.table, runtime_inputs)
+        no_d = seams -> nothing
+        d_status = A1H._run_grant2!(d_context;
+            kernel_evaluator=d_stubs.kernel_evaluator,
+            nlo_evaluator=d_stubs.nlo_evaluator,
+            fit_evaluator=d_stubs.fit_evaluator,
+            rate_evaluator=d_stubs.rate_evaluator,
+            grid_reference=d_stubs.grid_reference,
+            seam_discrepancy_evaluator=no_d,
+            runtime_input_provider=provider)
+        @test d_status == 0
+        d_check = A1S3.parse_step3_json(read(joinpath(d_context.output_root,
+            "checks", "A1-3.json")))
+        d_details = d_check["details"]
+        @test all(row["status"] == "PASS" for row in d_details["results"])
+        @test isnothing(d_details["D"])
+        @test d_check["status"] == "FAIL"
+        d_verdict = A1S3.parse_step3_json(read(joinpath(d_context.output_root,
+            "records", "grant2-verdict.json")))
+        @test d_verdict["checks"]["A1-2"]["status"] == "NOT_RUN"
+
+        # The defensive second D read can become unavailable after A1-3 passes.
+        d_unavailable_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i23-grant2-seam-d-unavailable")
+        d_unavailable_stubs = synthetic_a1_stubs(d_unavailable_context.table, runtime_inputs)
+        d_calls = Ref(0)
+        intermittent_d = seams -> begin
+            d_calls[] += 1
+            d_calls[] == 1 ? A1H._seam_discrepancy(seams) : nothing
+        end
+        unavailable_status = A1H._run_grant2!(d_unavailable_context;
+            kernel_evaluator=d_unavailable_stubs.kernel_evaluator,
+            nlo_evaluator=d_unavailable_stubs.nlo_evaluator,
+            fit_evaluator=d_unavailable_stubs.fit_evaluator,
+            rate_evaluator=d_unavailable_stubs.rate_evaluator,
+            grid_reference=d_unavailable_stubs.grid_reference,
+            seam_discrepancy_evaluator=intermittent_d,
+            runtime_input_provider=provider)
+        @test unavailable_status == 0
+        unavailable_check = A1S3.parse_step3_json(read(joinpath(
+            d_unavailable_context.output_root, "checks", "A1-3.json")))
+        @test d_calls[] == 2
+        @test unavailable_check["status"] == "FAIL"
+        @test unavailable_check["details"]["reason"] ==
+              "D could not be represented as an exact Arb value"
+        unavailable_verdict = A1S3.parse_step3_json(read(joinpath(
+            d_unavailable_context.output_root, "records", "grant2-verdict.json")))
+        @test unavailable_verdict["checks"]["A1-2"]["status"] == "NOT_RUN"
+    end
+end
+
+@testset "CYAX-0252 A1 N25-2 comparison failures" begin
+    runtime_inputs = synthetic_a1_end_to_end_inputs()
+    table = synthetic_full_a1_table(matching_synthetic_r=true)
+    seam_discrepancy = Nemo.ArbField(402)(Nemo.QQ(aq(1, 100)))
+    rows = A1H._unique_census_rows(runtime_inputs.rows)
+    rate_calls = Ref(0)
+    good_rate = (input, local_table, local_runtime, discrepancy, lookup;
+                 projection_cache) -> begin
+        rate_calls[] += 1
+        A1S3.RateResult(:finite, :synthetic, 1.0, 1.0, 1.0, 0.5, 0.0,
+                        nothing, false, :synthetic)
+    end
+    good_fit = (alpha, spin, r_g, fits) -> 1.0
+    good_nlo = (node, mass) -> 1.0
+    base_context = (table, options=Dict{String,String}())
+
+    fit_missing = Ref(false)
+    fit_missing_evaluator = (alpha, spin, r_g, fits) -> begin
+        fit_missing[] && return nothing
+        fit_missing[] = true
+        1.0
+    end
+    missing_fit_result = A1H._a1_fit_and_nodes(base_context, runtime_inputs,
+        seam_discrepancy; census_rows=rows, rate_evaluator=good_rate,
+        fit_evaluator=fit_missing_evaluator, nlo_evaluator=good_nlo)
+    @test missing_fit_result.check.status == :FAIL
+    @test any(item -> item["diagnosis"] == "FIT_REFERENCE_UNAVAILABLE",
+        missing_fit_result.check.details["superrad_fit"]["results"])
+
+    missing_nlo_result = A1H._a1_fit_and_nodes(base_context, runtime_inputs,
+        seam_discrepancy; census_rows=rows, rate_evaluator=good_rate,
+        fit_evaluator=good_fit, nlo_evaluator=(node, mass) -> nothing)
+    @test missing_nlo_result.check.status == :FAIL
+    @test any(item -> item["diagnosis"] == "NLO_REFERENCE_UNAVAILABLE",
+        missing_nlo_result.check.details["nlo"]["results"])
+
+    nonfinite_once = Ref(false)
+    nonfinite_rate = (input, local_table, local_runtime, discrepancy, lookup;
+                      projection_cache) -> begin
+        if !nonfinite_once[]
+            nonfinite_once[] = true
+            return A1S3.RateResult(:finite, :synthetic, Inf, 1.0, 1.0, 0.5,
+                0.0, nothing, false, :synthetic_nonfinite)
+        end
+        A1S3.RateResult(:finite, :synthetic, 1.0, 1.0, 1.0, 0.5, 0.0,
+                        nothing, false, :synthetic)
+    end
+    nonfinite_result = A1H._a1_fit_and_nodes(base_context, runtime_inputs,
+        seam_discrepancy; census_rows=rows, rate_evaluator=nonfinite_rate,
+        fit_evaluator=good_fit, nlo_evaluator=good_nlo)
+    @test nonfinite_result.check.status == :FAIL
+    @test nonfinite_result.check.details["superrad_fit"]["unavailable"] >= 1
+    @test rate_calls[] > 0
 end

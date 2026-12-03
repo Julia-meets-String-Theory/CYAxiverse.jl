@@ -94,6 +94,21 @@ Base.showerror(io::IO, err::A1Error) = print(io, err.category, ": ", err.detail)
 function exact_rational(value)
     if value isa Rational
         return BigRational(BigInt(numerator(value)), BigInt(denominator(value)))
+    elseif value isa AbstractDict
+        Set(keys(value)) == Set(("numerator", "denominator")) ||
+            throw(A1Error(:INVALID_RATIONAL, "rational record fields differ"))
+        numerator_text = value["numerator"]
+        denominator_text = value["denominator"]
+        numerator_text isa AbstractString && denominator_text isa AbstractString ||
+            throw(A1Error(:INVALID_RATIONAL, "rational record values must be strings"))
+        occursin(r"^(?:0|-?[1-9][0-9]*)$", numerator_text) &&
+            occursin(r"^[1-9][0-9]*$", denominator_text) ||
+            throw(A1Error(:INVALID_RATIONAL, "rational record integers are not canonical"))
+        numerator_value = parse(BigInt, numerator_text)
+        denominator_value = parse(BigInt, denominator_text)
+        gcd(abs(numerator_value), denominator_value) == 1 ||
+            throw(A1Error(:INVALID_RATIONAL, "rational record must be reduced"))
+        return numerator_value // denominator_value
     elseif value isa Integer
         return BigInt(value) // BigInt(1)
     elseif value isa AbstractString
@@ -293,10 +308,13 @@ end
 function _json_safe(value)
     value === nothing && return nothing
     value isa Bool && return value
+    value isa BigInt && return string(value)
     value isa Integer && return value
     value isa Symbol && return String(value)
     value isa AbstractString && return String(value)
-    value isa Rational && return string(numerator(value), "/", denominator(value))
+    value isa Rational && return Dict{String,String}(
+        "numerator" => string(numerator(value)),
+        "denominator" => string(denominator(value)))
     value isa Nemo.ArbFieldElem && return S3.canonical_scalar(value)
     value isa Nemo.AcbFieldElem && return S3.canonical_scalar(value)
     value isa AbstractFloat && return repr(value)
@@ -708,7 +726,8 @@ end
 function a1_check_3(seam_comparisons::AbstractVector;
                     reference_limit=BigInt(1)//BigInt(100),
                     b_int=BigInt(1)//BigInt(1000),
-                    expected_count::Union{Nothing,Integer}=39)
+                    expected_count::Union{Nothing,Integer}=39,
+                    seam_discrepancy_evaluator::Function=_seam_discrepancy)
     results = Any[]
     failures = 0
     unavailable = 0
@@ -749,7 +768,8 @@ function a1_check_3(seam_comparisons::AbstractVector;
     count_ok = isnothing(expected_count) || length(seam_comparisons) == expected_count
     status = !isempty(seam_comparisons) && failures == 0 && unavailable == 0 && count_ok ?
         :PASS : :FAIL
-    discrepancy = status == :PASS ? _seam_discrepancy(seam_comparisons) : nothing
+    discrepancy = status == :PASS ?
+        seam_discrepancy_evaluator(seam_comparisons) : nothing
     isnothing(discrepancy) && (status = :FAIL)
     return _check_result("A1-3", status; results, failed=failures, unavailable,
         count=length(seam_comparisons), expected_count, count_ok,
@@ -2148,8 +2168,12 @@ function _point_rate_input(alpha, spin::Rational, mass::Rational;
         omega_h, threshold; mass_msun=exact_mass, alpha25_eV25=alpha25)
 end
 
+_a1_production_kernel_evaluator(node, job, context) =
+    S3.production_kernel_job(node, job, context)
+
 function _direct_kernel(node::S3.TensorNode, mass::Rational;
-                        job_runner::Function=(input, job) -> S3.solve_kernel_job(input, job))
+                        job_runner::Union{Nothing,Function}=nothing,
+                        kernel_evaluator::Function=_a1_production_kernel_evaluator)
     field = Nemo.ArbField(402)
     exact_mass = exact_rational(mass)
     mu = S3._node_mu_eV(node, exact_mass, 402)
@@ -2157,7 +2181,10 @@ function _direct_kernel(node::S3.TensorNode, mass::Rational;
     input = S3.KernelInput(exact_mass, node.alpha, node.spin)
     observations = Any[]
     for job in S3.KERNEL_JOBS
-        result = job_runner(input, job)
+        result = isnothing(job_runner) ?
+            kernel_evaluator(node, job,
+                (mass_msun=exact_mass, mu_eV=mu, threshold_eV=threshold)) :
+            job_runner(input, job)
         observation = result isa S3.KernelJobResult ? S3.kernel_observation(result) : result
         observation isa S3.KernelObservation ||
             throw(A1Error(:INVALID_KERNEL_CALLBACK, "fixture job runner returned an invalid observation"))
@@ -2182,13 +2209,14 @@ function _fixture_coordinates(table, runtime_inputs)
 end
 
 function _qualify_fixtures(table, runtime_inputs;
-                           job_runner::Function=(input, job) -> S3.solve_kernel_job(input, job),
+                           job_runner::Union{Nothing,Function}=nothing,
+                           kernel_evaluator::Function=_a1_production_kernel_evaluator,
                            mass::Rational=S3.PREREGISTERED_NODE_MASS_MSUN)
     fixtures = Dict{Tuple{BigRational,BigRational},S3.NodeBuildResult}()
     for point in _fixture_coordinates(table, runtime_inputs)
         key = (point.alpha, point.spin)
         node = S3.TensorNode(point.id, point.alpha, point.spin)
-        fixtures[key] = _direct_kernel(node, mass; job_runner)
+        fixtures[key] = _direct_kernel(node, mass; job_runner, kernel_evaluator)
     end
     return fixtures
 end
@@ -2989,7 +3017,7 @@ function _write_exit_record!(output_root, grant::Symbol, run_id::AbstractString,
 end
 
 function _table_job_record(table)
-    return [Dict("node_id" => row.node.id,
+    return _json_safe([Dict("node_id" => row.node.id,
         "alpha" => row.node.alpha, "spin" => row.node.spin,
         "status" => String(row.status), "failure" => row.failure,
         "jobs" => [Dict("precision" => job.diagnostics.precision,
@@ -2999,10 +3027,12 @@ function _table_job_record(table)
         "pairs" => [Dict("left_job" => pair.left_job, "right_job" => pair.right_job,
                          "kind" => String(pair.kind), "status" => String(pair.status),
                          "detail" => String(pair.detail)) for pair in row.pairs])
-        for row in table.rows]
+        for row in table.rows])
 end
 
-function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_inputs)
+function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_inputs;
+                                   kernel_evaluator::Function=_a1_production_kernel_evaluator,
+                                   r_table_grid::S3.GridSpec=S3.FROZEN_GRID)
     options = context.options
     code_identity = context.code_identity
     table_ref = Ref{Any}(nothing)
@@ -3016,15 +3046,23 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
         nothing
     end)
     _phase!(recorder, "table_build_end", () -> begin
-        table = S3.build_production_r_table(runtime_inputs.node_list, S3.FROZEN_GRID;
-            builder_identity=code_identity.builder,
-            kernel_config_identity=code_identity.kernel_config,
-            comparison_bits=402)
+        table = if kernel_evaluator === _a1_production_kernel_evaluator &&
+                   r_table_grid === S3.FROZEN_GRID
+            S3.build_production_r_table(runtime_inputs.node_list, S3.FROZEN_GRID;
+                builder_identity=code_identity.builder,
+                kernel_config_identity=code_identity.kernel_config,
+                comparison_bits=402)
+        else
+            S3.build_r_table(runtime_inputs.node_list, r_table_grid;
+                expected_identity_sha256=r_table_grid.identity_sha256,
+                builder_identity=code_identity.builder,
+                kernel_config_identity=code_identity.kernel_config,
+                kernel_job=kernel_evaluator, comparison_bits=402)
+        end
         table_ref[] = table
-        _write_exclusive(_safe_join(context.output_root, "records/grant1-jobs.json"),
-            vcat(S3._canonical_json_bytes(Dict("schema" => "cyax-0252-a1-jobs-v1",
-                "work_id" => WORK_ID, "run_id" => context.grant["run_id"],
-                "nodes" => _table_job_record(table))), UInt8('\n')))
+        write_record!(context.output_root, "records/grant1-jobs.json", Dict(
+            "schema" => "cyax-0252-a1-jobs-v1", "work_id" => WORK_ID,
+            "run_id" => context.grant["run_id"], "nodes" => _table_job_record(table)))
         nothing
     end)
     table = table_ref[]
@@ -3066,7 +3104,7 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
     qualification = Ref{Any}(nothing)
     qualification_sha = Ref{String}("")
     _phase!(recorder, "fixture_and_seam_qualification", () -> begin
-        fixtures = _qualify_fixtures(table, runtime_inputs)
+        fixtures = _qualify_fixtures(table, runtime_inputs; kernel_evaluator)
         record = Dict("schema" => "cyax-0252-a1-grant1-qualification-v2",
             "work_id" => WORK_ID, "run_id" => context.grant["run_id"],
             "fixtures" => _fixture_qualification_records(fixtures))
@@ -3092,7 +3130,10 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
     return (table, frozen, qualified, custody_sha)
 end
 
-function _run_grant1!(context)
+function _run_grant1!(context;
+                      kernel_evaluator::Function=_a1_production_kernel_evaluator,
+                      runtime_input_provider::Function=_load_runtime_inputs,
+                      r_table_grid::S3.GridSpec=S3.FROZEN_GRID)
     recorder = context.recorder
     scratch = nothing
     state = nothing
@@ -3101,7 +3142,7 @@ function _run_grant1!(context)
             runtime_identity = _runtime_identity(normpath(joinpath(@__DIR__, "..", "..")))
             write_record!(context.output_root, "records/runtime-identity.json", runtime_identity)
             scratch = context.preflight.run_scratch_root
-            loaded = _load_runtime_inputs(context, scratch, :grant1)
+            loaded = runtime_input_provider(context, scratch, :grant1)
             write_record!(context.output_root, "records/grant1-inputs.json", Dict(
                 "schema" => "cyax-0252-a1-inputs-v1", "selection" => loaded.identity,
                 "fits" => loaded.fit_identity, "grid" => loaded.grid_identity,
@@ -3110,7 +3151,8 @@ function _run_grant1!(context)
             (runtime_identity=runtime_identity, inputs=loaded)
         end)
         runtime_inputs = loaded_state.inputs
-        state = _grant1_build_and_qualify!(context, recorder, runtime_inputs)
+        state = _grant1_build_and_qualify!(context, recorder, runtime_inputs;
+            kernel_evaluator, r_table_grid)
         _phase!(recorder, "evidence_custody_handoff", () -> begin
             write_record!(context.output_root, "records/grant1-handoff.json", Dict(
                 "schema" => "cyax-0252-a1-grant1-handoff-v1", "work_id" => WORK_ID,
@@ -3158,7 +3200,14 @@ function _tally_record(tally, ordinal::Integer, point)
         "unresolved_weight" => string(tally.unresolved_weight))
 end
 
-function _run_grant2!(context)
+function _run_grant2!(context;
+                      kernel_evaluator::Function=_a1_production_kernel_evaluator,
+                      nlo_evaluator::Function=_nlo_node_value,
+                      fit_evaluator::Function=_fit_rate,
+                      rate_evaluator::Function=_production_result,
+                      grid_reference::Function=_grid_reference,
+                      seam_discrepancy_evaluator::Function=_seam_discrepancy,
+                      runtime_input_provider::Function=_load_runtime_inputs)
     recorder = context.recorder
     try
         loaded_state = _phase!(recorder, "input_and_geometry_verification", () -> begin
@@ -3173,7 +3222,7 @@ function _run_grant2!(context)
                             "qualification_record_sha256" =>
                                 context.custody["qualification_record_sha256"]))
             scratch = context.preflight.run_scratch_root
-            loaded = _load_runtime_inputs(context, scratch, :grant2)
+            loaded = runtime_input_provider(context, scratch, :grant2)
             _verify_fixture_coverage(context.table, loaded,
                                      context.grant1_qualification.fixtures)
             write_record!(context.output_root, "records/grant2-inputs.json",
@@ -3230,9 +3279,10 @@ function _run_grant2!(context)
         _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-3",
             closed_reason, () -> begin
                 seams = _seam_comparisons(context.table, runtime_inputs,
-                    context.grant1_qualification.fixtures; projection_cache)
-                check = a1_check_3(seams)
-                discrepancy = check.status == :PASS ? _seam_discrepancy(seams) : nothing
+                    context.grant1_qualification.fixtures; projection_cache, grid_reference)
+                check = a1_check_3(seams; seam_discrepancy_evaluator)
+                discrepancy = check.status == :PASS ?
+                    seam_discrepancy_evaluator(seams) : nothing
                 if check.status == :PASS && isnothing(discrepancy)
                     check = _check_result("A1-3", :FAIL;
                         reason="D could not be represented as an exact Arb value")
@@ -3248,7 +3298,8 @@ function _run_grant2!(context)
                     throw(A1Error(:SEAM_DISCREPANCY_UNAVAILABLE,
                         "A1-2 requires the exact Grant 2 A1-3 discrepancy"))
                 fit_state[] = _a1_fit_and_nodes(context, runtime_inputs,
-                    seam.discrepancy; projection_cache)
+                    seam.discrepancy; projection_cache, nlo_evaluator,
+                    fit_evaluator, rate_evaluator)
                 fit_state[].check
             end)
 
@@ -3259,7 +3310,7 @@ function _run_grant2!(context)
                     seam.seams, context.grant1_qualification.fixtures;
                     seam_discrepancy=seam.discrepancy,
                     w_lookup=S3.production_w_lookup(runtime_inputs.w_index),
-                    projection_cache)
+                    projection_cache, rate_evaluator)
                 check = a1_check_4(grid_rows)
                 grid_state[] = (rows=grid_rows, check)
                 check
@@ -3274,7 +3325,7 @@ function _run_grant2!(context)
         _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-7",
             closed_reason, () -> begin
                 population_state[] = _population_evidence(runtime_inputs, context.table,
-                    seam_state[].discrepancy; projection_cache)
+                    seam_state[].discrepancy; projection_cache, rate_evaluator)
                 population_state[].check
             end)
 
