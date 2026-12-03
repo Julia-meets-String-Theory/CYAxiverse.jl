@@ -2418,7 +2418,10 @@ end
 
 function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
                            projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
-                           census_rows=nothing)
+                           census_rows=nothing,
+                           nlo_evaluator::Function=_nlo_node_value,
+                           fit_evaluator::Function=_fit_rate,
+                           rate_evaluator::Function=_production_result)
     table = context.table
     options = context.options
     w_lookup = S3.production_w_lookup(runtime_inputs.w_index)
@@ -2431,16 +2434,17 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
     for row in table.rows
         node = row.node
         input = _point_rate_input(node.alpha, node.spin, mass)
-        result = _production_result(input, table, runtime_inputs,
-                                    seam_discrepancy, w_lookup; projection_cache)
-        fit = _fit_rate(node.alpha, node.spin,
-                        WP.c13_g_ev_inverse_per_msun() * mass, runtime_inputs.fits)
+        result = rate_evaluator(input, table, runtime_inputs,
+                                seam_discrepancy, w_lookup; projection_cache)
+        fit = fit_evaluator(node.alpha, node.spin,
+                            WP.c13_g_ev_inverse_per_msun() * mass,
+                            runtime_inputs.fits)
         fit_status = result.status == :finite && !isnothing(fit) ? :present : :reference_limited
         fit_diagnosis = result.status != :finite ? result.detail :
             isnothing(fit) ? :FIT_REFERENCE_UNAVAILABLE : :none
         push!(fit_comparisons, A1RateComparison(string("node-", node.id), fit_status,
             result.w_eV, fit, "node"; diagnosis=fit_diagnosis))
-        nlo = _nlo_node_value(node, mass)
+        nlo = nlo_evaluator(node, mass)
         nlo_status = result.status == :finite && !isnothing(nlo) ? :present : :reference_limited
         nlo_diagnosis = result.status != :finite ? result.detail :
             isnothing(nlo) ? :NLO_REFERENCE_UNAVAILABLE : :none
@@ -2496,10 +2500,10 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
     for row in rows
         input = _point_rate_input(replay_mu, row.spin, row.mass_msun;
             mu_key=replay_key, mu_point=replay_point, row_id=row.row_id)
-        result = _production_result(input, table, runtime_inputs,
-                                    seam_discrepancy, w_lookup; projection_cache)
+        result = rate_evaluator(input, table, runtime_inputs,
+                                seam_discrepancy, w_lookup; projection_cache)
         r_g = WP.c13_g_ev_inverse_per_msun() * row.mass_msun
-        fit = _fit_rate(input.alpha, row.spin, r_g, runtime_inputs.fits)
+        fit = fit_evaluator(input.alpha, row.spin, r_g, runtime_inputs.fits)
         status = result.status == :finite && !isnothing(fit) ? :present : :reference_limited
         push!(fit_comparisons, A1RateComparison(string("census-row-", row.row_id),
             status, result.w_eV, fit, "census";

@@ -41,17 +41,20 @@ function synthetic_a1_table()
         kernel_config_identity=sha_token('b'), comparison_bits=402)
 end
 
-function synthetic_full_a1_table()
+function synthetic_full_a1_table(; matching_synthetic_r::Bool=false)
     nodes = [A1S3.TensorNode("fixture-node-$index", alpha, spin)
         for (index, (alpha, spin)) in enumerate(
             [(alpha, spin) for alpha in A1H.A1_NODE_ALPHAS for spin in A1H.A1_SPINS])]
     node_list = A1S3.synthetic_node_list(nodes)
     grid = A1S3.GridSpec(A1H.A1_NODE_ALPHAS, A1H.A1_SPINS, 77,
                          node_list.content_sha256)
-    kernel_job = (node, job, context) -> A1S3.KernelObservation(
-        :ROOT_QUALIFIED, context.mu_eV / 2,
-        context.mu_eV * node.alpha^8 * node.spin / 48;
-        diagnostics=(synthetic=true, job=[job.bits, job.depth]))
+    kernel_job = (node, job, context) -> begin
+        growth = matching_synthetic_r ?
+            context.mu_eV * node.alpha^8 * node.spin / 48 : context.mu_eV / 2
+        growth *= 1 + BigInt(job.depth)//BigInt(10)^9
+        A1S3.KernelObservation(:ROOT_QUALIFIED, context.mu_eV / 2, growth;
+            diagnostics=(synthetic=true, job=[job.bits, job.depth]))
+    end
     return A1S3.build_r_table(node_list, grid;
         expected_identity_sha256=node_list.content_sha256,
         mass_for_node=node -> aq(1),
@@ -65,8 +68,9 @@ function synthetic_fixture_runner(input, job)
     node = A1S3.TensorNode(A1H._coordinate_id((input.alpha, input.spin)),
                            input.alpha, input.spin)
     mu = A1S3._node_mu_eV(node, input.mass_msun, 402)
-    return A1S3.KernelObservation(:ROOT_QUALIFIED, mu / 2,
-        mu * input.alpha^8 * input.spin / 48;
+    growth = mu * input.alpha^8 * input.spin / 48 *
+             (1 + BigInt(job.depth)//BigInt(10)^9)
+    return A1S3.KernelObservation(:ROOT_QUALIFIED, mu / 2, growth;
         diagnostics=(synthetic=true, depth=job.depth, bits=job.bits))
 end
 
@@ -484,8 +488,8 @@ end
     @test length(table.rows) == 77
 end
 
-@testset "CYAX-0252 A1 production dispatch in checks and population" begin
-    table = synthetic_full_a1_table()
+@testset "CYAX-0252 A1 synthetic grant-2 paths and population" begin
+    table = synthetic_full_a1_table(matching_synthetic_r=true)
     grid, triangulations, fits = synthetic_a1_superrad()
     comparison_field = Nemo.ArbField(402)
     seam_discrepancy = comparison_field(Nemo.QQ(aq(1, 100)))
@@ -537,9 +541,104 @@ end
         synthetic_fixture_runner(input, job)
     end
     fixtures = A1H._qualify_fixtures(table, (heldouts=heldouts,);
-        job_runner=fixture_runner, mass=aq(1))
+        job_runner=fixture_runner, mass=A1S3.PREREGISTERED_NODE_MASS_MSUN)
     @test fixture_calls[] == 400
     comparison_runtime = merge(runtime, (heldouts=heldouts,))
+
+    seam_reference_calls = Ref(0)
+    synthetic_grid_reference = (alpha, spin, r_g, inputs) -> begin
+        seam_reference_calls[] += 1
+        low_rate = A1H._table_low_rate(table, alpha, spin,
+            A1S3.PREREGISTERED_NODE_MASS_MSUN)
+        (; status=:FINITE, w_eV=low_rate, detail=:synthetic_reference)
+    end
+    seam_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+    seam_rows = A1H._seam_comparisons(table, comparison_runtime, fixtures;
+        projection_cache=seam_cache, grid_reference=synthetic_grid_reference)
+    seam_check = A1H.a1_check_3(seam_rows)
+    @test length(seam_rows) == 39
+    @test seam_reference_calls[] == length(seam_rows)
+    @test seam_check.status == :PASS
+    @test seam_check.details["discrepancy_eligible"]
+    @test !isnothing(A1H._seam_discrepancy(seam_rows))
+
+    unavailable_grid_reference = (alpha, spin, r_g, inputs) -> nothing
+    unavailable_seams = A1H._seam_comparisons(table, comparison_runtime, fixtures;
+        grid_reference=unavailable_grid_reference)
+    unavailable_seam_check = A1H.a1_check_3(unavailable_seams)
+    @test unavailable_seam_check.status == :FAIL
+    @test !unavailable_seam_check.details["discrepancy_eligible"]
+    @test isnothing(unavailable_seam_check.details["D"])
+    @test isnothing(A1H._seam_discrepancy(unavailable_seams))
+
+    frozen_replay_mu = aq(27, 10^14)
+    fit_replay_point = A1S3.WP.MuPoint(frozen_replay_mu^25,
+        frozen_replay_mu, ["synthetic-frozen-replay"])
+    fit_replay_keys = A1S3.MuKey[A1S3.MuKey(frozen_replay_mu^25,
+        ["synthetic-frozen-replay"], 1)]
+    fit_mu_keys = A1S3.FrozenMuKeyList(fit_replay_keys, sha_token('d'),
+        "synthetic://a1-fit-replay-keys")
+    fit_runtime = merge(comparison_runtime, (mu_points=[fit_replay_point],
+        mu_keys=fit_mu_keys,
+        replay_key=A1S3.mu_key_for(fit_mu_keys, frozen_replay_mu^25)))
+    synthetic_census_rows = [(row_id=index,
+        mass_msun=A1S3.PREREGISTERED_NODE_MASS_MSUN, spin=aq(4, 5))
+        for index in 1:1822]
+    fit_evaluator_calls = Ref(0)
+    rate_evaluator_calls = Ref(0)
+    node_rate_calls = Ref(0)
+    census_rate_calls = Ref(0)
+    nlo_evaluator_calls = Ref(0)
+    synthetic_fit_evaluator = (alpha, spin, r_g, fits) -> begin
+        fit_evaluator_calls[] += 1
+        1.0
+    end
+    synthetic_nlo_evaluator = (node, mass) -> begin
+        nlo_evaluator_calls[] += 1
+        1.0
+    end
+    synthetic_node_rate = (input, local_table, local_runtime, discrepancy,
+                           lookup; projection_cache) -> begin
+        rate_evaluator_calls[] += 1
+        if isempty(input.mu_origins)
+            node_rate_calls[] += 1
+        else
+            census_rate_calls[] += 1
+        end
+        A1S3.RateResult(:finite, :synthetic, 1.0, 1.0, 1.0, 1.0,
+            0.0, nothing, false, :synthetic_rate)
+    end
+    fit_and_nodes = A1H._a1_fit_and_nodes(
+        (table=table, options=Dict{String,String}()), fit_runtime,
+        A1H._seam_discrepancy(seam_rows);
+        census_rows=synthetic_census_rows,
+        projection_cache=Dict{Tuple{Int,Int},A1S3.RTable}(),
+        fit_evaluator=synthetic_fit_evaluator,
+        nlo_evaluator=synthetic_nlo_evaluator,
+        rate_evaluator=synthetic_node_rate)
+    node_check = A1H.a1_check_6(fit_and_nodes.residuals)
+    @test fit_and_nodes.check.status == :PASS
+    @test fit_and_nodes.check.details["superrad_fit"]["count"] == 1899
+    @test fit_and_nodes.check.details["nlo"]["count"] == 77
+    @test fit_and_nodes.check.details["census_root_supplementary_comparison"] == "NONE_BOUND"
+    @test node_check.status == :PASS
+    @test length(fit_and_nodes.residuals) == 77
+    @test fit_evaluator_calls[] == 1899
+    @test rate_evaluator_calls[] == 1899
+    @test node_rate_calls[] == 77
+    @test census_rate_calls[] == 1822
+    @test nlo_evaluator_calls[] == 77
+
+    heldout_rows = A1H._heldout_comparisons(table, comparison_runtime, fixtures;
+        projection_cache=Dict{Tuple{Int,Int},A1S3.RTable}())
+    heldout_check = A1H.a1_check_8(heldout_rows;
+        node_coordinates=Set((node.alpha, node.spin) for node in table.node_list.nodes))
+    @test length(heldout_rows) == 60
+    @test all(row -> row.status == :present, heldout_rows)
+    @test heldout_check.status == :PASS
+    @test heldout_check.details["failed"] == 0
+    @test heldout_check.details["unavailable"] == 0
+
     comparison_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
     seams = A1H.A1SeamComparison[]
     grid_stub_calls = Ref(0)
@@ -558,11 +657,11 @@ end
     @test any(row -> row.status == :present, grid_rows)
 
     sample_rows = A1S3.WP.SampleRow[A1S3.WP.SampleRow(1, aq(1), aq(4, 5))]
-    replay_mu = aq(27, 10^14)
+    replay_mu = aq(31, 10^14)
     target_alpha = aq(1, 10)
     target_mu = target_alpha / (A1S3.WP.c13_g_ev_inverse_per_msun() * aq(1))
     mu_points = A1S3.WP.MuPoint[
-        A1S3.WP.MuPoint(replay_mu^25, replay_mu, ["synthetic-replay"]),
+        A1S3.WP.MuPoint(replay_mu^25, replay_mu, ["synthetic-nonfrozen-replay"]),
         A1S3.WP.MuPoint(target_mu^25, target_mu, ["synthetic-grid-branch"])]
     population_keys = A1S3.MuKey[A1S3.MuKey(point.mu25_ev25, point.origins, ordinal)
         for (ordinal, point) in enumerate(mu_points)]
@@ -571,6 +670,8 @@ end
         mu_keys=population_mu_keys, replay_mu,
         replay_key=A1S3.mu_key_for(population_mu_keys, replay_mu^25),
         w_index=empty_w_index))
+    @test replay_mu != aq(27, 10^14)
+    @test all(point -> point.mu_ev != aq(27, 10^14), population_runtime.mu_points)
     frozen_heldouts = [(id="frozen-heldout-$index", alpha=alpha, spin=spin)
         for (index, (alpha, spin)) in enumerate(
             [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
@@ -589,8 +690,12 @@ end
         for point in mu_points for row in sample_rows]
     @test all(coordinate -> coordinate ∉ frozen_coordinates, population_coordinates)
     population_grid_branch_hits = Ref(0)
+    population_evaluated_mu25 = A1BR[]
+    population_evaluated_nodes = Tuple{A1BR,A1BR}[]
     population_rate_evaluator = (input, local_table, local_runtime,
         discrepancy, lookup; projection_cache) -> begin
+            push!(population_evaluated_mu25, input.mu25_eV25)
+            push!(population_evaluated_nodes, (input.alpha25, input.spin))
             result = A1H._production_result(input, local_table, local_runtime,
                 discrepancy, lookup; projection_cache)
             result.source == :superrad_grid && (population_grid_branch_hits[] += 1)
@@ -604,6 +709,10 @@ end
     @test !isempty(population_cache)
     @test population.projection_cache_entries == length(population_cache)
     @test population_grid_branch_hits[] > 0
+    @test all(mu25 -> mu25 != aq(27, 10^14)^25, population_evaluated_mu25)
+    frozen_alpha25_coordinates = Set((alpha^25, spin) for (alpha, spin) in frozen_coordinates)
+    @test all(coordinate -> coordinate ∉ frozen_alpha25_coordinates,
+              population_evaluated_nodes)
 end
 
 @testset "CYAX-0252 A1 archive, phase and table custody helpers" begin
