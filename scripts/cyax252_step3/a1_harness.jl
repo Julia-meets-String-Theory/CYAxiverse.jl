@@ -20,7 +20,9 @@ const HARNESS_SCHEMA = "cyax-0252-a1-harness-v1"
 const TABLE_OBJECT_SCHEMA = "cyax-0252-a1-table-object-v1"
 const BUILD_RECORD_SCHEMA = "cyax-0252-a1-build-record-v1"
 const GRANT_RECORD_SCHEMA = "cyax-0252-a1-run-grant-v1"
-const INPUT_MANIFEST_SCHEMA = "cyax-0252-a1-input-manifest-v1"
+const INPUT_MANIFEST_SCHEMA = "cyax-0252-a1-input-manifest-v2"
+const CHECK_RECORD_SCHEMA = "cyax-0252-a1-check-v2"
+const JOINT_VERDICT_SCHEMA = "cyax-0252-a1-joint-verdict-v2"
 const CUSTODY_RECORD_SCHEMA = "cyax-0252-a1-grant1-custody-v1"
 const GRANT_EXPIRY_CEILING = "2027-01-08T23:59:59Z"
 const GRANT1_SCOPE = "grant1-build-qualify"
@@ -56,6 +58,10 @@ const GRANT2_PHASES = (
     "A1-1", "A1-3", "A1-2", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8",
     "NB-4_distinct_coverage_count", "tallies", "verdict_write", "exit")
 const A1_CHECK_IDS = ("A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A1-6", "A1-7", "A1-8")
+const A1_DIAGNOSTIC_STATUSES = (
+    :DIAGNOSTIC_PASS, :DIAGNOSTIC_FAIL, :DIAGNOSTIC_REFERENCE_LIMITED,
+    :DIAGNOSTIC_UNAVAILABLE, :DIAGNOSTIC_UNGATED,
+    :DIAGNOSTIC_TECHNICAL_FAILURE, :DIAGNOSTIC_NOT_RUN)
 const A1_IDENTITY_FIELDS = (
     "superrad_code", "superrad_data", "y_map", "kernel_config",
     "builder", "recipe", "node_list")
@@ -275,7 +281,8 @@ struct A1CheckResult
 end
 
 function _check_result(id::AbstractString, status::Symbol; details...)
-    status in (:PASS, :FAIL, :UNAVAILABLE, :UNGATED, :NOT_RUN) ||
+    status in (:PASS, :FAIL, :UNAVAILABLE, :UNGATED, :NOT_RUN,
+               A1_DIAGNOSTIC_STATUSES...) ||
         throw(ArgumentError("invalid A1 check status"))
     return A1CheckResult(String(id), status,
         Dict{String,Any}(String(key) => _json_safe(value) for (key, value) in pairs(details)))
@@ -618,7 +625,7 @@ function _zstd_decompress(compressed::AbstractVector{UInt8}, scratch_root::Abstr
     executable = _zstd_binary()
     scratch = _root_path(scratch_root)
     isdir(scratch) || throw(A1Error(:SCRATCH_UNAVAILABLE, "scratch root is unavailable"))
-    mktempdir(scratch) do directory
+    mktempdir(scratch; cleanup=false) do directory
         input = joinpath(directory, "asset.zst")
         output = joinpath(directory, "asset.cyaxt")
         write(input, compressed)
@@ -1208,13 +1215,34 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
                        coverage::A1CheckResult,
                        per_mu_tallies::AbstractVector;
                        expected_mu_count::Integer=111,
-                       unresolved_and_band_limit=BigInt(1)//BigInt(100))
+                       unresolved_and_band_limit=BigInt(1)//BigInt(100),
+                       closing_check::Union{Nothing,AbstractString}=nothing,
+                       closure_reason::Union{Nothing,AbstractString}=nothing)
     ids = getfield.(checks, :id)
     length(ids) == length(A1_CHECK_IDS) && Set(ids) == Set(A1_CHECK_IDS) &&
         all(count(==(id), ids) == 1 for id in A1_CHECK_IDS) ||
         throw(A1Error(:CHECK_SET_MISMATCH, "joint verdict requires each A1 check exactly once"))
-    allowed = all(check -> check.id == "A1-5" ? check.status == :UNGATED :
-                  check.status == :PASS, checks)
+    only(filter(check -> check.id == "A1-5", checks)).status == :UNGATED ||
+        throw(A1Error(:UNGATED_CHECK_MISMATCH, "A1-5 must remain ungated"))
+    gating_failures = [check for check in checks
+        if check.id != "A1-5" && !(check.status in A1_DIAGNOSTIC_STATUSES) &&
+           check.status != :PASS]
+    first_failure_index = findfirst(check -> check.id != "A1-5" &&
+        !(check.status in A1_DIAGNOSTIC_STATUSES) && check.status != :PASS, checks)
+    diagnostic_index = findfirst(check -> check.status in A1_DIAGNOSTIC_STATUSES, checks)
+    !isnothing(diagnostic_index) &&
+        (isnothing(first_failure_index) || diagnostic_index <= first_failure_index) &&
+        throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
+                      "diagnostic checks require a preceding gating failure"))
+    if !isnothing(first_failure_index)
+        for index in (first_failure_index + 1):length(checks)
+            check = checks[index]
+            (check.id == "A1-5" || check.status in A1_DIAGNOSTIC_STATUSES) ||
+                throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
+                              "checks after closure must be diagnostic"))
+        end
+    end
+    allowed = isempty(gating_failures)
     coverage.id == "NB-4" ||
         throw(A1Error(:CHECK_SET_MISMATCH, "joint verdict requires NB-4 coverage"))
     coverage_pass = coverage.status == :PASS
@@ -1231,11 +1259,35 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
                         band_plus_unresolved=unresolved_and_band,
                         limit=unresolved_and_band_limit, status=passed ? "PASS" : "FAIL"))
     end
+    if !isnothing(first_failure_index)
+        coverage.status in A1_DIAGNOSTIC_STATUSES ||
+            throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
+                          "NB-4 after closure must have a diagnostic status"))
+    elseif coverage.status in A1_DIAGNOSTIC_STATUSES
+        throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
+                      "NB-4 cannot be diagnostic before a gating failure"))
+    end
     passed = allowed && coverage_pass && cap_pass
+    observed_closing_check = if !isempty(gating_failures)
+        first(gating_failures).id
+    elseif !coverage_pass
+        "NB-4"
+    elseif !cap_pass
+        "A1-TALLIES"
+    else
+        nothing
+    end
+    closing_check_value = isnothing(closing_check) ? observed_closing_check : String(closing_check)
+    !isnothing(observed_closing_check) &&
+        closing_check_value != observed_closing_check &&
+        throw(A1Error(:CLOSING_CHECK_MISMATCH,
+                      "recorded closing check differs from the first failing gate"))
     return _check_result("A1-JOINT", passed ? :PASS : :FAIL;
         checks=Dict(check.id => String(check.status) for check in checks),
         coverage=String(coverage.status), per_mu_tallies=tallies,
         expected_mu_count, observed_mu_count=length(per_mu_tallies),
+        closing_check=closing_check_value,
+        closure_reason=isnothing(closure_reason) ? nothing : String(closure_reason),
         owner_disposition="PENDING", harness_result=passed ? "PASS" : "FAIL")
 end
 
@@ -1679,14 +1731,17 @@ function _validate_input_manifest(bytes::AbstractVector{UInt8}, options::Abstrac
         throw(A1Error(:RUN_ID_MISMATCH, "runtime input manifest run ID differs"))
     files = _required_object(manifest["files"], "runtime input files")
     required_roles = grant == :grant1 ?
-        Set(("selection_identity_zstd", "superrad_fits", "superrad_grid")) :
-        Set(("selection_identity_zstd", "superrad_fits", "superrad_grid", "public_sample",
-             "mu_keys_zstd", "w_run_record_zstd", "w_results_zstd"))
+        Set(("selection_identity_zstd", "superrad_fits", "superrad_grid",
+             "superrad_source")) :
+        Set(("selection_identity_zstd", "superrad_fits", "superrad_grid",
+             "superrad_source", "public_sample", "mu_keys_zstd",
+             "w_run_record_zstd", "w_results_zstd"))
     Set(keys(files)) == required_roles ||
         throw(A1Error(:INVALID_INPUT_MANIFEST, "runtime input role set differs from the grant"))
     static_digests = Dict(
         "superrad_fits" => S3.SUPERRAD_FITS_SHA256,
         "superrad_grid" => S3.SUPERRAD_GRID_SHA256,
+        "superrad_source" => S3.SUPERRAD_SOURCE_SHA256,
         "public_sample" => S3.SUPERRAD_PUBLIC_SAMPLE_SHA256,
         "w_run_record_zstd" => S3.FROZEN_W_IDENTITIES.run_record_compressed_sha256,
         "w_results_zstd" => S3.FROZEN_W_IDENTITIES.results_compressed_sha256)
@@ -1717,9 +1772,12 @@ function _validate_input_manifest(bytes::AbstractVector{UInt8}, options::Abstrac
             nothing
         end
         path = _safe_join(ledger_root, relative)
-        read_verified_bytes(path, digest, role)
         resolved[role] = (relative_path=relative, path, sha256=digest,
                           content_sha256=content_digest)
+    end
+    for role in sort!(collect(required_roles))
+        file = resolved[role]
+        read_verified_bytes(file.path, file.sha256, role)
     end
     return (document=manifest, files=resolved)
 end
@@ -1821,7 +1879,18 @@ function _verify_grant1_build_record(build_record::AbstractDict,
     return true
 end
 
-_verify_before_claim(verify::Function, claim::Function) = claim(verify())
+function _verify_before_claim(verify::Function, claim::Function;
+                             runtime_identity_check::Function=WP.runtime_identity,
+                             prepare::Function=identity)
+    try
+        runtime_identity_check()
+    catch
+        throw(A1Error(:RUNTIME_IDENTITY_MISMATCH,
+                      "Julia runtime identity check failed before attempt claim"))
+    end
+    verified = prepare(verify())
+    return claim(verified)
+end
 
 function _verify_cli_files(options::AbstractDict, grant::Symbol, entrypoint_file;
                            allow_bootstrap_output::Bool=false)
@@ -1969,7 +2038,8 @@ end
 function _run_scratch_root(context, grant::Symbol)
     suffix = grant == :grant1 ? "grant1" : "grant2"
     return mktempdir(_root_path(context.scratch_root);
-                     prefix=string(context.grant["run_id"], "-", suffix, "-"))
+                     prefix=string(context.grant["run_id"], "-", suffix, "-"),
+                     cleanup=false)
 end
 
 function _path_within_root(root::AbstractString, target::AbstractString)
@@ -2066,6 +2136,9 @@ end
 function _load_geometry_and_superrad(context, scratch_root::AbstractString)
     fits_file = context.manifest.files["superrad_fits"]
     grid_file = context.manifest.files["superrad_grid"]
+    source_file = context.manifest.files["superrad_source"]
+    source_bytes = read_verified_bytes(source_file.path, S3.SUPERRAD_SOURCE_SHA256,
+                                       "SuperRad source bytes")
     fits = S3.load_superrad_fits(fits_file.path;
                                   expected_sha256=S3.SUPERRAD_FITS_SHA256)
     grid = S3.load_superrad_grid(grid_file.path;
@@ -2083,7 +2156,8 @@ function _load_geometry_and_superrad(context, scratch_root::AbstractString)
                                        boundary_binding=:shared_hull)
     bound = S3.bind_superrad_triangulation_set(set, grid)
     S3.verify_superrad_triangulation_set(bound)
-    return (fits, grid, triangulations=bound,
+    return (fits, grid, triangulations=bound, superrad_source_bytes=source_bytes,
+            superrad_source_sha256=_sha256_bytes(source_bytes),
             geometry=Dict(role => Dict("relative_path" => value[1].relative_path,
                 "compressed_sha256" => value[1].compressed_sha256,
                 "plain_sha256" => value[1].plain_sha256)
@@ -2178,6 +2252,22 @@ end
 _a1_production_kernel_evaluator(node, job, context) =
     S3.production_kernel_job(node, job, context)
 
+function _guard_kernel_runtime_identity(result)
+    observation = result isa S3.KernelJobResult ? S3.kernel_observation(result) : result
+    observation isa S3.KernelObservation ||
+        throw(A1Error(:INVALID_KERNEL_CALLBACK,
+                      "kernel evaluator returned an invalid observation"))
+    diagnostics = observation.diagnostics
+    status = diagnostics isa AbstractDict ?
+        get(diagnostics, "kernel_status", get(diagnostics, :kernel_status, nothing)) :
+        hasproperty(diagnostics, :kernel_status) ?
+            getproperty(diagnostics, :kernel_status) : nothing
+    status in (:RUNTIME_IDENTITY_MISMATCH, "RUNTIME_IDENTITY_MISMATCH") &&
+        throw(A1Error(:RUNTIME_IDENTITY_MISMATCH,
+                      "kernel job runtime identity differs from the pre-entry runtime"))
+    return result
+end
+
 function _direct_kernel(node::S3.TensorNode, mass::Rational;
                         job_runner::Union{Nothing,Function}=nothing,
                         kernel_evaluator::Function=_a1_production_kernel_evaluator)
@@ -2192,6 +2282,7 @@ function _direct_kernel(node::S3.TensorNode, mass::Rational;
             kernel_evaluator(node, job,
                 (mass_msun=exact_mass, mu_eV=mu, threshold_eV=threshold)) :
             job_runner(input, job)
+        _guard_kernel_runtime_identity(result)
         observation = result isa S3.KernelJobResult ? S3.kernel_observation(result) : result
         observation isa S3.KernelObservation ||
             throw(A1Error(:INVALID_KERNEL_CALLBACK, "fixture job runner returned an invalid observation"))
@@ -2891,7 +2982,7 @@ function _verify_fixture_coverage(table, runtime_inputs, fixtures)
 end
 
 function _check_record(check::A1CheckResult; started_utc=nothing, finished_utc=nothing)
-    record = Dict{String,Any}("schema" => "cyax-0252-a1-check-v1",
+    record = Dict{String,Any}("schema" => CHECK_RECORD_SCHEMA,
                               "work_id" => WORK_ID, "id" => check.id,
                               "status" => String(check.status), "details" => check.details)
     isnothing(started_utc) || (record["started_utc"] = String(started_utc))
@@ -2903,11 +2994,12 @@ function _check_from_record(value, expected_id::AbstractString)
     record = _required_object(value, string("Grant 1 ", expected_id, " record"))
     Set(keys(record)) == Set(("schema", "work_id", "id", "status", "details")) ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, string(expected_id, " record fields differ")))
-    record["schema"] == "cyax-0252-a1-check-v1" &&
+    record["schema"] == CHECK_RECORD_SCHEMA &&
         record["work_id"] == WORK_ID && record["id"] == expected_id ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, string(expected_id, " record identity differs")))
     status = Symbol(_required_string(record, "status", string(expected_id, " status")))
-    status in (:PASS, :FAIL, :UNAVAILABLE, :UNGATED) ||
+    status in (:PASS, :FAIL, :UNAVAILABLE, :UNGATED, :NOT_RUN,
+               A1_DIAGNOSTIC_STATUSES...) ||
         throw(A1Error(:INVALID_CUSTODY_RECORD, string(expected_id, " status is invalid")))
     details = _required_object(record["details"], string(expected_id, " details"))
     return A1CheckResult(String(expected_id), status,
@@ -2924,16 +3016,82 @@ function _check_with_phase!(recorder, output_root, id::AbstractString, action::F
     return result
 end
 
+function _contains_reference_limited(value)
+    (value === :REFERENCE_LIMITED ||
+     (value isa AbstractString && value == "REFERENCE_LIMITED")) && return true
+    if value isa AbstractDict
+        return any(_contains_reference_limited, values(value))
+    elseif value isa NamedTuple
+        return any(_contains_reference_limited, values(value))
+    elseif value isa Tuple || value isa AbstractVector
+        return any(_contains_reference_limited, value)
+    end
+    return false
+end
+
+function _diagnostic_check(check::A1CheckResult)
+    status = check.status == :PASS ? :DIAGNOSTIC_PASS :
+        _contains_reference_limited(check.details) ?
+            :DIAGNOSTIC_REFERENCE_LIMITED :
+        check.status == :FAIL ? :DIAGNOSTIC_FAIL :
+        check.status == :UNAVAILABLE ? :DIAGNOSTIC_UNAVAILABLE :
+        check.status == :UNGATED ? :DIAGNOSTIC_UNGATED :
+        check.status == :NOT_RUN ? :DIAGNOSTIC_NOT_RUN : check.status
+    status in A1_DIAGNOSTIC_STATUSES ||
+        throw(A1Error(:INVALID_DIAGNOSTIC_STATUS,
+                      "post-closure check has an unsupported status"))
+    details = copy(check.details)
+    details["gating_status"] = String(check.status)
+    return A1CheckResult(check.id, status, details)
+end
+
+function _evaluate_ordered_result!(recorder, output_root, phase_id::AbstractString,
+                                   check_id::AbstractString,
+                                   closed_reason::Base.RefValue,
+                                   diagnostic_stopped::Base.RefValue{Bool},
+                                   action::Function)
+    result = _check_with_phase!(recorder, output_root, phase_id, () -> begin
+        was_closed = !isnothing(closed_reason[])
+        check_id == "A1-5" && return _check_result(check_id, :UNGATED)
+        if was_closed && diagnostic_stopped[] && check_id != "A1-5"
+            return _check_result(check_id, :DIAGNOSTIC_NOT_RUN;
+                                 reason="a prior diagnostic had a technical failure")
+        end
+        raw = try
+            result = action()
+            result isa A1CheckResult ||
+                throw(A1Error(:INVALID_CHECK_RESULT,
+                              "check callback returned an invalid result"))
+            result.id == check_id ||
+                throw(A1Error(:CHECK_ID_MISMATCH,
+                              "check callback returned a different ID"))
+            was_closed ? _diagnostic_check(result) : result
+        catch err
+            was_closed || rethrow()
+            diagnostic_stopped[] = true
+            return _check_result(check_id, :DIAGNOSTIC_TECHNICAL_FAILURE;
+                error_category=err isa A1Error ? String(err.category) : "TECHNICAL_FAILURE",
+                error_type=string(typeof(err)))
+        end
+        if was_closed
+            return raw
+        end
+        if raw.status != :PASS
+            closed_reason[] = string(check_id,
+                " failed; verdict is closed and remaining checks are diagnostic")
+        end
+        return raw
+    end)
+    return result
+end
+
 function _evaluate_ordered_check!(checks::AbstractVector{A1CheckResult}, recorder,
                                   output_root, id::AbstractString,
-                                  closed_reason::Base.RefValue, action::Function)
-    result = _check_with_phase!(recorder, output_root, id, () ->
-        isnothing(closed_reason[]) ? action() :
-            _not_run_check(id; reason=closed_reason[]))
+                                  closed_reason::Base.RefValue, action::Function;
+                                  diagnostic_stopped::Base.RefValue{Bool}=Ref(false))
+    result = _evaluate_ordered_result!(recorder, output_root, id, id,
+        closed_reason, diagnostic_stopped, action)
     push!(checks, result)
-    if isnothing(closed_reason[]) && result.status == :FAIL
-        closed_reason[] = string(id, " failed; subsequent check computation was closed")
-    end
     return result
 end
 
@@ -2975,9 +3133,10 @@ function _a1_identity_values(table, runtime_inputs, source_identity)
     recipe = _r_table_recipe()
     code = _computed_code_identities(source_identity)
     return Dict{String,String}(
-        "superrad_code" => S3.SUPERRAD_SOURCE_SHA256,
+        "superrad_code" => _sha256_bytes(runtime_inputs.superrad_source_bytes),
         "superrad_data" => _sha256_bytes(data_bytes),
-        "y_map" => S3.SUPERRAD_SOURCE_SHA256,
+        "y_map" => _record_sha(source_identity.file_sha256s[
+            "scripts/cyax252_step3/superrad.jl"], "verified y-map source digest"),
         "kernel_config" => code.kernel_config,
         "builder" => code.builder,
         "recipe" => _sha256_bytes(S3._canonical_json_bytes(recipe)),
@@ -3057,19 +3216,14 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
         nothing
     end)
     _phase!(recorder, "table_build_end", () -> begin
-        table = if kernel_evaluator === _a1_production_kernel_evaluator &&
-                   r_table_grid === S3.FROZEN_GRID
-            S3.build_production_r_table(runtime_inputs.node_list, S3.FROZEN_GRID;
-                builder_identity=code_identity.builder,
-                kernel_config_identity=code_identity.kernel_config,
-                comparison_bits=402)
-        else
-            S3.build_r_table(runtime_inputs.node_list, r_table_grid;
-                expected_identity_sha256=r_table_grid.identity_sha256,
-                builder_identity=code_identity.builder,
-                kernel_config_identity=code_identity.kernel_config,
-                kernel_job=kernel_evaluator, comparison_bits=402)
-        end
+        guarded_kernel_evaluator = (node, job, kernel_context) ->
+            _guard_kernel_runtime_identity(
+                kernel_evaluator(node, job, kernel_context))
+        table = S3.build_r_table(runtime_inputs.node_list, r_table_grid;
+            expected_identity_sha256=r_table_grid.identity_sha256,
+            builder_identity=code_identity.builder,
+            kernel_config_identity=code_identity.kernel_config,
+            kernel_job=guarded_kernel_evaluator, comparison_bits=402)
         table_ref[] = table
         write_record!(context.output_root, "records/grant1-jobs.json", Dict(
             "schema" => "cyax-0252-a1-jobs-v1", "work_id" => WORK_ID,
@@ -3150,10 +3304,13 @@ function _run_grant1!(context;
     state = nothing
     try
         loaded_state = _phase!(recorder, "input_and_geometry_verification", () -> begin
-            runtime_identity = _runtime_identity(normpath(joinpath(@__DIR__, "..", "..")))
+            runtime_identity = hasproperty(context, :runtime_identity) ?
+                context.runtime_identity :
+                _runtime_identity(normpath(joinpath(@__DIR__, "..", "..")))
             write_record!(context.output_root, "records/runtime-identity.json", runtime_identity)
             scratch = context.preflight.run_scratch_root
-            loaded = runtime_input_provider(context, scratch, :grant1)
+            loaded = hasproperty(context, :runtime_inputs) ? context.runtime_inputs :
+                runtime_input_provider(context, scratch, :grant1)
             write_record!(context.output_root, "records/grant1-inputs.json", Dict(
                 "schema" => "cyax-0252-a1-inputs-v1", "selection" => loaded.identity,
                 "fits" => loaded.fit_identity, "grid" => loaded.grid_identity,
@@ -3211,6 +3368,21 @@ function _tally_record(tally, ordinal::Integer, point)
         "unresolved_weight" => _json_safe(tally.unresolved_weight))
 end
 
+function _write_tallies_if_missing!(context, population_state, runtime_inputs)
+    relative = "records/per-mu-tallies.json"
+    isfile(_safe_join(context.output_root, relative)) && return nothing
+    tallies = isnothing(population_state) ? Any[] : population_state.tallies
+    points = isnothing(runtime_inputs) ? nothing : runtime_inputs.mu_points
+    records = isnothing(points) ? Any[] :
+        [_tally_record(tally, index, points[index]) for (index, tally) in enumerate(tallies)]
+    write_record!(context.output_root, relative, Dict(
+        "schema" => "cyax-0252-a1-per-mu-tallies-v1", "work_id" => WORK_ID,
+        "run_id" => context.grant["run_id"],
+        "status" => isempty(records) ? "NOT_RUN" : "COMPLETE",
+        "tallies" => records))
+    return nothing
+end
+
 function _run_grant2!(context;
                       nlo_evaluator::Function=_nlo_node_value,
                       fit_evaluator::Function=_fit_rate,
@@ -3218,11 +3390,17 @@ function _run_grant2!(context;
                       grid_reference::Function=_grid_reference,
                       seam_discrepancy_evaluator::Function=_seam_discrepancy,
                       ymap_evaluator::Function=S3.superrad_y,
-                      runtime_input_provider::Function=_load_runtime_inputs)
+                      runtime_input_provider::Function=_load_runtime_inputs,
+                      check_result_stubs::AbstractDict{String,<:Function}=Dict{String,Function}())
     recorder = context.recorder
+    runtime_inputs_ref = Ref{Any}(hasproperty(context, :runtime_inputs) ?
+                                  context.runtime_inputs : nothing)
+    population_state = Ref{Any}(nothing)
     try
         loaded_state = _phase!(recorder, "input_and_geometry_verification", () -> begin
-            runtime_identity = _runtime_identity(normpath(joinpath(@__DIR__, "..", "..")))
+            runtime_identity = hasproperty(context, :runtime_identity) ?
+                context.runtime_identity :
+                _runtime_identity(normpath(joinpath(@__DIR__, "..", "..")))
             write_record!(context.output_root, "records/runtime-identity.json", runtime_identity)
             write_record!(context.output_root, "records/grant2-grant1-custody.json",
                           Dict("schema" => "cyax-0252-a1-grant1-reference-v1",
@@ -3233,7 +3411,8 @@ function _run_grant2!(context;
                             "qualification_record_sha256" =>
                                 context.custody["qualification_record_sha256"]))
             scratch = context.preflight.run_scratch_root
-            loaded = runtime_input_provider(context, scratch, :grant2)
+            loaded = hasproperty(context, :runtime_inputs) ? context.runtime_inputs :
+                runtime_input_provider(context, scratch, :grant2)
             _verify_fixture_coverage(context.table, loaded,
                                      context.grant1_qualification.fixtures)
             write_record!(context.output_root, "records/grant2-inputs.json",
@@ -3242,6 +3421,7 @@ function _run_grant2!(context;
         end)
         runtime_identity = loaded_state.runtime_identity
         runtime_inputs = loaded_state.inputs
+        runtime_inputs_ref[] = runtime_inputs
         table_identity = _phase!(recorder, "frozen_table_digest_verification", () -> begin
             canonical_path = _safe_join(dirname(dirname(abspath(context.options["--grant1-custody"]))),
                 _safe_relative_path(context.custody["table_canonical_reference"]))
@@ -3270,15 +3450,20 @@ function _run_grant2!(context;
 
         checks = A1CheckResult[]
         closed_reason = Ref{Union{Nothing,String}}(nothing)
+        diagnostic_stopped = Ref(false)
         projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
         seam_state = Ref{Any}(nothing)
         fit_state = Ref{Any}(nothing)
         grid_state = Ref{Any}(nothing)
         heldout_state = Ref{Any}(nothing)
-        population_state = Ref{Any}(nothing)
+        stubbed_action = (id, action) ->
+            haskey(check_result_stubs, id) ? check_result_stubs[id]() : action()
+        evaluate_check = (id, action) -> _evaluate_ordered_check!(checks,
+            recorder, context.output_root, id, closed_reason,
+            () -> stubbed_action(id, action);
+            diagnostic_stopped=diagnostic_stopped)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-1",
-            closed_reason, () -> begin
+        evaluate_check("A1-1", () -> begin
             expected = context.build_record["identities"]
             observed = _a1_identity_values(context.table, runtime_inputs, context.source)
             a1_check_1(expected, observed;
@@ -3287,8 +3472,7 @@ function _run_grant2!(context;
                 consumed_table_sha256=table_identity.canonical_sha256)
         end)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-3",
-            closed_reason, () -> begin
+        evaluate_check("A1-3", () -> begin
                 seams = _seam_comparisons(context.table, runtime_inputs,
                     context.grant1_qualification.fixtures; projection_cache, grid_reference)
                 check = a1_check_3(seams; seam_discrepancy_evaluator)
@@ -3302,21 +3486,23 @@ function _run_grant2!(context;
                 check
             end)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-2",
-            closed_reason, () -> begin
+        evaluate_check("A1-2", () -> begin
                 seam = seam_state[]
                 (isnothing(seam) || isnothing(seam.discrepancy)) &&
-                    throw(A1Error(:SEAM_DISCREPANCY_UNAVAILABLE,
-                        "A1-2 requires the exact Grant 2 A1-3 discrepancy"))
+                    return _check_result("A1-2", :UNAVAILABLE;
+                        diagnosis="Grant 2 A1-3 discrepancy is unavailable")
                 fit_state[] = _a1_fit_and_nodes(context, runtime_inputs,
                     seam.discrepancy; projection_cache, nlo_evaluator,
                     fit_evaluator, rate_evaluator)
                 fit_state[].check
             end)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-4",
-            closed_reason, () -> begin
+        evaluate_check("A1-4", () -> begin
                 seam = seam_state[]
+                (isnothing(seam) || isnothing(seam.seams) ||
+                 isnothing(seam.discrepancy)) &&
+                    return _check_result("A1-4", :UNAVAILABLE;
+                        diagnosis="Grant 2 seam evidence is unavailable")
                 grid_rows, _ = _grid_comparisons(context.table, runtime_inputs,
                     seam.seams, context.grant1_qualification.fixtures;
                     seam_discrepancy=seam.discrepancy,
@@ -3327,22 +3513,25 @@ function _run_grant2!(context;
                 check
             end)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-5",
-            closed_reason, () -> a1_check_5())
+        evaluate_check("A1-5", () -> a1_check_5())
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-6",
-            closed_reason, () -> a1_check_6(fit_state[].residuals))
+        evaluate_check("A1-6", () -> isnothing(fit_state[]) ?
+                _check_result("A1-6", :UNAVAILABLE;
+                    diagnosis="Grant 2 fit evidence is unavailable") :
+                a1_check_6(fit_state[].residuals))
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-7",
-            closed_reason, () -> begin
+        evaluate_check("A1-7", () -> begin
+                seam = seam_state[]
+                (isnothing(seam) || isnothing(seam.discrepancy)) &&
+                    return _check_result("A1-7", :UNAVAILABLE;
+                        diagnosis="Grant 2 seam discrepancy is unavailable")
                 population_state[] = _population_evidence(runtime_inputs, context.table,
-                    seam_state[].discrepancy; projection_cache, rate_evaluator,
+                    seam.discrepancy; projection_cache, rate_evaluator,
                     ymap_evaluator)
                 population_state[].check
             end)
 
-        _evaluate_ordered_check!(checks, recorder, context.output_root, "A1-8",
-            closed_reason, () -> begin
+        evaluate_check("A1-8", () -> begin
                 held_rows = _heldout_comparisons(context.table, runtime_inputs,
                     context.grant1_qualification.fixtures; projection_cache)
                 check = a1_check_8(held_rows;
@@ -3352,17 +3541,16 @@ function _run_grant2!(context;
                 check
             end)
 
-        coverage = _check_with_phase!(recorder, context.output_root,
-            "NB-4_distinct_coverage_count", () -> if isnothing(closed_reason[])
+        coverage = _evaluate_ordered_result!(recorder, context.output_root,
+            "NB-4_distinct_coverage_count", "NB-4", closed_reason,
+            diagnostic_stopped, () -> stubbed_action("NB-4", () -> begin
                 (isnothing(seam_state[]) || isnothing(grid_state[]) ||
-                    isnothing(heldout_state[])) &&
-                    throw(A1Error(:COVERAGE_EVIDENCE_UNAVAILABLE,
-                        "Grant 2 comparison evidence is incomplete"))
+                 isnothing(heldout_state[])) &&
+                    return _check_result("NB-4", :UNAVAILABLE;
+                        diagnosis="Grant 2 comparison evidence is incomplete")
                 _coverage_from_outputs(context.table, runtime_inputs,
                     seam_state[].seams, grid_state[].rows, heldout_state[].rows).check
-            else
-                _not_run_check("NB-4"; reason=closed_reason[])
-            end)
+            end))
 
         _phase!(recorder, "tallies", () -> begin
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
@@ -3382,9 +3570,10 @@ function _run_grant2!(context;
 
         verdict = _phase!(recorder, "verdict_write", () -> begin
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
-            result = joint_verdict(checks, coverage, tallies)
+            result = joint_verdict(checks, coverage, tallies;
+                closure_reason=closed_reason[])
             write_record!(context.output_root, "records/grant2-verdict.json", Dict(
-                "schema" => "cyax-0252-a1-joint-verdict-v1", "work_id" => WORK_ID,
+                "schema" => JOINT_VERDICT_SCHEMA, "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
                 "table_canonical_sha256" => table_identity.canonical_sha256,
                 "table_object_sha256" => table_identity.object_sha256,
@@ -3401,6 +3590,10 @@ function _run_grant2!(context;
             exit_status=0)
         return 0
     catch err
+        try
+            _write_tallies_if_missing!(context, population_state[], runtime_inputs_ref[])
+        catch
+        end
         if isnothing(recorder.open_phase)
             try
                 _phase!(recorder, "exit", () -> _write_exit_record!(context.output_root,
@@ -3415,7 +3608,9 @@ function _run_grant2!(context;
 end
 
 function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
-               entrypoint_file, recorder=nothing)
+               entrypoint_file, recorder=nothing,
+               runtime_identity_check::Function=WP.runtime_identity,
+               runtime_input_provider::Function=_load_runtime_inputs)
     if "--help" in args
         println("CYAX-0252 A1 ", grant == :grant1 ? "build/qualify" : "checks/verdict",
                 " launcher; provide the exact grant, source, input, and scratch identities")
@@ -3438,6 +3633,14 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
                         string("records/", grant, "-pre-entry.json"),
                         _preentry_record(verified, grant))
                     _claim_attempt!(verified, grant)
+                end;
+                runtime_identity_check,
+                prepare=verified -> begin
+                    runtime_inputs = runtime_input_provider(verified,
+                        verified.preflight.run_scratch_root, grant)
+                    runtime_identity = _runtime_identity(
+                        normpath(joinpath(@__DIR__, "..", "..")))
+                    merge(verified, (runtime_inputs, runtime_identity))
                 end)
         end
     catch err
@@ -3461,9 +3664,15 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
     return grant == :grant1 ? _run_grant1!(context) : _run_grant2!(context)
 end
 
-grant1_main(args::AbstractVector{<:AbstractString}=ARGS; entrypoint_file=@__FILE__, recorder=nothing) =
-    _main(:grant1, args; entrypoint_file, recorder)
-grant2_main(args::AbstractVector{<:AbstractString}=ARGS; entrypoint_file=@__FILE__, recorder=nothing) =
-    _main(:grant2, args; entrypoint_file, recorder)
+grant1_main(args::AbstractVector{<:AbstractString}=ARGS; entrypoint_file=@__FILE__,
+            recorder=nothing, runtime_identity_check::Function=WP.runtime_identity,
+            runtime_input_provider::Function=_load_runtime_inputs) =
+    _main(:grant1, args; entrypoint_file, recorder,
+          runtime_identity_check, runtime_input_provider)
+grant2_main(args::AbstractVector{<:AbstractString}=ARGS; entrypoint_file=@__FILE__,
+            recorder=nothing, runtime_identity_check::Function=WP.runtime_identity,
+            runtime_input_provider::Function=_load_runtime_inputs) =
+    _main(:grant2, args; entrypoint_file, recorder,
+          runtime_identity_check, runtime_input_provider)
 
 end # module Cyax252A1Harness
