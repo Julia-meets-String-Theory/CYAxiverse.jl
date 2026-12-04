@@ -1079,6 +1079,16 @@ end
               "DIAGNOSTIC_TECHNICAL_FAILURE"
         @test diagnostic_tally_verdict.details["tally_diagnostic_failure"]["error_category"] ==
               "INVALID_TALLY"
+
+        nb4_tally_verdict = A1H.joint_verdict(valid_checks,
+            A1H._check_result("NB-4", :FAIL), [invalid_tally];
+            expected_mu_count=1)
+        @test nb4_tally_verdict.status == :FAIL
+        @test nb4_tally_verdict.details["closing_check"] == "NB-4"
+        @test nb4_tally_verdict.details["tally_diagnostic_failure"]["status"] ==
+              "DIAGNOSTIC_TECHNICAL_FAILURE"
+        @test nb4_tally_verdict.details["tally_diagnostic_failure"]["error_category"] ==
+              "INVALID_TALLY"
     end
 end
 
@@ -2416,6 +2426,43 @@ end
                  expected_count=1, target=1),
              evidence_by_mu=[A1S3.RowEvidence[evidence(true)] for _ in runtime_inputs.mu_points],
              tallies)
+        nb4_tally_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i29-nb4-close-invalid-tally")
+        nb4_tally_stubs = copy(closure_stubs)
+        nb4_tally_stubs["NB-4"] = () -> missing_coverage
+        delete!(nb4_tally_stubs, "A1-3")
+        delete!(nb4_tally_stubs, "A1-7")
+        nb4_tally_population = (inputs, table, discrepancy; kwargs...) ->
+            postclosure_population([malformed_tally; fill(valid_tally, 110)])
+        nb4_tally_status = A1H._run_grant2!(nb4_tally_context;
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=pass_stubs.nlo_evaluator,
+                fit_evaluator=pass_stubs.fit_evaluator,
+                rate_evaluator=pass_stubs.rate_evaluator,
+                grid_reference=pass_stubs.grid_reference,
+                seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                ymap_evaluator=pass_stubs.ymap_evaluator)...,
+            runtime_input_provider=provider,
+            population_evidence_provider=nb4_tally_population,
+            check_result_stubs=nb4_tally_stubs)
+        @test nb4_tally_status == 0
+        nb4_per_mu = A1S3.parse_step3_json(read(joinpath(
+            nb4_tally_context.output_root, "records", "per-mu-tallies.json")))
+        @test nb4_per_mu["status"] == "DIAGNOSTIC_TECHNICAL_FAILURE"
+        @test nb4_per_mu["technical_failure"]["error_category"] == "INVALID_TALLY"
+        @test isempty(nb4_per_mu["tallies"])
+        nb4_tally_verdict = A1S3.parse_step3_json(read(joinpath(
+            nb4_tally_context.output_root, "records", "grant2-verdict.json")))
+        @test nb4_tally_verdict["coverage"]["status"] == "FAIL"
+        @test nb4_tally_verdict["joint"]["status"] == "FAIL"
+        @test nb4_tally_verdict["joint"]["details"]["closing_check"] == "NB-4"
+        @test nb4_tally_verdict["joint"]["details"]["tally_diagnostic_failure"][
+            "error_category"] == "INVALID_TALLY"
+        nb4_tally_exit = A1S3.parse_step3_json(read(joinpath(
+            nb4_tally_context.output_root, "records", "grant2-exit.json")))
+        @test nb4_tally_exit["exit_status"] == 0
+        @test nb4_tally_exit["reason"] == "COMPLETED_FAIL"
+
         for (suffix, tallies, category) in (
                 ("count-mismatch", fill(valid_tally, 110), "TALLY_COUNT_MISMATCH"),
                 ("invalid-tally", [malformed_tally; fill(valid_tally, 110)], "INVALID_TALLY"))
@@ -2458,6 +2505,33 @@ end
             @test exit_record["exit_status"] == 0
             @test exit_record["reason"] == "COMPLETED_FAIL"
         end
+
+        preclosure_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i29-preclosure-invalid-tally")
+        preclosure_stubs = copy(closure_stubs)
+        delete!(preclosure_stubs, "A1-3")
+        delete!(preclosure_stubs, "A1-7")
+        preclosure_population = (inputs, table, discrepancy; kwargs...) ->
+            postclosure_population([malformed_tally; fill(valid_tally, 110)])
+        preclosure_failure = a1_test_assert_error_category(:INVALID_TALLY, () ->
+            A1H._run_grant2!(preclosure_context;
+                a1_test_grant2_evaluator_keywords(
+                    nlo_evaluator=pass_stubs.nlo_evaluator,
+                    fit_evaluator=pass_stubs.fit_evaluator,
+                    rate_evaluator=pass_stubs.rate_evaluator,
+                    grid_reference=pass_stubs.grid_reference,
+                    seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                    ymap_evaluator=pass_stubs.ymap_evaluator)...,
+                runtime_input_provider=provider,
+                population_evidence_provider=preclosure_population,
+                check_result_stubs=preclosure_stubs))
+        @test preclosure_failure.category == :INVALID_TALLY
+        @test !isfile(joinpath(preclosure_context.output_root,
+            "records", "grant2-verdict.json"))
+        preclosure_exit = A1S3.parse_step3_json(read(joinpath(
+            preclosure_context.output_root, "records", "grant2-exit.json")))
+        @test preclosure_exit["exit_status"] == 1
+        @test preclosure_exit["reason"] == "INVALID_TALLY"
 
         grant2_technical_context = synthetic_a1_grant2_context(root, runtime_inputs,
             grant1, "synthetic-a-i27-grant2-technical-exit")

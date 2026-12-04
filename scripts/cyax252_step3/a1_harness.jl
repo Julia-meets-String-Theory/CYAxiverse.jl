@@ -1238,6 +1238,20 @@ function frozen_a1_memberships(nodes::AbstractVector, heldouts::AbstractVector;
             higher_alpha_grid, heldouts=heldout_members, coverage)
 end
 
+function _first_nonpass_gating_check(checks::AbstractVector{<:A1CheckResult},
+                                     coverage::A1CheckResult)
+    for check in checks
+        (check.id == "A1-5" || check.status == :PASS ||
+         check.status in A1_DIAGNOSTIC_STATUSES) && continue
+        return check.id
+    end
+    if coverage.id == "NB-4" && coverage.status != :PASS &&
+       !(coverage.status in A1_DIAGNOSTIC_STATUSES)
+        return coverage.id
+    end
+    return nothing
+end
+
 function joint_verdict(checks::AbstractVector{<:A1CheckResult},
                        coverage::A1CheckResult,
                        per_mu_tallies::AbstractVector;
@@ -1273,13 +1287,14 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
     allowed = isempty(gating_failures)
     coverage.id == "NB-4" ||
         throw(A1Error(:CHECK_SET_MISMATCH, "joint verdict requires NB-4 coverage"))
+    closure_check = _first_nonpass_gating_check(checks, coverage)
     coverage_pass = coverage.status == :PASS
     tallies = Any[]
     tally_failure = tally_diagnostic_failure
     isnothing(tally_failure) || tally_failure.category in
         (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) ||
         throw(A1Error(:INVALID_TALLY, "post-closure tally failure category is not allowed"))
-    !isnothing(tally_failure) && isnothing(first_failure_index) &&
+    !isnothing(tally_failure) && isnothing(closure_check) &&
         throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
                       "a tally diagnostic failure requires a preceding gating failure"))
     cap_pass = isnothing(tally_failure) && length(per_mu_tallies) == expected_mu_count
@@ -1296,7 +1311,7 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
             catch err
                 if err isa A1Error &&
                    err.category in (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) &&
-                   !isnothing(first_failure_index)
+                   !isnothing(closure_check)
                     tally_failure = err
                     cap_pass = false
                     empty!(tallies)
@@ -1315,10 +1330,8 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
                       "NB-4 cannot be diagnostic before a gating failure"))
     end
     passed = allowed && coverage_pass && cap_pass
-    observed_closing_check = if !isempty(gating_failures)
-        first(gating_failures).id
-    elseif !coverage_pass
-        "NB-4"
+    observed_closing_check = if !isnothing(closure_check)
+        closure_check
     elseif !cap_pass
         "A1-TALLIES"
     else
@@ -3612,6 +3625,7 @@ function _run_grant2!(context;
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
             records = Any[]
             tally_status = isnothing(population_state[]) ? "NOT_RUN" : "COMPLETE"
+            closure_check = _first_nonpass_gating_check(checks, coverage)
             if !isnothing(population_state[])
                 try
                     length(tallies) == length(runtime_inputs.mu_points) == 111 ||
@@ -3625,7 +3639,7 @@ function _run_grant2!(context;
                 catch err
                     if err isa A1Error &&
                        err.category in (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) &&
-                       !isnothing(closed_reason[])
+                       !isnothing(closure_check)
                         tally_diagnostic_failure[] = err
                         tally_status = "DIAGNOSTIC_TECHNICAL_FAILURE"
                     else
