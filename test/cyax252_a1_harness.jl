@@ -21,19 +21,92 @@ aq(n::Integer, d::Integer=1) = BigInt(n)//BigInt(d)
 const A1_TEST_FROZEN_SEAM_ALPHAS = A1BR[aq(1, 20), aq(3, 50), aq(7, 100)]
 const A1_TEST_FROZEN_PUBLIC_MASSES = A1BR[
     aq(1095393879, 10^8), aq(1566121950, 10^8), aq(2120064482, 10^8)]
+const A1_TEST_NEVER_REACHED = (args...; kwargs...) ->
+    error("synthetic test reached a production Grant 2 evaluator")
 sha_token(char::Char) = repeat(string(char), 64)
+
+function a1_test_grant2_evaluator_keywords(; nlo_evaluator::Function=A1_TEST_NEVER_REACHED,
+        fit_evaluator::Function=A1_TEST_NEVER_REACHED,
+        rate_evaluator::Function=A1_TEST_NEVER_REACHED,
+        grid_reference::Function=A1_TEST_NEVER_REACHED,
+        seam_discrepancy_evaluator::Function=A1_TEST_NEVER_REACHED,
+        ymap_evaluator::Function=A1_TEST_NEVER_REACHED)
+    return (; nlo_evaluator, fit_evaluator, rate_evaluator, grid_reference,
+            seam_discrepancy_evaluator, ymap_evaluator)
+end
 
 function a1_test_with_persistent_tempdir(f::Function, parent::AbstractString)
     return f(mktempdir(parent; cleanup=false))
 end
 
-function a1_test_assert_no_claim(verify::Function; prepare::Function=identity)
+function a1_test_assert_error_category(expected::Symbol, action::Function)
+    failure = try
+        action()
+        nothing
+    catch err
+        err
+    end
+    @test failure isa A1H.A1Error
+    @test failure isa A1H.A1Error && failure.category == expected
+    return failure
+end
+
+function a1_test_assert_no_claim(expected_category::Symbol, verify::Function;
+                                 prepare::Function=identity)
     claim_calls = Ref(0)
-    @test_throws Exception A1H._verify_before_claim(verify,
-        verified -> (claim_calls[] += 1; :claimed);
-        runtime_identity_check=(() -> nothing), prepare=prepare)
+    a1_test_assert_error_category(expected_category, () ->
+        A1H._verify_before_claim(verify,
+            verified -> (claim_calls[] += 1; :claimed);
+            runtime_identity_check=(() -> nothing), prepare=prepare))
     @test claim_calls[] == 0
     return nothing
+end
+
+function a1_test_main_args(grant::Symbol, run_id::AbstractString,
+                           ledger_root::AbstractString, scratch_root::AbstractString,
+                           output_root::AbstractString)
+    args = String[
+        "--work-id", A1H.WORK_ID,
+        "--run-id", String(run_id),
+        "--grant-record", joinpath(ledger_root, "grant.json"),
+        "--grant-sha256", sha_token('a'),
+        "--candidate-file", joinpath(ledger_root, "candidate.json"),
+        "--candidate-sha256", sha_token('b'),
+        "--review-record", joinpath(ledger_root, "review.json"),
+        "--review-sha256", sha_token('c'),
+        "--input-manifest", joinpath(ledger_root, "manifest.json"),
+        "--input-manifest-sha256", sha_token('d'),
+        "--ledger-root", String(ledger_root),
+        "--scratch-root", String(scratch_root),
+        "--output-dir", String(output_root),
+        "--harness-sha256", sha_token('e'),
+        "--entrypoint-sha256", sha_token('f')]
+    if grant == :grant2
+        append!(args, [
+            "--table-object", joinpath(ledger_root, "table.c2"),
+            "--table-object-sha256", sha_token('1'),
+            "--table-canonical-sha256", sha_token('2'),
+            "--build-record", joinpath(ledger_root, "build.json"),
+            "--build-record-sha256", sha_token('3'),
+            "--grant1-custody", joinpath(ledger_root, "custody.json"),
+            "--grant1-custody-sha256", sha_token('4')])
+    end
+    return args
+end
+
+function a1_test_main_verified_context(options, grant::Symbol, ledger_root,
+                                       scratch_root, output_root)
+    grant_record = Dict{String,Any}(
+        "run_id" => options["--run-id"],
+        "scope" => grant == :grant1 ? A1H.GRANT1_SCOPE : A1H.GRANT2_SCOPE,
+        "candidate_sha256" => options["--candidate-sha256"],
+        "review_sha256" => options["--review-sha256"])
+    source = (commit=repeat("a", 40), tree=repeat("b", 40),
+        file_sha256s=Dict(path => sha_token('c') for path in A1H.A1_BOUND_FILES))
+    verified_base = (; grant=grant_record, source, options, ledger_root,
+        scratch_root, output_root, recorder=nothing)
+    preflight = (run_scratch_root=String(scratch_root),)
+    return A1H._with_verified_preflight(verified_base, preflight)
 end
 
 function a1_test_frozen_coordinates()
@@ -446,10 +519,11 @@ end
     @test safe["acb"] == A1S3.canonical_scalar(acb_value)
     @test safe["not_finite"] == "NaN"
     @test A1H.exact_rational(safe["rational"]) == aq(1, 2)
-    @test_throws A1H.A1Error A1H.exact_rational(
-        Dict("numerator" => "2", "denominator" => "4"))
+    a1_test_assert_error_category(:INVALID_RATIONAL, () -> A1H.exact_rational(
+        Dict("numerator" => "2", "denominator" => "4")))
     @test A1H._canonical_record_rational(safe["rational"]) == aq(1, 2)
-    @test_throws A1H.A1Error A1H._canonical_record_rational("1/2")
+    a1_test_assert_error_category(:INVALID_RATIONAL, () ->
+        A1H._canonical_record_rational("1/2"))
     @test A1S3.parse_step3_json(A1S3._canonical_json_bytes(safe))["bigint"] ==
           string(BigInt(2)^100)
 
@@ -508,35 +582,50 @@ end
     end
     coordinate_guarded = a1_test_guarded_evaluator(guard, :fit_real,
         never_reached, args -> (; coordinate=frozen_coordinate))
-    @test_throws A1H.A1Error coordinate_guarded(:synthetic)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> coordinate_guarded(:synthetic))
     @test blocked_calls[] == 0
 
     midpoint_coordinate_guarded = a1_test_guarded_evaluator(guard, :fit_real,
         never_reached, args -> (; coordinate=(nextfloat(Float64(frozen_coordinate[1])),
             Float64(frozen_coordinate[2])),
             coordinate25=(frozen_coordinate[1]^25, frozen_coordinate[2])))
-    @test_throws A1H.A1Error midpoint_coordinate_guarded(:synthetic)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> midpoint_coordinate_guarded(:synthetic))
+    @test blocked_calls[] == 0
+
+    nonfrozen_coordinate25_guarded = a1_test_guarded_evaluator(guard, :fit_real,
+        never_reached, args -> (; coordinate=(Float64(frozen_coordinate[1]),
+            Float64(frozen_coordinate[2])),
+            coordinate25=(frozen_coordinate[1]^25 + aq(1, 10^40),
+                          frozen_coordinate[2])))
+    trips_before_nonfrozen_coordinate25 = guard.trips[]
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> nonfrozen_coordinate25_guarded(:synthetic))
+    @test guard.trips[] == trips_before_nonfrozen_coordinate25 + 1
     @test blocked_calls[] == 0
 
     frozen_mu25 = A1S3.WP.power_of_ten(-350)
     mu_guarded = a1_test_guarded_evaluator(guard, :production_rate,
         never_reached, args -> (; coordinate=(aq(111, 1000), aq(203, 250)),
                                  mu25_eV25=frozen_mu25))
-    @test_throws A1H.A1Error mu_guarded(:synthetic)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () -> mu_guarded(:synthetic))
     @test blocked_calls[] == 0
 
     malformed_mu25 = a1_test_guarded_evaluator(guard, :production_rate,
         never_reached, args -> (; coordinate=(aq(111, 1000), aq(203, 250)),
                                  mu25_eV25="malformed"))
     trips_before_malformed = guard.trips[]
-    @test_throws A1H.A1Error malformed_mu25(:synthetic)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> malformed_mu25(:synthetic))
     @test guard.trips[] == trips_before_malformed + 1
     @test blocked_calls[] == 0
 
     seam_mu_guarded = a1_test_guarded_evaluator(guard, :production_rate,
         never_reached, args -> (; coordinate=(aq(111, 1000), aq(203, 250)),
             mu_origins=("seam:s0=0.05:mass_ref=min",)))
-    @test_throws A1H.A1Error seam_mu_guarded(:synthetic)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> seam_mu_guarded(:synthetic))
     @test blocked_calls[] == 0
 
     real_evaluators = a1_test_guarded_real_evaluators(guard;
@@ -550,36 +639,41 @@ end
         ymap_evaluator=never_reached)
     frozen_node = A1S3.TensorNode("guard-self-test",
         frozen_coordinate[1], frozen_coordinate[2])
-    @test_throws A1H.A1Error real_evaluators.kernel(
-        frozen_node, nothing, (mu_eV=1.0,))
-    @test_throws A1H.A1Error real_evaluators.nlo(frozen_node, aq(1))
-    @test_throws A1H.A1Error real_evaluators.fit(
-        frozen_coordinate[1], frozen_coordinate[2], 1.0, nothing)
-    @test_throws A1H.A1Error real_evaluators.ymap(
-        frozen_coordinate[1], frozen_coordinate[2])
-    @test_throws A1H.A1Error real_evaluators.grid_point(
-        frozen_coordinate[1], frozen_coordinate[2], 1.0, nothing, nothing)
-    @test_throws A1H.A1Error real_evaluators.grid_reference(
-        frozen_coordinate[1], frozen_coordinate[2], 1.0, nothing)
-    @test_throws A1H.A1Error real_evaluators.fit_real(
-        frozen_coordinate[1], frozen_coordinate[2], nothing)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.kernel(frozen_node, nothing, (mu_eV=1.0,)))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.nlo(frozen_node, aq(1)))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.fit(frozen_coordinate[1], frozen_coordinate[2], 1.0, nothing))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.ymap(frozen_coordinate[1], frozen_coordinate[2]))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.grid_point(frozen_coordinate[1], frozen_coordinate[2],
+            1.0, nothing, nothing))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.grid_reference(frozen_coordinate[1], frozen_coordinate[2],
+            1.0, nothing))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.fit_real(frozen_coordinate[1], frozen_coordinate[2], nothing))
 
     untagged_seam_mu = first(A1_TEST_FROZEN_SEAM_ALPHAS) /
         (gravitational_scale * first(A1_TEST_FROZEN_PUBLIC_MASSES))
     untagged_seam_node = A1S3.TensorNode("untagged-seam-mu",
         aq(111, 1000), aq(203, 250))
-    @test_throws A1H.A1Error real_evaluators.kernel(
-        untagged_seam_node, nothing, (mu_eV=Float64(untagged_seam_mu),))
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.kernel(untagged_seam_node, nothing,
+            (mu_eV=Float64(untagged_seam_mu),)))
     @test blocked_calls[] == 0
 
     frozen_mu_input = (alpha=aq(111, 1000), spin=aq(203, 250),
         alpha25=aq(111, 1000)^25,
         mu_eV=Float64(aq(1, 10^14)), mu25_eV25=A1S3.WP.power_of_ten(-350),
         mu_origins=("grid:j=0",))
-    @test_throws A1H.A1Error real_evaluators.rate(
-        frozen_mu_input, nothing, nothing, nothing, nothing)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD, () ->
+        real_evaluators.rate(frozen_mu_input, nothing, nothing, nothing, nothing))
     real_evaluators.active_input[] = frozen_mu_input
-    @test_throws A1H.A1Error real_evaluators.ymap(0.111, 0.812)
+    a1_test_assert_error_category(:FROZEN_EVALUATOR_GUARD,
+        () -> real_evaluators.ymap(0.111, 0.812))
     @test blocked_calls[] == 0
 end
 
@@ -736,8 +830,9 @@ end
                                     aq(10005, 10000), aq(1))]
     held_check = A1H.a1_check_8(held; expected_count=1)
     @test held_check.status == :PASS
-    @test_throws A1H.A1Error A1H.a1_check_8(held; expected_count=1,
-        node_coordinates=Set([(aq(3, 20), aq(9, 20))]))
+    a1_test_assert_error_category(:HELDOUT_IS_NODE, () ->
+        A1H.a1_check_8(held; expected_count=1,
+            node_coordinates=Set([(aq(3, 20), aq(9, 20))])))
 
     coverage = [A1H.A1CoverageCoordinate("limited-node", aq(1, 10), aq(1, 2),
                                         ["node"], :reference_limited)]
@@ -789,6 +884,17 @@ end
         presence_by_coordinate=limited_presence)
     @test A1H.nb4_coverage(limited_frozen.coverage;
         expected_membership_counts).status == :PASS
+    heldout_limited_presence = copy(presence)
+    heldout_limited = first(heldout_coordinates)
+    heldout_limited_presence[(heldout_limited.alpha, heldout_limited.spin)] =
+        :reference_limited
+    heldout_limited_frozen = A1H.frozen_a1_memberships(nodes, heldouts;
+        presence_by_coordinate=heldout_limited_presence)
+    heldout_limited_coverage = A1H.nb4_coverage(heldout_limited_frozen.coverage;
+        expected_membership_counts)
+    @test heldout_limited_coverage.status == :PASS
+    @test heldout_limited_coverage.details["distinct"] == 177
+    @test heldout_limited_coverage.details["reference_limited"] == 1
     missing_presence = copy(presence)
     missing = last(heldout_coordinates)
     delete!(missing_presence, (missing.alpha, missing.spin))
@@ -823,8 +929,8 @@ end
     @test A1H._verify_grant1_build_record(build_record, custody, options, table)
     changed_build = copy(build_record)
     changed_build["node_list_content_sha256"] = sha_token('f')
-    @test_throws A1H.A1Error A1H._verify_grant1_build_record(
-        changed_build, custody, options, table)
+    a1_test_assert_error_category(:NODE_LIST_IDENTITY_MISMATCH, () ->
+        A1H._verify_grant1_build_record(changed_build, custody, options, table))
 
     runtime_nodes = A1S3.synthetic_node_list(
         [A1S3.TensorNode("runtime-node", aq(1, 3), aq(3, 5))])
@@ -937,6 +1043,42 @@ end
             technical_coverage, Any[]; closure_reason=technical_closed[])
         @test technical_verdict.status == :FAIL
         @test technical_verdict.details["closing_check"] == "A1-4"
+
+        valid_checks = [A1H._check_result(id,
+            id == "A1-5" ? :UNGATED : :PASS) for id in A1H.A1_CHECK_IDS]
+        valid_coverage = A1H._check_result("NB-4", :PASS)
+        diagnostic_first = copy(valid_checks)
+        diagnostic_first[1] = A1H._check_result("A1-1", :DIAGNOSTIC_PASS)
+        a1_test_assert_error_category(:INVALID_DIAGNOSTIC_SEQUENCE, () ->
+            A1H.joint_verdict(diagnostic_first, valid_coverage, Any[];
+                expected_mu_count=0))
+
+        first_failure_checks = [A1H._check_result(id,
+            id == "A1-1" ? :FAIL : id == "A1-5" ? :UNGATED : :DIAGNOSTIC_PASS)
+            for id in A1H.A1_CHECK_IDS]
+        diagnostic_coverage = A1H._check_result("NB-4", :DIAGNOSTIC_PASS)
+        a1_test_assert_error_category(:CLOSING_CHECK_MISMATCH, () ->
+            A1H.joint_verdict(first_failure_checks, diagnostic_coverage, Any[];
+                expected_mu_count=0, closing_check="A1-3"))
+
+        wrong_ungated_checks = copy(valid_checks)
+        wrong_ungated_checks[findfirst(==("A1-5"), A1H.A1_CHECK_IDS)] =
+            A1H._check_result("A1-5", :PASS)
+        a1_test_assert_error_category(:UNGATED_CHECK_MISMATCH, () ->
+            A1H.joint_verdict(wrong_ungated_checks, valid_coverage, Any[];
+                expected_mu_count=0))
+
+        invalid_tally = (counts=(C=0, X=0, B=0, U=0), total=0,
+            lower_compatible_weight=aq(0), upper_compatible_weight=aq(0),
+            unresolved_weight=aq(0))
+        diagnostic_tally_verdict = A1H.joint_verdict(first_failure_checks,
+            diagnostic_coverage, [invalid_tally]; expected_mu_count=1)
+        @test diagnostic_tally_verdict.status == :FAIL
+        @test diagnostic_tally_verdict.details["closing_check"] == "A1-1"
+        @test diagnostic_tally_verdict.details["tally_diagnostic_failure"]["status"] ==
+              "DIAGNOSTIC_TECHNICAL_FAILURE"
+        @test diagnostic_tally_verdict.details["tally_diagnostic_failure"]["error_category"] ==
+              "INVALID_TALLY"
     end
 end
 
@@ -970,8 +1112,8 @@ end
         A1S3.TensorNode("wrong-fixture-id", fixture.node.alpha, fixture.node.spin),
         fixture.mass_msun, fixture.mu_eV, fixture.threshold_eV, fixture.status,
         fixture.jobs, fixture.pairs, fixture.r_value, fixture.margin, fixture.failure)
-    @test_throws A1H.A1Error A1H._verify_fixture_coverage(
-        table, runtime_inputs, mismatched_fixtures)
+    a1_test_assert_error_category(:FIXTURE_IDENTITY_MISMATCH, () ->
+        A1H._verify_fixture_coverage(table, runtime_inputs, mismatched_fixtures))
     fixture_records = A1H._fixture_qualification_records(fixtures)
     @test length(fixture_records) == 100
     @test all(length(record["jobs"]) == 4 && length(record["pairs"]) == 4 &&
@@ -1278,18 +1420,21 @@ end
         calls = Ref(0)
         decompressor = bytes -> (calls[] += 1; copy(plain))
 
-        @test_throws A1H.A1Error A1H.verify_asset_bytes("synthetic", compressed,
-            sha_token('0'), plain_sha, decompressor)
+        a1_test_assert_error_category(:COMPRESSED_IDENTITY_MISMATCH, () ->
+            A1H.verify_asset_bytes("synthetic", compressed,
+                sha_token('0'), plain_sha, decompressor))
         @test calls[] == 0
-        @test_throws A1H.A1Error A1H.verify_asset_bytes("synthetic", compressed,
-            compressed_sha, sha_token('1'), decompressor)
+        a1_test_assert_error_category(:PLAIN_IDENTITY_MISMATCH, () ->
+            A1H.verify_asset_bytes("synthetic", compressed,
+                compressed_sha, sha_token('1'), decompressor))
         @test calls[] == 1
         destination = joinpath(root, "geometry", "synthetic.cyaxt")
         verified = A1H.verify_asset_bytes("synthetic", compressed, compressed_sha,
             plain_sha, decompressor; destination)
         @test verified.plain_sha256 == plain_sha
         @test verified.bytes == plain
-        @test_throws A1H.A1Error A1H.relative_reference(root, joinpath(dirname(root), "escape"))
+        a1_test_assert_error_category(:PATH_OUTSIDE_ROOT, () ->
+            A1H.relative_reference(root, joinpath(dirname(root), "escape")))
 
         clock = Ref(0)
         now = () -> begin
@@ -1389,8 +1534,8 @@ end
         object_sha = bytes2hex(SHA.sha256(serialized))
         loaded = A1H.load_verified_table(serialized, object_sha, canonical_sha)
         @test loaded.sha256 == canonical_sha
-        @test_throws A1H.A1Error A1H.load_verified_table(serialized,
-            sha_token('f'), canonical_sha)
+        a1_test_assert_error_category(:TABLE_OBJECT_IDENTITY_MISMATCH, () ->
+            A1H.load_verified_table(serialized, sha_token('f'), canonical_sha))
 
         table_path = joinpath(root, "synthetic-r-table.c2")
         write(table_path, serialized)
@@ -1434,8 +1579,9 @@ end
         digest = A1H.write_record!(root, "record.json", record)
         expected_record_bytes = vcat(A1S3._canonical_json_bytes(record), UInt8('\n'))
         @test bytes2hex(SHA.sha256(expected_record_bytes)) == digest
-        @test_throws A1H.A1Error A1H.write_record!(root, "private.json",
-            Dict("path" => joinpath(root, "secret")))
+        a1_test_assert_error_category(:PRIVATE_PATH_IN_RECORD, () ->
+            A1H.write_record!(root, "private.json",
+                Dict("path" => joinpath(root, "secret"))))
 
         ledger_root = joinpath(root, "ledger")
         mkpath(joinpath(ledger_root, "owner"))
@@ -1468,21 +1614,23 @@ end
         grant_bytes = A1S3._canonical_json_bytes(common)
         grant = A1H._validate_grant_record(grant_bytes, options, :grant1, ledger_root;
             now=() -> DateTime(2026, 12, 2))
-        @test_throws A1H.A1Error A1H._validate_grant_record(grant_bytes,
-            options, :grant1, ledger_root; now=() -> DateTime(2026, 12, 4))
+        a1_test_assert_error_category(:GRANT_EXPIRED, () ->
+            A1H._validate_grant_record(grant_bytes, options, :grant1, ledger_root;
+                now=() -> DateTime(2026, 12, 4)))
         @test grant["grant"] == 1
         @test grant["file_sha256s"][first(A1H.A1_BOUND_FILES)] == sha_token('c')
 
         grant_mutations = (
-            record -> (record["grant"] = 2),
-            record -> (record["scope"] = A1H.GRANT2_SCOPE),
-            record -> (record["run_id"] = "synthetic-wrong-run"),
-            record -> (record["attempt_limit"] = 2),
-            record -> (record["owner_record"]["sha256"] = sha_token('0')))
-        for mutate in grant_mutations
+            (:GRANT_MISMATCH, record -> (record["grant"] = 2)),
+            (:GRANT_SCOPE_MISMATCH, record -> (record["scope"] = A1H.GRANT2_SCOPE)),
+            (:RUN_ID_MISMATCH, record -> (record["run_id"] = "synthetic-wrong-run")),
+            (:INVALID_GRANT, record -> (record["attempt_limit"] = 2)),
+            (:IDENTITY_MISMATCH,
+                record -> (record["owner_record"]["sha256"] = sha_token('0'))))
+        for (expected, mutate) in grant_mutations
             refused = deepcopy(common)
             mutate(refused)
-            a1_test_assert_no_claim(() -> A1H._validate_grant_record(
+            a1_test_assert_no_claim(expected, () -> A1H._validate_grant_record(
                 A1S3._canonical_json_bytes(refused), options, :grant1, ledger_root;
                 now=() -> DateTime(2026, 12, 2)))
         end
@@ -1500,16 +1648,16 @@ end
         manifest = Dict("schema" => A1H.INPUT_MANIFEST_SCHEMA,
             "work_id" => A1H.WORK_ID, "grant" => 1,
             "run_id" => "synthetic-grant-run", "files" => manifest_files)
-        a1_test_assert_no_claim(() -> A1H._validate_input_manifest(
+        a1_test_assert_no_claim(:IDENTITY_MISMATCH, () -> A1H._validate_input_manifest(
             A1S3._canonical_json_bytes(manifest), manifest_options, :grant1, ledger_root))
         legacy_manifest = deepcopy(manifest)
         delete!(legacy_manifest["files"], "superrad_source")
-        a1_test_assert_no_claim(() -> A1H._validate_input_manifest(
+        a1_test_assert_no_claim(:INVALID_INPUT_MANIFEST, () -> A1H._validate_input_manifest(
             A1S3._canonical_json_bytes(legacy_manifest), manifest_options,
             :grant1, ledger_root))
 
         wrong_source = Dict("commit" => repeat("f", 40), "tree" => repeat("b", 40))
-        a1_test_assert_no_claim(() -> A1H._verify_source_tree(
+        a1_test_assert_no_claim(:REPOSITORY_IDENTITY_MISMATCH, () -> A1H._verify_source_tree(
             normpath(joinpath(@__DIR__, "..")), wrong_source))
 
         bad_custody_path = joinpath(root, "invalid-custody.json")
@@ -1520,7 +1668,7 @@ end
             "--table-object-sha256" => sha_token('1'),
             "--table-canonical-sha256" => sha_token('2'),
             "--build-record-sha256" => sha_token('3'))
-        a1_test_assert_no_claim(() -> A1H._verify_grant1_custody(
+        a1_test_assert_no_claim(:INVALID_RECORD, () -> A1H._verify_grant1_custody(
             custody_options, Dict{String,Any}()))
 
         build_table = synthetic_a1_table()
@@ -1539,7 +1687,7 @@ end
         build_options = Dict("--table-canonical-sha256" => build_table.sha256)
         changed_build = deepcopy(build_record)
         changed_build["node_list_content_sha256"] = sha_token('f')
-        a1_test_assert_no_claim(() -> nothing;
+        a1_test_assert_no_claim(:NODE_LIST_IDENTITY_MISMATCH, () -> nothing;
             prepare=verified -> A1H._verify_grant1_build_record(
                 changed_build, build_custody, build_options, build_table))
 
@@ -1547,11 +1695,14 @@ end
         write(bad_zstd_path, UInt8[0x01, 0x02, 0x03])
         bad_zstd = (path=bad_zstd_path, sha256=sha_token('0'),
                     content_sha256=sha_token('1'))
-        a1_test_assert_no_claim(() -> nothing;
+        a1_test_assert_no_claim(:IDENTITY_MISMATCH, () -> nothing;
             prepare=verified -> A1H._materialize_verified_zstd(
                 bad_zstd, root, "preflight/invalid.cyaxt", "synthetic zstd"))
-        bad_input_context = (manifest=(files=Dict{String,Any}(),),)
-        a1_test_assert_no_claim(() -> nothing;
+        bad_input_context = (manifest=(files=Dict{String,Any}(
+            "selection_identity_zstd" => (path=bad_zstd_path,
+                sha256=sha_token('0'), relative_path="selection/identity.zst")),),
+            preflight=(compressed=Dict{String,Any}(),))
+        a1_test_assert_no_claim(:IDENTITY_MISMATCH, () -> nothing;
             prepare=verified -> A1H._load_runtime_inputs(
                 bad_input_context, root, :grant1))
 
@@ -1560,7 +1711,8 @@ end
         @test claimed_context.attempt_claim.relative_path ==
               string("team-evidence/step3/a1/attempts/", A1H.WORK_ID,
                      "-grant-1-synthetic-grant-run.json")
-        @test_throws A1H.A1Error A1H._claim_attempt!(claim_context, :grant1)
+        a1_test_assert_error_category(:OUTPUT_EXISTS, () ->
+            A1H._claim_attempt!(claim_context, :grant1))
 
         preentry_ledger = joinpath(root, "preentry-ledger")
         preentry_scratch = joinpath(root, "preentry-scratch")
@@ -1577,12 +1729,13 @@ end
         claim_path = joinpath(preentry_ledger, "team-evidence", "step3", "a1",
             "attempts", string(A1H.WORK_ID, "-grant-1-synthetic-grant-run.json"))
         claim_calls = Ref(0)
-        @test_throws A1H.A1Error A1H._verify_before_claim(
+        a1_test_assert_error_category(:PLAIN_IDENTITY_MISMATCH, () ->
+            A1H._verify_before_claim(
             () -> A1H._verify_geometry_asset(:wr, preentry_ledger,
                 preentry_scratch, geometry_asset;
                 decompress=bytes -> (bytes == geometry_archive ? geometry_plain : UInt8[])),
             verified -> (claim_calls[] += 1; A1H._claim_attempt!(preentry_context, :grant1));
-            runtime_identity_check=() -> nothing)
+            runtime_identity_check=() -> nothing))
         @test claim_calls[] == 0
         @test !ispath(claim_path)
 
@@ -1604,8 +1757,102 @@ end
         @test validated_grant2["grant"] == 2
         extra_field = copy(common)
         extra_field["unbound"] = true
-        @test_throws A1H.A1Error A1H._validate_grant_record(
-            A1S3._canonical_json_bytes(extra_field), options, :grant1, ledger_root)
+        a1_test_assert_error_category(:INVALID_GRANT, () ->
+            A1H._validate_grant_record(
+                A1S3._canonical_json_bytes(extra_field), options, :grant1, ledger_root))
+    end
+end
+
+@testset "CYAX-0252 A1 launchers prepare and claim before running" begin
+    a1_test_with_persistent_tempdir(CYAX252_A1_TMPDIR) do root
+        runtime_sentinel = (identity="synthetic-runtime-inputs",)
+        entrypoint_file = normpath(joinpath(@__DIR__, "cyax252_a1_harness.jl"))
+        for grant in (:grant1, :grant2)
+            run_id = string("synthetic-main-", grant)
+            ledger_root = joinpath(root, string(run_id, "-ledger"))
+            scratch_root = joinpath(root, string(run_id, "-scratch"))
+            output_root = joinpath(root, string(run_id, "-output"))
+            mkpath(ledger_root)
+            mkpath(scratch_root)
+            recorder = A1H.begin_phase_log(output_root, String(grant), run_id)
+            A1H.with_phase!(() -> nothing, recorder, "launcher_start")
+            A1H.with_phase!(() -> nothing, recorder, "runtime_load")
+            args = a1_test_main_args(grant, run_id, ledger_root, scratch_root, output_root)
+            flow_events = Symbol[]
+            verified_context_provider = (options, observed_grant) -> begin
+                push!(flow_events, :verify)
+                @test observed_grant == grant
+                a1_test_main_verified_context(options, grant, ledger_root,
+                    scratch_root, output_root)
+            end
+            provider_calls = Ref(0)
+            runner_calls = Ref(0)
+            runtime_input_provider = (context, scratch, observed_grant) -> begin
+                push!(flow_events, :prepare)
+                provider_calls[] += 1
+                @test isdir(scratch)
+                @test observed_grant == grant
+                runtime_sentinel
+            end
+            post_claim_runner = (context, observed_grant) -> begin
+                push!(flow_events, :post_claim)
+                runner_calls[] += 1
+                @test observed_grant == grant
+                @test context.runtime_inputs === runtime_sentinel
+                @test context.runtime_identity["schema"] ==
+                      "cyax-0252-a1-runtime-identity-v1"
+                @test context.attempt_claim.relative_path == string(
+                    "team-evidence/step3/a1/attempts/", A1H.WORK_ID,
+                    "-grant-", grant == :grant1 ? 1 : 2, "-", run_id, ".json")
+                @test isfile(A1H._safe_join(ledger_root,
+                    context.attempt_claim.relative_path))
+                return 0
+            end
+            status = A1H._main(grant, args; entrypoint_file, recorder,
+                runtime_identity_check=() -> nothing,
+                runtime_input_provider, verified_context_provider, post_claim_runner)
+            @test status == 0
+            @test provider_calls[] == 1
+            @test runner_calls[] == 1
+            @test flow_events == [:verify, :prepare, :post_claim]
+        end
+
+        grant = :grant1
+        run_id = "synthetic-main-provider-refusal"
+        ledger_root = joinpath(root, "provider-refusal-ledger")
+        scratch_root = joinpath(root, "provider-refusal-scratch")
+        output_root = joinpath(root, "provider-refusal-output")
+        mkpath(ledger_root)
+        mkpath(scratch_root)
+        recorder = A1H.begin_phase_log(output_root, String(grant), run_id)
+        A1H.with_phase!(() -> nothing, recorder, "launcher_start")
+        A1H.with_phase!(() -> nothing, recorder, "runtime_load")
+        args = a1_test_main_args(grant, run_id, ledger_root, scratch_root, output_root)
+        refusal_flow = Symbol[]
+        verified_context_provider = (options, observed_grant) ->
+            (push!(refusal_flow, :verify);
+             a1_test_main_verified_context(options, grant, ledger_root,
+                scratch_root, output_root))
+        status = redirect_stderr(devnull) do
+            A1H._main(grant, args; entrypoint_file, recorder,
+                runtime_identity_check=() -> nothing,
+                runtime_input_provider=(context, scratch, observed_grant) -> begin
+                    push!(refusal_flow, :prepare)
+                    error("synthetic runtime input provider failure")
+                end,
+                verified_context_provider,
+                post_claim_runner=(context, observed_grant) ->
+                    error("post-claim runner must not run after provider failure"))
+        end
+        @test status == 2
+        refusal = A1S3.parse_step3_json(read(joinpath(output_root,
+            "records", "pre-entry-refusal.json")))
+        @test refusal["reason"] == "PRE_ENTRY_REFUSED"
+        @test refusal_flow == [:verify, :prepare]
+        claim_path = joinpath(ledger_root, "team-evidence", "step3", "a1",
+            "attempts", string(A1H.WORK_ID, "-grant-1-", run_id, ".json"))
+        @test !ispath(claim_path)
+        @test !isfile(joinpath(output_root, "records", "grant1-pre-entry.json"))
     end
 end
 
@@ -1864,7 +2111,8 @@ end
     unique_rows = A1H._unique_census_rows(synthetic_rows)
     @test length(unique_rows) == 1822
     @test allunique([(row.mass_msun, row.spin) for row in unique_rows])
-    @test_throws A1H.A1Error A1H._unique_census_rows(synthetic_rows[1:1821])
+    a1_test_assert_error_category(:CENSUS_TUPLE_COUNT_MISMATCH, () ->
+        A1H._unique_census_rows(synthetic_rows[1:1821]))
 
     a1_test_with_persistent_tempdir(CYAX252_A1_TMPDIR) do root
         mkpath(joinpath(root, "fake-ledger-grant1"))
@@ -1917,9 +2165,18 @@ end
             :REFERENCE_LIMITED, nothing, nothing;
             diagnostics=(kernel_status=:RUNTIME_IDENTITY_MISMATCH,
                          synthetic_runtime_mismatch=true))
-        @test_throws A1H.A1Error A1H._direct_kernel(first(table.node_list.nodes),
+        nonruntime_limited_observation = A1S3.KernelObservation(
+            :REFERENCE_LIMITED, nothing, nothing;
+            diagnostics=(kernel_status=:NONFINITE, synthetic_nonruntime_limit=true))
+        nonruntime_limited_result = A1H._direct_kernel(first(table.node_list.nodes),
             A1S3.PREREGISTERED_NODE_MASS_MSUN;
-            kernel_evaluator=(node, job, kernel_context) -> runtime_mismatch_observation)
+            kernel_evaluator=(node, job, kernel_context) -> nonruntime_limited_observation)
+        @test nonruntime_limited_result.status == :REFERENCE_LIMITED
+        a1_test_assert_error_category(:RUNTIME_IDENTITY_MISMATCH, () ->
+            A1H._direct_kernel(first(table.node_list.nodes),
+                A1S3.PREREGISTERED_NODE_MASS_MSUN;
+                kernel_evaluator=(node, job, kernel_context) ->
+                    runtime_mismatch_observation))
         mismatch_context = synthetic_a1_context(root, runtime_inputs, :grant1,
             "synthetic-a-i27-grant1-kernel-runtime-mismatch")
         mismatch_error = try
@@ -1939,6 +2196,27 @@ end
         @test mismatch_exit["exit_status"] == 1
         @test mismatch_exit["reason"] == "RUNTIME_IDENTITY_MISMATCH"
         @test !isfile(joinpath(mismatch_context.output_root,
+            "records", "grant1-build.json"))
+
+        technical_context = synthetic_a1_context(root, runtime_inputs, :grant1,
+            "synthetic-a-i28-grant1-nonruntime-technical-exit")
+        technical_failure = A1H.A1Error(:SYNTHETIC_TECHNICAL_FAILURE,
+            "synthetic evaluator failure")
+        observed_technical_failure = try
+            A1H._run_grant1!(technical_context;
+                kernel_evaluator=(node, job, kernel_context) -> throw(technical_failure),
+                runtime_input_provider=provider,
+                r_table_grid=runtime_inputs.r_table_grid)
+            nothing
+        catch err
+            err
+        end
+        @test observed_technical_failure === technical_failure
+        technical_exit = A1S3.parse_step3_json(read(joinpath(
+            technical_context.output_root, "records", "grant1-exit.json")))
+        @test technical_exit["exit_status"] == 1
+        @test technical_exit["reason"] == "SYNTHETIC_TECHNICAL_FAILURE"
+        @test !isfile(joinpath(technical_context.output_root,
             "records", "grant1-build.json"))
 
         # A1-3 reference-limited paths remain failures, with explicit evidence.
@@ -1984,11 +2262,13 @@ end
                                                     "synthetic-a-i23-grant2-pass")
         pass_stubs = synthetic_a1_stubs(pass_context.table, runtime_inputs)
         pass_status = A1H._run_grant2!(pass_context;
-            nlo_evaluator=pass_stubs.nlo_evaluator,
-            fit_evaluator=pass_stubs.fit_evaluator,
-            rate_evaluator=pass_stubs.rate_evaluator,
-            grid_reference=pass_stubs.grid_reference,
-            ymap_evaluator=pass_stubs.ymap_evaluator,
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=pass_stubs.nlo_evaluator,
+                fit_evaluator=pass_stubs.fit_evaluator,
+                rate_evaluator=pass_stubs.rate_evaluator,
+                grid_reference=pass_stubs.grid_reference,
+                seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                ymap_evaluator=pass_stubs.ymap_evaluator)...,
             runtime_input_provider=provider)
         @test pass_status == 0
         checks = A1S3.parse_step3_json(read(joinpath(pass_context.output_root,
@@ -2030,10 +2310,160 @@ end
         pass_ledger_text = synthetic_a1_record_text(pass_context.ledger_root)
         @test !occursin(root, pass_ledger_text)
 
+        closure_stubs = Dict{String,Function}(
+            "A1-1" => () -> A1H._check_result("A1-1", :PASS),
+            "A1-2" => () -> A1H._check_result("A1-2", :PASS),
+            "A1-3" => () -> A1H._check_result("A1-3", :PASS),
+            "A1-4" => () -> A1H._check_result("A1-4", :PASS),
+            "A1-5" => () -> A1H._check_result("A1-5", :UNGATED),
+            "A1-6" => () -> A1H._check_result("A1-6", :PASS),
+            "A1-7" => () -> A1H._check_result("A1-7", :PASS),
+            "A1-8" => () -> A1H._check_result("A1-8", :PASS),
+            "NB-4" => () -> A1H._check_result("NB-4", :PASS))
+        bad_grid = A1H.a1_check_4([A1H.A1GridComparison("synthetic-fail",
+            aq(1, 10), aq(1, 2), :present, aq(2), aq(1), aq(2), aq(1))];
+            expected_count=1)
+        bad_node = A1H.a1_check_6([A1H.A1NodeResidual("synthetic-fail",
+            aq(1, 100), aq(1, 2), :QUALIFIED, aq(2), aq(1), aq(1))];
+            expected_spins=1, expected_alphas=A1BR[aq(1, 100)])
+        bad_replay = A1H.a1_check_7([evidence(true), evidence(true)];
+            multiplicities=[1, 1], expected_count=2, target=3)
+        bad_heldout = A1H.a1_check_8([A1H.A1HeldoutComparison(
+            "synthetic-fail", aq(3, 20), aq(9, 20), :present, aq(2), aq(1))];
+            expected_count=1)
+        @test bad_grid.status == :FAIL
+        @test bad_node.status == :FAIL
+        @test bad_replay.status == :FAIL
+        @test bad_heldout.status == :FAIL
+        for (target, target_result) in (("A1-4", bad_grid), ("A1-6", bad_node),
+                                        ("A1-7", bad_replay), ("A1-8", bad_heldout))
+            run_id = string("synthetic-a-i28-close-", target)
+            closure_context = synthetic_a1_grant2_context(root, runtime_inputs,
+                grant1, run_id)
+            target_stubs = copy(closure_stubs)
+            target_stubs[target] = () -> target_result
+            closure_status = A1H._run_grant2!(closure_context;
+                a1_test_grant2_evaluator_keywords()...,
+                runtime_input_provider=provider, check_result_stubs=target_stubs)
+            @test closure_status == 0
+            closure_verdict = A1S3.parse_step3_json(read(joinpath(
+                closure_context.output_root, "records", "grant2-verdict.json")))
+            @test closure_verdict["checks"][target]["status"] == "FAIL"
+            @test closure_verdict["checks"]["A1-5"]["status"] == "UNGATED"
+            @test closure_verdict["joint"]["status"] == "FAIL"
+            @test closure_verdict["joint"]["details"]["closing_check"] == target
+        end
+
+        missing_coverage = A1H.nb4_coverage([A1H.A1CoverageCoordinate(
+            "synthetic-absent", aq(1, 10), aq(1, 2), ["node"], :absent)];
+            expected_distinct=1)
+        @test missing_coverage.status == :FAIL
+        nb4_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+            "synthetic-a-i28-close-nb4")
+        nb4_stubs = copy(closure_stubs)
+        nb4_stubs["NB-4"] = () -> missing_coverage
+        nb4_status = A1H._run_grant2!(nb4_context;
+            a1_test_grant2_evaluator_keywords()...,
+            runtime_input_provider=provider, check_result_stubs=nb4_stubs)
+        @test nb4_status == 0
+        nb4_verdict = A1S3.parse_step3_json(read(joinpath(
+            nb4_context.output_root, "records", "grant2-verdict.json")))
+        @test nb4_verdict["coverage"]["status"] == "FAIL"
+        @test nb4_verdict["joint"]["details"]["closing_check"] == "NB-4"
+
+        band_row = A1S3.RowEvidence(true, true, true, false, true, 0.5,
+            false, true, false, (true, false), false, :synthetic_band)
+        over_cap_tally = A1S3.tally_rows([band_row, evidence(true)];
+            multiplicities=[19, 1819])
+        @test over_cap_tally.total == 1838
+        @test (over_cap_tally.counts.B + over_cap_tally.counts.U) //
+              over_cap_tally.total > aq(1, 100)
+        tally_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
+            "synthetic-a-i28-close-tallies")
+        tally_stubs = copy(closure_stubs)
+        delete!(tally_stubs, "A1-3")
+        delete!(tally_stubs, "A1-7")
+        tally_population_provider = (inputs, table, discrepancy; kwargs...) ->
+            (check=A1H.a1_check_7([evidence(true)]; multiplicities=[1],
+                 expected_count=1, target=1),
+             evidence_by_mu=[A1S3.RowEvidence[evidence(true)] for _ in inputs.mu_points],
+             tallies=fill(over_cap_tally, length(inputs.mu_points)))
+        tally_status = A1H._run_grant2!(tally_context;
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=pass_stubs.nlo_evaluator,
+                fit_evaluator=pass_stubs.fit_evaluator,
+                rate_evaluator=pass_stubs.rate_evaluator,
+                grid_reference=pass_stubs.grid_reference,
+                seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                ymap_evaluator=pass_stubs.ymap_evaluator)...,
+            runtime_input_provider=provider,
+            population_evidence_provider=tally_population_provider,
+            check_result_stubs=tally_stubs)
+        @test tally_status == 0
+        tally_verdict = A1S3.parse_step3_json(read(joinpath(
+            tally_context.output_root, "records", "grant2-verdict.json")))
+        @test tally_verdict["checks"]["A1-3"]["status"] == "PASS"
+        @test tally_verdict["checks"]["A1-7"]["status"] == "PASS"
+        @test tally_verdict["joint"]["status"] == "FAIL"
+        @test tally_verdict["joint"]["details"]["closing_check"] == "A1-TALLIES"
+
+        valid_tally = A1S3.tally_rows([evidence(true)]; multiplicities=[1838])
+        malformed_tally = (counts=(C=0, X=0, B=0, U=0), total=0,
+            lower_compatible_weight=aq(0), upper_compatible_weight=aq(0),
+            unresolved_weight=aq(0))
+        postclosure_population = (tallies) ->
+            (check=A1H.a1_check_7([evidence(true)]; multiplicities=[1],
+                 expected_count=1, target=1),
+             evidence_by_mu=[A1S3.RowEvidence[evidence(true)] for _ in runtime_inputs.mu_points],
+             tallies)
+        for (suffix, tallies, category) in (
+                ("count-mismatch", fill(valid_tally, 110), "TALLY_COUNT_MISMATCH"),
+                ("invalid-tally", [malformed_tally; fill(valid_tally, 110)], "INVALID_TALLY"))
+            diagnostic_context = synthetic_a1_grant2_context(root, runtime_inputs,
+                grant1, string("synthetic-a-i28-post-closure-tally-", suffix))
+            diagnostic_stubs = copy(closure_stubs)
+            diagnostic_stubs["A1-1"] = () -> A1H._check_result("A1-1", :FAIL;
+                diagnosis="synthetic first gating failure")
+            delete!(diagnostic_stubs, "A1-3")
+            delete!(diagnostic_stubs, "A1-7")
+            provider_for_tallies = (inputs, table, discrepancy; kwargs...) ->
+                postclosure_population(tallies)
+            diagnostic_status = A1H._run_grant2!(diagnostic_context;
+                a1_test_grant2_evaluator_keywords(
+                    nlo_evaluator=pass_stubs.nlo_evaluator,
+                    fit_evaluator=pass_stubs.fit_evaluator,
+                    rate_evaluator=pass_stubs.rate_evaluator,
+                    grid_reference=pass_stubs.grid_reference,
+                    seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                    ymap_evaluator=pass_stubs.ymap_evaluator)...,
+                runtime_input_provider=provider,
+                population_evidence_provider=provider_for_tallies,
+                check_result_stubs=diagnostic_stubs)
+            @test diagnostic_status == 0
+            per_mu = A1S3.parse_step3_json(read(joinpath(
+                diagnostic_context.output_root, "records", "per-mu-tallies.json")))
+            @test per_mu["status"] == "DIAGNOSTIC_TECHNICAL_FAILURE"
+            @test per_mu["technical_failure"]["error_category"] == category
+            @test isempty(per_mu["tallies"])
+            diagnostic_verdict = A1S3.parse_step3_json(read(joinpath(
+                diagnostic_context.output_root, "records", "grant2-verdict.json")))
+            @test diagnostic_verdict["checks"]["A1-1"]["status"] == "FAIL"
+            @test diagnostic_verdict["checks"]["A1-7"]["status"] == "DIAGNOSTIC_PASS"
+            @test diagnostic_verdict["joint"]["status"] == "FAIL"
+            @test diagnostic_verdict["joint"]["details"]["closing_check"] == "A1-1"
+            @test diagnostic_verdict["joint"]["details"]["tally_diagnostic_failure"][
+                "error_category"] == category
+            exit_record = A1S3.parse_step3_json(read(joinpath(
+                diagnostic_context.output_root, "records", "grant2-exit.json")))
+            @test exit_record["exit_status"] == 0
+            @test exit_record["reason"] == "COMPLETED_FAIL"
+        end
+
         grant2_technical_context = synthetic_a1_grant2_context(root, runtime_inputs,
             grant1, "synthetic-a-i27-grant2-technical-exit")
         grant2_technical_error = try
             A1H._run_grant2!(grant2_technical_context;
+                a1_test_grant2_evaluator_keywords()...,
                 runtime_input_provider=(context, scratch, grant) ->
                     error("synthetic Grant 2 pre-verdict technical failure"))
             nothing
@@ -2061,11 +2491,13 @@ end
             (; status=:FINITE, w_eV=2 * low, detail=:synthetic_failure)
         end
         failure_status = A1H._run_grant2!(failure_context;
-            nlo_evaluator=failure_stubs.nlo_evaluator,
-            fit_evaluator=failure_stubs.fit_evaluator,
-            rate_evaluator=failure_stubs.rate_evaluator,
-            grid_reference=bad_reference,
-            ymap_evaluator=failure_stubs.ymap_evaluator,
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=failure_stubs.nlo_evaluator,
+                fit_evaluator=failure_stubs.fit_evaluator,
+                rate_evaluator=failure_stubs.rate_evaluator,
+                grid_reference=bad_reference,
+                seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                ymap_evaluator=failure_stubs.ymap_evaluator)...,
             runtime_input_provider=provider)
         @test failure_status == 0
         failure_verdict = A1S3.parse_step3_json(read(joinpath(failure_context.output_root,
@@ -2093,12 +2525,13 @@ end
         d_stubs = synthetic_a1_stubs(d_context.table, runtime_inputs)
         no_d = seams -> nothing
         d_status = A1H._run_grant2!(d_context;
-            nlo_evaluator=d_stubs.nlo_evaluator,
-            fit_evaluator=d_stubs.fit_evaluator,
-            rate_evaluator=d_stubs.rate_evaluator,
-            grid_reference=d_stubs.grid_reference,
-            seam_discrepancy_evaluator=no_d,
-            ymap_evaluator=d_stubs.ymap_evaluator,
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=d_stubs.nlo_evaluator,
+                fit_evaluator=d_stubs.fit_evaluator,
+                rate_evaluator=d_stubs.rate_evaluator,
+                grid_reference=d_stubs.grid_reference,
+                seam_discrepancy_evaluator=no_d,
+                ymap_evaluator=d_stubs.ymap_evaluator)...,
             runtime_input_provider=provider)
         @test d_status == 0
         d_check = A1S3.parse_step3_json(read(joinpath(d_context.output_root,
@@ -2125,12 +2558,13 @@ end
             d_calls[] == 1 ? A1H._seam_discrepancy(seams) : nothing
         end
         unavailable_status = A1H._run_grant2!(d_unavailable_context;
-            nlo_evaluator=d_unavailable_stubs.nlo_evaluator,
-            fit_evaluator=d_unavailable_stubs.fit_evaluator,
-            rate_evaluator=d_unavailable_stubs.rate_evaluator,
-            grid_reference=d_unavailable_stubs.grid_reference,
-            seam_discrepancy_evaluator=intermittent_d,
-            ymap_evaluator=d_unavailable_stubs.ymap_evaluator,
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=d_unavailable_stubs.nlo_evaluator,
+                fit_evaluator=d_unavailable_stubs.fit_evaluator,
+                rate_evaluator=d_unavailable_stubs.rate_evaluator,
+                grid_reference=d_unavailable_stubs.grid_reference,
+                seam_discrepancy_evaluator=intermittent_d,
+                ymap_evaluator=d_unavailable_stubs.ymap_evaluator)...,
             runtime_input_provider=provider)
         @test unavailable_status == 0
         unavailable_check = A1S3.parse_step3_json(read(joinpath(
@@ -2168,6 +2602,7 @@ end
                 end
             end
             diagnostic_status = A1H._run_grant2!(diagnostic_context;
+                a1_test_grant2_evaluator_keywords()...,
                 runtime_input_provider=provider, check_result_stubs=check_stubs)
             @test diagnostic_status == 0
             diagnostic_verdict = A1S3.parse_step3_json(read(joinpath(
@@ -2220,6 +2655,7 @@ end
             "A1-8" => () -> A1H._check_result("A1-8", :PASS),
             "NB-4" => () -> limited_coverage.check)
         reading_b_status = A1H._run_grant2!(limited_grant2_context;
+            a1_test_grant2_evaluator_keywords()...,
             runtime_input_provider=provider, check_result_stubs=reading_b_stubs)
         @test reading_b_status == 0
         reading_b_verdict = A1S3.parse_step3_json(read(joinpath(
@@ -2244,6 +2680,7 @@ end
             "A1-8" => () -> error("must not run after diagnostic failure"),
             "NB-4" => () -> error("NB-4 must not run after diagnostic failure"))
         technical_status = A1H._run_grant2!(technical_context;
+            a1_test_grant2_evaluator_keywords()...,
             runtime_input_provider=provider, check_result_stubs=technical_stubs)
         @test technical_status == 0
         technical_verdict = A1S3.parse_step3_json(read(joinpath(
@@ -2263,6 +2700,7 @@ end
         malformed_stubs = copy(technical_stubs)
         malformed_stubs["A1-4"] = () -> A1H._check_result("wrong-check-id", :PASS)
         malformed_status = A1H._run_grant2!(malformed_context;
+            a1_test_grant2_evaluator_keywords()...,
             runtime_input_provider=provider, check_result_stubs=malformed_stubs)
         @test malformed_status == 0
         malformed_verdict = A1S3.parse_step3_json(read(joinpath(

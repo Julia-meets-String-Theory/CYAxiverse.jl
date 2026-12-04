@@ -1063,6 +1063,33 @@ function a1_check_8(heldouts::AbstractVector{<:A1HeldoutComparison};
                          expected_count, failed, unavailable, relative_limit)
 end
 
+function _validate_a1_tally(tally)
+    hasproperty(tally, :counts) && hasproperty(tally, :total) ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally is missing counts or total"))
+    counts = tally.counts
+    all(hasproperty(counts, field) for field in (:C, :X, :B, :U)) ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally count fields differ"))
+    total = tally.total
+    total isa Integer && !(total isa Bool) && total > 0 ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally total must be a positive integer"))
+    values = (counts.C, counts.X, counts.B, counts.U)
+    all(value -> value isa Integer && !(value isa Bool) && value >= 0, values) ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally counts must be nonnegative integers"))
+    sum(values) == total ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally counts do not sum to total"))
+    for field in (:lower_compatible_weight, :upper_compatible_weight, :unresolved_weight)
+        hasproperty(tally, field) ||
+            throw(A1Error(:INVALID_TALLY, "per-mu tally is missing a compatible weight"))
+        getproperty(tally, field) isa Rational ||
+            throw(A1Error(:INVALID_TALLY, "per-mu tally weights must be exact rationals"))
+    end
+    tally.lower_compatible_weight == counts.C // total &&
+        tally.upper_compatible_weight == (counts.C + counts.B + counts.U) // total &&
+        tally.unresolved_weight == counts.U // total ||
+        throw(A1Error(:INVALID_TALLY, "per-mu tally weights differ from its counts"))
+    return (counts, total)
+end
+
 function nb4_coverage(coordinates::AbstractVector{<:A1CoverageCoordinate};
                       expected_distinct::Integer=177,
                       expected_membership_counts::Union{Nothing,AbstractDict}=nothing)
@@ -1217,7 +1244,8 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
                        expected_mu_count::Integer=111,
                        unresolved_and_band_limit=BigInt(1)//BigInt(100),
                        closing_check::Union{Nothing,AbstractString}=nothing,
-                       closure_reason::Union{Nothing,AbstractString}=nothing)
+                       closure_reason::Union{Nothing,AbstractString}=nothing,
+                       tally_diagnostic_failure::Union{Nothing,A1Error}=nothing)
     ids = getfield.(checks, :id)
     length(ids) == length(A1_CHECK_IDS) && Set(ids) == Set(A1_CHECK_IDS) &&
         all(count(==(id), ids) == 1 for id in A1_CHECK_IDS) ||
@@ -1247,17 +1275,36 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
         throw(A1Error(:CHECK_SET_MISMATCH, "joint verdict requires NB-4 coverage"))
     coverage_pass = coverage.status == :PASS
     tallies = Any[]
-    cap_pass = length(per_mu_tallies) == expected_mu_count
-    for (index, tally) in enumerate(per_mu_tallies)
-        hasproperty(tally, :counts) && hasproperty(tally, :total) ||
-            throw(A1Error(:INVALID_TALLY, "per-mu tally is missing required fields"))
-        tally.total > 0 || throw(A1Error(:INVALID_TALLY, "per-mu tally total must be positive"))
-        unresolved_and_band = (tally.counts.B + tally.counts.U) // tally.total
-        passed = tally.total == 1838 && unresolved_and_band <= unresolved_and_band_limit
-        cap_pass &= passed
-        push!(tallies, (ordinal=index, total=tally.total,
-                        band_plus_unresolved=unresolved_and_band,
-                        limit=unresolved_and_band_limit, status=passed ? "PASS" : "FAIL"))
+    tally_failure = tally_diagnostic_failure
+    isnothing(tally_failure) || tally_failure.category in
+        (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) ||
+        throw(A1Error(:INVALID_TALLY, "post-closure tally failure category is not allowed"))
+    !isnothing(tally_failure) && isnothing(first_failure_index) &&
+        throw(A1Error(:INVALID_DIAGNOSTIC_SEQUENCE,
+                      "a tally diagnostic failure requires a preceding gating failure"))
+    cap_pass = isnothing(tally_failure) && length(per_mu_tallies) == expected_mu_count
+    if isnothing(tally_failure)
+        for (index, tally) in enumerate(per_mu_tallies)
+            try
+                counts, total = _validate_a1_tally(tally)
+                unresolved_and_band = (counts.B + counts.U) // total
+                passed = total == 1838 && unresolved_and_band <= unresolved_and_band_limit
+                cap_pass &= passed
+                push!(tallies, (ordinal=index, total, band_plus_unresolved=unresolved_and_band,
+                                limit=unresolved_and_band_limit,
+                                status=passed ? "PASS" : "FAIL"))
+            catch err
+                if err isa A1Error &&
+                   err.category in (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) &&
+                   !isnothing(first_failure_index)
+                    tally_failure = err
+                    cap_pass = false
+                    empty!(tallies)
+                    break
+                end
+                rethrow(err)
+            end
+        end
     end
     if !isnothing(first_failure_index)
         coverage.status in A1_DIAGNOSTIC_STATUSES ||
@@ -1287,6 +1334,9 @@ function joint_verdict(checks::AbstractVector{<:A1CheckResult},
         coverage=String(coverage.status), per_mu_tallies=tallies,
         expected_mu_count, observed_mu_count=length(per_mu_tallies),
         closing_check=closing_check_value,
+        tally_diagnostic_failure=isnothing(tally_failure) ? nothing :
+            (status="DIAGNOSTIC_TECHNICAL_FAILURE",
+             error_category=String(tally_failure.category), detail=tally_failure.detail),
         closure_reason=isnothing(closure_reason) ? nothing : String(closure_reason),
         owner_disposition="PENDING", harness_result=passed ? "PASS" : "FAIL")
 end
@@ -1879,6 +1929,10 @@ function _verify_grant1_build_record(build_record::AbstractDict,
     return true
 end
 
+function _with_verified_preflight(verified_base, preflight)
+    return merge(verified_base, (; preflight))
+end
+
 function _verify_before_claim(verify::Function, claim::Function;
                              runtime_identity_check::Function=WP.runtime_identity,
                              prepare::Function=identity)
@@ -1988,7 +2042,7 @@ function _verify_cli_files(options::AbstractDict, grant::Symbol, entrypoint_file
     verified_base = merge(base, (grant1_qualification=qualification,))
     preflight = _preflight_inputs(manifest, ledger_root, scratch_root,
                                   options["--run-id"], grant)
-    return merge(verified_base, (preflight,))
+    return _with_verified_preflight(verified_base, preflight)
 end
 
 function _os_build_identity()
@@ -3391,6 +3445,7 @@ function _run_grant2!(context;
                       seam_discrepancy_evaluator::Function=_seam_discrepancy,
                       ymap_evaluator::Function=S3.superrad_y,
                       runtime_input_provider::Function=_load_runtime_inputs,
+                      population_evidence_provider::Function=_population_evidence,
                       check_result_stubs::AbstractDict{String,<:Function}=Dict{String,Function}())
     recorder = context.recorder
     runtime_inputs_ref = Ref{Any}(hasproperty(context, :runtime_inputs) ?
@@ -3456,6 +3511,7 @@ function _run_grant2!(context;
         fit_state = Ref{Any}(nothing)
         grid_state = Ref{Any}(nothing)
         heldout_state = Ref{Any}(nothing)
+        tally_diagnostic_failure = Ref{Union{Nothing,A1Error}}(nothing)
         stubbed_action = (id, action) ->
             haskey(check_result_stubs, id) ? check_result_stubs[id]() : action()
         evaluate_check = (id, action) -> _evaluate_ordered_check!(checks,
@@ -3525,7 +3581,7 @@ function _run_grant2!(context;
                 (isnothing(seam) || isnothing(seam.discrepancy)) &&
                     return _check_result("A1-7", :UNAVAILABLE;
                         diagnosis="Grant 2 seam discrepancy is unavailable")
-                population_state[] = _population_evidence(runtime_inputs, context.table,
+                population_state[] = population_evidence_provider(runtime_inputs, context.table,
                     seam.discrepancy; projection_cache, rate_evaluator,
                     ymap_evaluator)
                 population_state[].check
@@ -3554,24 +3610,44 @@ function _run_grant2!(context;
 
         _phase!(recorder, "tallies", () -> begin
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
+            records = Any[]
+            tally_status = isnothing(population_state[]) ? "NOT_RUN" : "COMPLETE"
             if !isnothing(population_state[])
-                length(tallies) == length(runtime_inputs.mu_points) == 111 ||
-                    throw(A1Error(:TALLY_COUNT_MISMATCH, "population tally count differs from 111"))
+                try
+                    length(tallies) == length(runtime_inputs.mu_points) == 111 ||
+                        throw(A1Error(:TALLY_COUNT_MISMATCH,
+                                      "population tally count differs from 111"))
+                    for tally in tallies
+                        _validate_a1_tally(tally)
+                    end
+                    records = [_tally_record(tally, index, runtime_inputs.mu_points[index])
+                               for (index, tally) in enumerate(tallies)]
+                catch err
+                    if err isa A1Error &&
+                       err.category in (:TALLY_COUNT_MISMATCH, :INVALID_TALLY) &&
+                       !isnothing(closed_reason[])
+                        tally_diagnostic_failure[] = err
+                        tally_status = "DIAGNOSTIC_TECHNICAL_FAILURE"
+                    else
+                        rethrow(err)
+                    end
+                end
             end
-            records = [_tally_record(tally, index, runtime_inputs.mu_points[index])
-                       for (index, tally) in enumerate(tallies)]
             write_record!(context.output_root, "records/per-mu-tallies.json", Dict(
                 "schema" => "cyax-0252-a1-per-mu-tallies-v1", "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
-                "status" => isnothing(population_state[]) ? "NOT_RUN" : "COMPLETE",
-                "tallies" => records))
+                "status" => tally_status, "tallies" => records,
+                "technical_failure" => isnothing(tally_diagnostic_failure[]) ? nothing :
+                    (error_category=String(tally_diagnostic_failure[].category),
+                     detail=tally_diagnostic_failure[].detail)))
             nothing
         end)
 
         verdict = _phase!(recorder, "verdict_write", () -> begin
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
             result = joint_verdict(checks, coverage, tallies;
-                closure_reason=closed_reason[])
+                closure_reason=closed_reason[],
+                tally_diagnostic_failure=tally_diagnostic_failure[])
             write_record!(context.output_root, "records/grant2-verdict.json", Dict(
                 "schema" => JOINT_VERDICT_SCHEMA, "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
@@ -3610,7 +3686,9 @@ end
 function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
                entrypoint_file, recorder=nothing,
                runtime_identity_check::Function=WP.runtime_identity,
-               runtime_input_provider::Function=_load_runtime_inputs)
+               runtime_input_provider::Function=_load_runtime_inputs,
+               verified_context_provider::Union{Nothing,Function}=nothing,
+               post_claim_runner::Union{Nothing,Function}=nothing)
     if "--help" in args
         println("CYAX-0252 A1 ", grant == :grant1 ? "build/qualify" : "checks/verdict",
                 " launcher; provide the exact grant, source, input, and scratch identities")
@@ -3624,8 +3702,10 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
             _verify_before_claim(
                 () -> begin
                     options = validate_cli_args(args, grant)
-                    verified = _verify_cli_files(options, grant, entrypoint_file;
-                                                  allow_bootstrap_output=true)
+                    verified = isnothing(verified_context_provider) ?
+                        _verify_cli_files(options, grant, entrypoint_file;
+                                          allow_bootstrap_output=true) :
+                        verified_context_provider(options, grant)
                     merge(verified, (recorder=recorder,))
                 end,
                 verified -> begin
@@ -3640,7 +3720,7 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
                         verified.preflight.run_scratch_root, grant)
                     runtime_identity = _runtime_identity(
                         normpath(joinpath(@__DIR__, "..", "..")))
-                    merge(verified, (runtime_inputs, runtime_identity))
+                    merge(verified, (; runtime_inputs, runtime_identity))
                 end)
         end
     catch err
@@ -3660,6 +3740,9 @@ function _main(grant::Symbol, args::AbstractVector{<:AbstractString};
         showerror(stderr, err)
         println(stderr)
         return 2
+    end
+    if !isnothing(post_claim_runner)
+        return post_claim_runner(context, grant)
     end
     return grant == :grant1 ? _run_grant1!(context) : _run_grant2!(context)
 end
