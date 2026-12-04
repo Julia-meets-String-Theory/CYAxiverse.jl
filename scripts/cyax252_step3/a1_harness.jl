@@ -2844,13 +2844,16 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
             projection_cache_entries=length(projection_cache))
 end
 
-function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldouts)
+function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldouts;
+                                qualification_fixtures=nothing)
     seed_presence = Dict((node.alpha, node.spin) => :present for node in table.node_list.nodes)
     seed_memberships = frozen_a1_memberships(table.node_list.nodes, runtime_inputs.heldouts;
         presence_by_coordinate=seed_presence)
     seam_coordinates = Dict(coordinate.id => (alpha=coordinate.alpha, spin=coordinate.spin)
         for coordinate in (seed_memberships.a1_3_seams..., seed_memberships.pr1_seams...))
+    table_coordinates = Set((row.node.alpha, row.node.spin) for row in table.rows)
     presence = Dict{Tuple{BigRational,BigRational},Symbol}()
+    grid_presence = Dict{Tuple{BigRational,BigRational},Symbol}()
     function record!(coordinate, status)
         key = _coordinate_pair(coordinate)
         status in (:present, :reference_limited, :absent) ||
@@ -2868,8 +2871,36 @@ function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldout
             throw(A1Error(:INVALID_COVERAGE, "seam result has no frozen coordinate identity"))
         record!(coordinate, row.status)
     end
-    for row in grid_rows
-        record!((alpha=row.alpha, spin=row.spin), row.status)
+    if isnothing(grid_rows)
+        # Without D, Grant 1 qualification and the table establish the frozen
+        # grid coordinates; their A1-4 comparison status is reference-limited.
+        qualification_fixtures isa AbstractDict ||
+            throw(A1Error(:INVALID_COVERAGE,
+                          "A1-4 comparisons are absent without Grant 1 qualification"))
+        for coordinate in seed_memberships.a1_4_grid
+            key = (coordinate.alpha, coordinate.spin)
+            fixture = get(qualification_fixtures, key, nothing)
+            if isnothing(fixture) && !(key in table_coordinates)
+                grid_presence[key] = :absent
+                record!(coordinate, :absent)
+            else
+                if !isnothing(fixture)
+                    hasproperty(fixture, :status) ||
+                        throw(A1Error(:INVALID_COVERAGE,
+                                      "Grant 1 qualification fixture has no status"))
+                    getproperty(fixture, :status) in (:QUALIFIED, :REFERENCE_LIMITED) ||
+                        throw(A1Error(:INVALID_COVERAGE,
+                                      "Grant 1 qualification fixture has an invalid status"))
+                end
+                grid_presence[key] = :reference_limited
+                record!(coordinate, :reference_limited)
+            end
+        end
+    else
+        for row in grid_rows
+            grid_presence[_coordinate_pair(row)] = row.status
+            record!((alpha=row.alpha, spin=row.spin), row.status)
+        end
     end
     for row in heldouts
         record!((alpha=row.alpha, spin=row.spin), row.status)
@@ -2879,7 +2910,8 @@ function _coverage_from_outputs(table, runtime_inputs, seams, grid_rows, heldout
     expected = Dict("node" => 77, "A1-3-seam" => 21, "PR-1-seam" => 18,
         "A1-4-grid" => 43, "A1-4-higher-alpha" => 21, "blind" => 1,
         "A1-8-heldout" => 60)
-    return (memberships=frozen, check=nb4_coverage(frozen.coverage;
+    return (memberships=frozen, grid_presence,
+        check=nb4_coverage(frozen.coverage;
         expected_distinct=177, expected_membership_counts=expected))
 end
 
@@ -3613,12 +3645,22 @@ function _run_grant2!(context;
         coverage = _evaluate_ordered_result!(recorder, context.output_root,
             "NB-4_distinct_coverage_count", "NB-4", closed_reason,
             diagnostic_stopped, () -> stubbed_action("NB-4", () -> begin
-                (isnothing(seam_state[]) || isnothing(grid_state[]) ||
-                 isnothing(heldout_state[])) &&
+                (isnothing(seam_state[]) || isnothing(heldout_state[])) &&
                     return _check_result("NB-4", :UNAVAILABLE;
                         diagnosis="Grant 2 comparison evidence is incomplete")
-                _coverage_from_outputs(context.table, runtime_inputs,
-                    seam_state[].seams, grid_state[].rows, heldout_state[].rows).check
+                if !isnothing(grid_state[])
+                    return _coverage_from_outputs(context.table, runtime_inputs,
+                        seam_state[].seams, grid_state[].rows,
+                        heldout_state[].rows).check
+                end
+                if seam_state[].check.status != :PASS &&
+                   isnothing(seam_state[].discrepancy)
+                    return _coverage_from_outputs(context.table, runtime_inputs,
+                        seam_state[].seams, nothing, heldout_state[].rows;
+                        qualification_fixtures=context.grant1_qualification.fixtures).check
+                end
+                return _check_result("NB-4", :UNAVAILABLE;
+                    diagnosis="A1-4 comparison evidence is incomplete")
             end))
 
         _phase!(recorder, "tallies", () -> begin

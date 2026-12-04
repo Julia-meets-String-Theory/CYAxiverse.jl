@@ -1071,6 +1071,9 @@ end
         invalid_tally = (counts=(C=0, X=0, B=0, U=0), total=0,
             lower_compatible_weight=aq(0), upper_compatible_weight=aq(0),
             unresolved_weight=aq(0))
+        a1_test_assert_error_category(:INVALID_TALLY, () ->
+            A1H.joint_verdict(valid_checks, valid_coverage, [invalid_tally];
+                expected_mu_count=1))
         diagnostic_tally_verdict = A1H.joint_verdict(first_failure_checks,
             diagnostic_coverage, [invalid_tally]; expected_mu_count=1)
         @test diagnostic_tally_verdict.status == :FAIL
@@ -1080,15 +1083,34 @@ end
         @test diagnostic_tally_verdict.details["tally_diagnostic_failure"]["error_category"] ==
               "INVALID_TALLY"
 
+        nb4_tally_failure = A1H.A1Error(:INVALID_TALLY,
+                                        "synthetic malformed tally")
         nb4_tally_verdict = A1H.joint_verdict(valid_checks,
-            A1H._check_result("NB-4", :FAIL), [invalid_tally];
-            expected_mu_count=1)
+            A1H._check_result("NB-4", :FAIL), Any[];
+            expected_mu_count=1, tally_diagnostic_failure=nb4_tally_failure)
         @test nb4_tally_verdict.status == :FAIL
         @test nb4_tally_verdict.details["closing_check"] == "NB-4"
         @test nb4_tally_verdict.details["tally_diagnostic_failure"]["status"] ==
               "DIAGNOSTIC_TECHNICAL_FAILURE"
         @test nb4_tally_verdict.details["tally_diagnostic_failure"]["error_category"] ==
               "INVALID_TALLY"
+
+        unavailable_nb4_verdict = A1H.joint_verdict(valid_checks,
+            A1H._check_result("NB-4", :UNAVAILABLE), Any[];
+            expected_mu_count=0)
+        @test unavailable_nb4_verdict.status == :FAIL
+        @test unavailable_nb4_verdict.details["closing_check"] == "NB-4"
+        @test unavailable_nb4_verdict.details["coverage"] == "UNAVAILABLE"
+
+        limited_nb4 = A1H._diagnostic_check(A1H._check_result("NB-4", :UNAVAILABLE;
+            reference_status="REFERENCE_LIMITED"))
+        limited_nb4_verdict = A1H.joint_verdict(first_failure_checks,
+            limited_nb4, Any[]; expected_mu_count=0,
+            closure_reason="synthetic A1-1 closure")
+        @test limited_nb4.status == :DIAGNOSTIC_REFERENCE_LIMITED
+        @test limited_nb4_verdict.status == :FAIL
+        @test limited_nb4_verdict.details["closing_check"] == "A1-1"
+        @test limited_nb4_verdict.details["coverage"] == "DIAGNOSTIC_REFERENCE_LIMITED"
     end
 end
 
@@ -2584,7 +2606,10 @@ end
         @test failure_checks["A1-6"]["status"] == "DIAGNOSTIC_UNAVAILABLE"
         @test failure_checks["A1-7"]["status"] == "DIAGNOSTIC_UNAVAILABLE"
         @test failure_checks["A1-8"]["status"] in ("DIAGNOSTIC_PASS", "DIAGNOSTIC_FAIL")
-        @test failure_verdict["coverage"]["status"] == "DIAGNOSTIC_UNAVAILABLE"
+        @test failure_verdict["coverage"]["status"] == "DIAGNOSTIC_PASS"
+        @test failure_verdict["coverage"]["details"]["distinct"] == 177
+        @test failure_verdict["coverage"]["details"]["reference_limited"] > 0
+        @test failure_verdict["coverage"]["details"]["absent"] == 0
         @test failure_stubs.rate_calls[] == 0
         @test A1S3.parse_step3_json(read(joinpath(failure_context.output_root,
             "records", "grant2-exit.json")))["exit_status"] == 0
@@ -2718,28 +2743,76 @@ end
         @test limited_coverage.check.status == :PASS
         @test limited_coverage.check.details["distinct"] == 177
         @test limited_coverage.check.details["reference_limited"] == 1
-        reading_b_stubs = Dict{String,Function}(
-            "A1-1" => () -> A1H._check_result("A1-1", :PASS),
-            "A1-3" => () -> A1H._check_result("A1-3", :FAIL;
-                diagnosis="synthetic first gating failure"),
-            "A1-2" => () -> A1H._check_result("A1-2", :PASS),
-            "A1-4" => () -> A1H._check_result("A1-4", :PASS),
-            "A1-6" => () -> A1H._check_result("A1-6", :PASS),
-            "A1-7" => () -> A1H._check_result("A1-7", :PASS),
-            "A1-8" => () -> A1H._check_result("A1-8", :PASS),
-            "NB-4" => () -> limited_coverage.check)
+        reading_b_membership = A1H.frozen_a1_memberships(
+            limited_grant2_context.table.node_list.nodes, runtime_inputs.heldouts;
+            presence_by_coordinate=Dict((node.alpha, node.spin) => :present
+                for node in limited_grant2_context.table.node_list.nodes))
+        limited_seam = first(reading_b_membership.a1_3_seams)
+        reading_b_evaluators = synthetic_a1_stubs(
+            limited_grant2_context.table, runtime_inputs)
+        reading_b_reference = (alpha, spin, r_g, inputs) ->
+            (alpha, spin) == (limited_seam.alpha, limited_seam.spin) ? nothing :
+                reading_b_evaluators.grid_reference(alpha, spin, r_g, inputs)
+
+        reading_b_seams = A1H._seam_comparisons(limited_grant2_context.table,
+            runtime_inputs, limited_grant2_context.grant1_qualification.fixtures;
+            grid_reference=reading_b_reference)
+        reading_b_heldouts = A1H._heldout_comparisons(
+            limited_grant2_context.table, runtime_inputs,
+            limited_grant2_context.grant1_qualification.fixtures)
+        no_d_coverage = A1H._coverage_from_outputs(limited_grant2_context.table,
+            runtime_inputs, reading_b_seams, nothing, reading_b_heldouts;
+            qualification_fixtures=limited_grant2_context.grant1_qualification.fixtures)
+        @test length(no_d_coverage.grid_presence) == 43
+        @test all(status == :reference_limited
+                  for status in values(no_d_coverage.grid_presence))
+        @test no_d_coverage.check.status == :PASS
+        @test no_d_coverage.check.details["distinct"] == 177
+        @test no_d_coverage.check.details["absent"] == 0
+        @test no_d_coverage.check.details["memberships"] == Dict(
+            "node" => 77, "A1-3-seam" => 21, "PR-1-seam" => 18,
+            "A1-4-grid" => 43, "A1-4-higher-alpha" => 21, "blind" => 1,
+            "A1-8-heldout" => 60)
+
+        table_coordinate_keys = Set((row.node.alpha, row.node.spin)
+            for row in limited_grant2_context.table.rows)
+        missing_fixture_point = first(filter(point ->
+            (point.alpha, point.spin) ∉ table_coordinate_keys,
+            reading_b_membership.a1_4_grid))
+        missing_fixture_key = (missing_fixture_point.alpha, missing_fixture_point.spin)
+        missing_fixture_set = Dict(key => fixture
+            for (key, fixture) in limited_grant2_context.grant1_qualification.fixtures
+            if key != missing_fixture_key)
+        missing_fixture_coverage = A1H._coverage_from_outputs(
+            limited_grant2_context.table, runtime_inputs, reading_b_seams, nothing,
+            reading_b_heldouts; qualification_fixtures=missing_fixture_set)
+        @test missing_fixture_coverage.check.status == :FAIL
+        @test missing_fixture_coverage.check.details["absent"] == 1
+        @test missing_fixture_coverage.grid_presence[missing_fixture_key] == :absent
+
         reading_b_status = A1H._run_grant2!(limited_grant2_context;
-            a1_test_grant2_evaluator_keywords()...,
-            runtime_input_provider=provider, check_result_stubs=reading_b_stubs)
+            a1_test_grant2_evaluator_keywords(
+                nlo_evaluator=reading_b_evaluators.nlo_evaluator,
+                fit_evaluator=reading_b_evaluators.fit_evaluator,
+                rate_evaluator=reading_b_evaluators.rate_evaluator,
+                grid_reference=reading_b_reference,
+                seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                ymap_evaluator=reading_b_evaluators.ymap_evaluator)...,
+            runtime_input_provider=provider)
         @test reading_b_status == 0
         reading_b_verdict = A1S3.parse_step3_json(read(joinpath(
             limited_grant2_context.output_root, "records", "grant2-verdict.json")))
         @test reading_b_verdict["checks"]["A1-3"]["status"] == "FAIL"
+        @test reading_b_verdict["checks"]["A1-3"]["details"]["unavailable"] >= 1
+        @test reading_b_verdict["checks"]["A1-4"]["status"] ==
+              "DIAGNOSTIC_UNAVAILABLE"
         @test reading_b_verdict["coverage"]["status"] == "DIAGNOSTIC_PASS"
-        @test reading_b_verdict["coverage"]["details"]["reference_limited"] == 1
+        @test reading_b_verdict["coverage"]["details"]["reference_limited"] > 0
         @test reading_b_verdict["coverage"]["details"]["distinct"] == 177
+        @test reading_b_verdict["coverage"]["details"]["absent"] == 0
         @test reading_b_verdict["joint"]["status"] == "FAIL"
         @test reading_b_verdict["joint"]["details"]["closing_check"] == "A1-3"
+        @test reading_b_evaluators.rate_calls[] == 0
 
         technical_context = synthetic_a1_grant2_context(root, runtime_inputs,
             grant1, "synthetic-a-i27-post-closure-technical-failure")
