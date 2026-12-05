@@ -1,0 +1,3 @@
+Run `bash data/fetch.sh` from the research module directory before the first analysis. It retrieves the effective degrees of freedom table for the Standard Model from the authors’ arXiv submission and verifies its SHA-256 digest. An existing local copy must pass the same check. Subsequent runs can use the verified table offline.
+
+Cite K. Saikawa and S. Shirai, *Primordial gravitational waves, precisely: The role of thermodynamics in the Standard Model*, JCAP 05 (2018) 035. [Paper](https://arxiv.org/abs/1803.01038) · [Version 2 ancillary table](https://arxiv.org/src/1803.01038v2/anc/standardmodel2018.dat)

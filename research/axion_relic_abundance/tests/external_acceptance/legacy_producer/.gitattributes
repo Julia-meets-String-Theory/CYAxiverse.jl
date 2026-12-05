@@ -1,0 +1,2 @@
+# Preserve the legacy CSV bytes bound by SHA256SUMS.txt.
+relic_input/relic_abundance_input_geometries.csv -text whitespace=cr-at-eol

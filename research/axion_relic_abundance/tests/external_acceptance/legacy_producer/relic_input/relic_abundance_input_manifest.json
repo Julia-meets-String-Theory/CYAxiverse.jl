@@ -1,0 +1,89 @@
+{
+ "name": "relic_abundance_input_manifest",
+ "created": "built by producers/vacuum/05_build_relic_input.py",
+ "purpose": "Cosmology input population for the relic-abundance analysis: the frozen thesis G2 adaptive dataset (h11 4-50, 4491 geometries) with the 46 geometries whose theta = 0 production mass matrix has tachyonic directions with |m| >= H0 re-evaluated at a validated axion minimum.",
+ "population_rule": "Only CYAxiverse stored physical modes (m >= H0, H0 = 2.13*0.7e-33 eV = 10^-32.8265 eV) enter; sub-H0 modes are out of scope by decision (2026-09-30). The unit of exclusion is the geometry.",
+ "spectrum_source_base": "..",
+ "frozen_dataset": {
+  "root": "WORK (spectra/, geometry/, materialized/)",
+  "code": "CYAxiverse.jl vmm a5eacd8",
+  "spectra_settings": "batch_physical_spectrum.jl --prec 500 --quartics (mixed quartics), threshold log10(H0)"
+ },
+ "vacuum_correction": {
+  "workspace": "WORK/vacuum_repair",
+  "method": "repository leading-branch minimum (generate.leading_critical_branches, negative_mode_range 0:0; counted by batch_vacua_pipeline.jl --method auto as square_reduced_potential_determinant_count), validated on the full potential with CYAxiverse.inflation_points at ~500 and ~1000 digits; spectrum by the production engine and writer on the potential re-expanded about theta_min"
+ },
+ "spectra_view": "spectra/ (relative symlinks; one cyax.h5 per usable geometry; read spectrum/physical/*)",
+ "summary": {
+  "tachyonic_geometries_attempted": 0,
+  "minima_found_and_validated": 0,
+  "unresolved_excluded": 0,
+  "original_physical_modes": 7,
+  "unaffected_geometries": 2,
+  "unaffected_modes": 7,
+  "repaired_geometries": 0,
+  "repaired_modes_theta0_stored": 0,
+  "repaired_modes_at_theta_min": 0,
+  "excluded_geometries": 0,
+  "excluded_old_modes": 0,
+  "final_usable_geometries": 2,
+  "final_usable_modes": 7,
+  "geometries_with_subH0_tachyonic_direction_only_kept_unchanged": 0
+ },
+ "per_h11": {
+  "9": {
+   "geometries_frozen": 1,
+   "ORIGINAL_SPECTRUM": 1,
+   "modes_final": 6,
+   "modes_theta0_stored": 6
+  },
+  "15": {
+   "geometries_frozen": 1,
+   "ORIGINAL_SPECTRUM": 1,
+   "modes_final": 1,
+   "modes_theta0_stored": 1
+  }
+ },
+ "geometries": [
+  {
+   "geometry_id": "h11_009/np_0000001/cy_0000001",
+   "h11": 9,
+   "position": 1,
+   "frst": 1,
+   "tranche": "NA",
+   "local_index": 1,
+   "normal_form_sha256": "NA",
+   "qcd_edge_flag": false,
+   "qcd_edge_beyond_gate_tolerance": false,
+   "theta0_stored_modes_above_H0": 6,
+   "subH0_tachyonic_leading_directions_at_theta0": 0,
+   "status": "ORIGINAL_SPECTRUM",
+   "spectrum_source": "spectra/h11_009/np_0000001/cy_0000001/cyax.h5",
+   "n_modes_above_H0": 6,
+   "vacuum_source": "theta = 0 (frozen production spectrum; no leading direction with |m| >= H0 is tachyonic)",
+   "validation_status": "FROZEN_PRODUCTION_VALIDATED",
+   "exclusion_reason": null,
+   "spectrum_source_sha256": "f280caf7369818f0d7a20be6e0c58709fe9d595c8037321389dbfe166601384a"
+  },
+  {
+   "geometry_id": "h11_015/np_0000001/cy_0000001",
+   "h11": 15,
+   "position": 1,
+   "frst": 1,
+   "tranche": "NA",
+   "local_index": 1,
+   "normal_form_sha256": "NA",
+   "qcd_edge_flag": false,
+   "qcd_edge_beyond_gate_tolerance": false,
+   "theta0_stored_modes_above_H0": 1,
+   "subH0_tachyonic_leading_directions_at_theta0": 0,
+   "status": "ORIGINAL_SPECTRUM",
+   "spectrum_source": "spectra/h11_015/np_0000001/cy_0000001/cyax.h5",
+   "n_modes_above_H0": 1,
+   "vacuum_source": "theta = 0 (frozen production spectrum; no leading direction with |m| >= H0 is tachyonic)",
+   "validation_status": "FROZEN_PRODUCTION_VALIDATED",
+   "exclusion_reason": null,
+   "spectrum_source_sha256": "dbefd1579e3d437e592da8cabbea767a384128e90b09964bd53c9a123d251b56"
+  }
+ ]
+}
