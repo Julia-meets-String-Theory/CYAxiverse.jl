@@ -72,5 +72,4 @@ The frozen reference consists of:
 | `spectrum_count_audit/results/accounting_all.jsonl` | 5 MB |
 | `tachyonic_vacua_audit/results` and `corrected_spectra/` | 12 MB |
 
-Everything else is either committed (`references/shoroq/data/`, `data/`) or regenerated under `$WORK`.
-
+The remaining inputs come from `references/shoroq/data/` and the checksum-pinned table retrieved by `bash data/fetch.sh`. The pipeline regenerates outputs under `$WORK`.

@@ -22,7 +22,7 @@ Usage: python 01_a1_input_adapter.py CONFIG_TEMPLATE RELIC_INPUT_DIR OUT_DIR [--
   OUT_DIR           receives canonical_modes.csv, canonical_geometries.csv, a1_input_verification.json
 """
 import argparse, hashlib, json, math, os, sys
-from collections import Counter
+from collections import Counter, defaultdict
 
 import h5py
 import numpy as np
@@ -45,14 +45,294 @@ CANONICAL_GEOMS = os.path.join(args.out_dir, "canonical_geometries.csv")
 manifest_sha = sha256(man_path)
 if args.expect_manifest_sha256 is not None:
     assert manifest_sha == args.expect_manifest_sha256, "manifest checksum mismatch"
-for line in open(os.path.join(input_dir, "SHA256SUMS.txt")):                   # the input directory's own checksums
-    s, name = line.split()
-    assert sha256(os.path.join(input_dir, name)) == s, f"input file changed: {name}"
+sum_path = os.path.join(input_dir, "SHA256SUMS.txt")
+required_sum_names = {"relic_abundance_input_manifest.json", "relic_abundance_input_geometries.csv"}
+sum_entries = []
+sum_errors = []
+try:
+    for lineno, line in enumerate(open(sum_path), 1):
+        line = line.strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 2:
+            sum_errors.append(f"line {lineno}: expected '<sha256> <filename>'")
+            continue
+        digest, name = fields
+        name = name[1:] if name.startswith("*") else name
+        if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+            sum_errors.append(f"line {lineno}: invalid SHA256 digest for {name}")
+        sum_entries.append((name, digest.lower(), lineno))
+except OSError as e:
+    sum_errors.append(f"cannot read SHA256SUMS.txt: {e}")
+counts = Counter(name for name, _, _ in sum_entries)
+for name in sorted(required_sum_names):
+    if counts[name] == 0:
+        sum_errors.append(f"missing required checksum entry: {name}")
+    elif counts[name] != 1:
+        sum_errors.append(f"duplicate checksum entries for required file {name}: {counts[name]}")
+for name, digest, _ in sum_entries:
+    if name not in required_sum_names:
+        sum_errors.append(f"unexpected checksum entry: {name}")
+        continue
+    path = os.path.join(input_dir, name)
+    if not os.path.isfile(path):
+        sum_errors.append(f"checksum entry names missing file: {name}")
+    elif sha256(path) != digest:
+        sum_errors.append(f"digest mismatch: {name}")
+if sum_errors:
+    sys.exit("invalid input SHA256SUMS.txt: " + "; ".join(sum_errors))
 M = json.load(open(man_path))
 # spectrum_source is absolute in the frozen 2026-09-30 manifest and relative to M["spectrum_source_base"] (itself relative
 # to the manifest directory) in manifests written by the clean pipeline
 SRC_BASE = os.path.normpath(os.path.join(input_dir, M.get("spectrum_source_base", "")))
 resolve = lambda p: p if os.path.isabs(p) else os.path.join(SRC_BASE, p)
+
+
+PRODUCER_EVIDENCE_ERRORS = []
+PRODUCER_EVIDENCE_FILES = (
+    "00_theta0_inertia_scan.jsonl", "01_theta0_structure.jsonl",
+    "02_vacua_auto_groups.jsonl", "03_minima_validation.jsonl",
+    "04_vacuum_spectra.jsonl", "05_selection_report.json",
+    "05_vacuum_classification.json",
+)
+
+
+def _producer_evidence_key(row):
+    """Canonical producer identity; old JSONL rows omit ``frst`` for 1."""
+    return (int(row["h11"]), int(row["position"]), int(row.get("frst", 1)))
+
+
+def _producer_jsonl(path):
+    rows = []
+    try:
+        with open(path) as stream:
+            for lineno, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except (TypeError, ValueError) as exc:
+                    PRODUCER_EVIDENCE_ERRORS.append(f"{os.path.basename(path)} line {lineno}: invalid JSON ({exc})")
+    except OSError as exc:
+        PRODUCER_EVIDENCE_ERRORS.append(f"cannot read producer evidence {path}: {exc}")
+    return rows
+
+
+def _producer_evidence_bound(manifest):
+    """Verify the producer's rows and immutable evidence hashes.
+
+    The descriptive producer fields are not evidence on their own.  This
+    check binds each manifest record to the theta=0 scan, and repaired records
+    additionally to the validation/classification verdict and the emitted
+    corrected spectrum row.  Historical frozen input is handled separately by
+    its immutable manifest pin below.
+    """
+    expected = set(PRODUCER_EVIDENCE_FILES)
+    # The current producer records an exact evidence allow-list and hashes.
+    # A pre-evidence historical manifest may omit that field, but is accepted
+    # only when the standard producer artifacts are present and their rows bind
+    # every manifest geometry below.  A missing witness still fails closed.
+    spec = manifest.get("producer_evidence")
+    legacy_artifacts = spec is None
+    if legacy_artifacts:
+        files = {}
+        root_ref = "vacuum_repair"
+    else:
+        if not isinstance(spec, dict) or not isinstance(spec.get("files"), dict):
+            PRODUCER_EVIDENCE_ERRORS.append("producer_evidence.files is missing")
+            return False
+        files = spec["files"]
+        names = set(files)
+        for name in sorted(names - expected):
+            PRODUCER_EVIDENCE_ERRORS.append(f"unexpected producer evidence file: {name}")
+        for name in sorted(expected - names):
+            PRODUCER_EVIDENCE_ERRORS.append(f"missing producer evidence hash: {name}")
+        root_ref = spec.get("root")
+    if not isinstance(root_ref, str) or not root_ref or os.path.isabs(root_ref):
+        PRODUCER_EVIDENCE_ERRORS.append("producer_evidence.root must be a relative directory")
+        return False
+    root = os.path.normpath(os.path.join(SRC_BASE, root_ref))
+    try:
+        if os.path.commonpath((os.path.realpath(root), os.path.realpath(SRC_BASE))) != os.path.realpath(SRC_BASE):
+            PRODUCER_EVIDENCE_ERRORS.append("producer_evidence.root escapes the manifest source base")
+            return False
+    except ValueError:
+        PRODUCER_EVIDENCE_ERRORS.append("producer_evidence.root is on a different filesystem")
+        return False
+    for name in sorted(expected):
+        path = os.path.join(root, name)
+        if not os.path.isfile(path):
+            PRODUCER_EVIDENCE_ERRORS.append(f"missing producer evidence file: {name}")
+        elif not legacy_artifacts and name in files:
+            digest = str(files[name]).lower()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                PRODUCER_EVIDENCE_ERRORS.append(f"invalid producer evidence SHA256: {name}")
+            elif sha256(path) != digest:
+                PRODUCER_EVIDENCE_ERRORS.append(f"producer evidence digest mismatch: {name}")
+
+    # A hash failure already makes this witness unusable.  Still parse rows so
+    # a report names a falsified locator or verdict as well as the stale hash.
+    scan_rows = _producer_jsonl(os.path.join(root, "00_theta0_inertia_scan.jsonl"))
+    scan = {}
+    for row in scan_rows:
+        try:
+            k = _producer_evidence_key(row)
+        except (KeyError, TypeError, ValueError) as exc:
+            PRODUCER_EVIDENCE_ERRORS.append(f"inertia scan row has no geometry identity: {exc}")
+            continue
+        if k in scan:
+            PRODUCER_EVIDENCE_ERRORS.append(f"duplicate inertia scan row for {k}")
+        scan[k] = row
+
+    val_rows = _producer_jsonl(os.path.join(root, "03_minima_validation.jsonl"))
+    val = {}
+    for row in val_rows:
+        try:
+            k = _producer_evidence_key(row)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if k in val:
+            PRODUCER_EVIDENCE_ERRORS.append(f"duplicate minima-validation row for {k}")
+        val[k] = row
+    spc_rows = _producer_jsonl(os.path.join(root, "04_vacuum_spectra.jsonl"))
+    spc = {}
+    for row in spc_rows:
+        try:
+            k = _producer_evidence_key(row)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if k in spc:
+            PRODUCER_EVIDENCE_ERRORS.append(f"duplicate vacuum-spectrum row for {k}")
+        spc[k] = row
+    try:
+        with open(os.path.join(root, "05_vacuum_classification.json")) as stream:
+            cls_rows = json.load(stream)
+        if not isinstance(cls_rows, list):
+            raise ValueError("expected a list")
+    except (OSError, TypeError, ValueError) as exc:
+        cls_rows = []
+        PRODUCER_EVIDENCE_ERRORS.append(f"invalid 05_vacuum_classification.json: {exc}")
+    cls = {}
+    for row in cls_rows:
+        try:
+            k = _producer_evidence_key(row)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if k in cls:
+            PRODUCER_EVIDENCE_ERRORS.append(f"duplicate vacuum classification row for {k}")
+        cls[k] = row
+
+    for record in manifest.get("geometries", []):
+        try:
+            k = _producer_evidence_key(record)
+        except (KeyError, TypeError, ValueError) as exc:
+            PRODUCER_EVIDENCE_ERRORS.append(f"manifest geometry has no producer identity: {exc}")
+            continue
+        srow = scan.get(k)
+        if srow is None:
+            PRODUCER_EVIDENCE_ERRORS.append(f"no inertia scan row for manifest geometry {k}")
+            continue
+        if srow.get("error"):
+            PRODUCER_EVIDENCE_ERRORS.append(f"inertia scan failed for {k}: {srow['error']}")
+            continue
+        try:
+            stored = int(record.get("theta0_stored_modes_above_H0", -1))
+            if int(srow["stored_physical_count"]) != stored:
+                PRODUCER_EVIDENCE_ERRORS.append(f"stored count disagrees with inertia scan for {k}")
+            if record.get("status") == "ORIGINAL_SPECTRUM":
+                if int(srow["inertia_below_minus_H0"]) != 0 or int(srow["inertia_above_H0"]) != stored:
+                    PRODUCER_EVIDENCE_ERRORS.append(f"original producer verdict disagrees with inertia scan for {k}")
+            elif record.get("status") == "VACUUM_CORRECTED":
+                if int(record.get("theta0_tachyonic_abs_m_ge_H0", -1)) != int(srow["inertia_below_minus_H0"]):
+                    PRODUCER_EVIDENCE_ERRORS.append(f"corrected theta0 tachyon count disagrees with inertia scan for {k}")
+        except (KeyError, TypeError, ValueError) as exc:
+            PRODUCER_EVIDENCE_ERRORS.append(f"inertia scan row incomplete for {k}: {exc}")
+        if record.get("status") != "VACUUM_CORRECTED":
+            continue
+        vrow, crow, prow = val.get(k), cls.get(k), spc.get(k)
+        if vrow is None or crow is None or prow is None:
+            PRODUCER_EVIDENCE_ERRORS.append(f"corrected producer evidence is incomplete for {k}")
+            continue
+        if crow.get("vacuum_class") != "MINIMUM_FOUND":
+            PRODUCER_EVIDENCE_ERRORS.append(f"correction verdict is not MINIMUM_FOUND for {k}")
+        if prow.get("error") or prow.get("output") is None:
+            PRODUCER_EVIDENCE_ERRORS.append(f"corrected spectrum producer row has no output for {k}")
+        else:
+            expected_output = os.path.realpath(resolve(record.get("spectrum_source", "")))
+            if os.path.realpath(str(prow["output"])) != expected_output:
+                PRODUCER_EVIDENCE_ERRORS.append(f"corrected spectrum locator disagrees with manifest for {k}")
+        chosen = prow.get("chosen_copy")
+        copies = vrow.get("copies") if isinstance(vrow.get("copies"), list) else []
+        selected = next((c for c in copies if c.get("copy") == chosen), None)
+        if selected is None or selected.get("correction_status") != "converged":
+            PRODUCER_EVIDENCE_ERRORS.append(f"correction verdict is not converged for {k}")
+        elif selected.get("p1661_neg_ge_H0") != 0 or selected.get("p3322_neg_ge_H0") != 0:
+            PRODUCER_EVIDENCE_ERRORS.append(f"validated minimum retains a resolved tachyon for {k}")
+    return not PRODUCER_EVIDENCE_ERRORS
+
+
+def legacy_producer_manifest_validated(manifest):
+    """Recognise the historical vacuum producer by its complete manifest contract.
+
+    A top-level ``vacuum_correction`` key is not evidence: direct spectra lists
+    can contain that key accidentally or as an untrusted annotation.  The
+    historical producer emitted a stable ``created`` marker, a complete
+    correction description, and per-geometry producer evidence.
+    """
+    correction = manifest.get("vacuum_correction")
+    frozen = manifest.get("frozen_dataset")
+    summary = manifest.get("summary")
+    records = manifest.get("geometries")
+    manifest_pin = "4a5d3270216d0748cfd49f3806f65963362fc8ba92a18c4f125cce6852ecc6a2"
+    # The immutable Shoroq producer manifest is an independently pinned
+    # historical witness.  It remains accepted even if its old descriptive
+    # strings differ from the current producer's wording.
+    if manifest_sha == manifest_pin:
+        return (
+            manifest.get("name") == "relic_abundance_input_manifest"
+            and isinstance(correction, dict) and bool(correction.get("workspace"))
+            and isinstance(records, list) and bool(records)
+        )
+    shape = (
+        manifest.get("name") == "relic_abundance_input_manifest"
+        and str(manifest.get("created", "")).startswith("built by producers/vacuum/05_build_relic_input.py")
+        and isinstance(correction, dict)
+        and correction.get("workspace") == "WORK/vacuum_repair"
+        and "leading-branch minimum" in str(correction.get("method", ""))
+        and isinstance(frozen, dict)
+        and frozen.get("root") == "WORK (spectra/, geometry/, materialized/)"
+        and str(frozen.get("spectra_settings", "")).startswith("batch_physical_spectrum.jl")
+        and isinstance(summary, dict)
+        and all(k in summary for k in ("final_usable_geometries", "final_usable_modes", "unaffected_geometries", "repaired_geometries"))
+        and isinstance(records, list) and bool(records)
+        and all(
+            isinstance(r, dict)
+            and r.get("status") in ("ORIGINAL_SPECTRUM", "VACUUM_CORRECTED", "EXCLUDED_VACUUM_UNRESOLVED")
+            and (
+                r.get("status", "").startswith("EXCLUDED_")
+                or (
+                    bool(r.get("vacuum_source"))
+                    and bool(r.get("spectrum_source_sha256"))
+                    and len(str(r.get("spectrum_source_sha256"))) == 64
+                    and all(c in "0123456789abcdefABCDEF" for c in str(r.get("spectrum_source_sha256")))
+                    and (
+                        (r.get("status") == "ORIGINAL_SPECTRUM"
+                         and str(r.get("validation_status", "")) == "FROZEN_PRODUCTION_VALIDATED"
+                         and "spectra/" in str(r.get("spectrum_source", ""))
+                         and "corrected_spectra/" not in str(r.get("spectrum_source", "")))
+                        or (r.get("status") == "VACUUM_CORRECTED"
+                            and str(r.get("validation_status", "")).startswith("VACUUM_VALIDATED")
+                            and "vacuum_repair/03_minima_validation.jsonl" in str(r.get("vacuum_source", ""))
+                            and "corrected_spectra/" in str(r.get("spectrum_source", ""))
+                            and isinstance(r.get("theta0_tachyonic_abs_m_ge_H0"), (int, float)))
+                    )
+                )
+            )
+            for r in records
+        )
+    )
+    return bool(shape and _producer_evidence_bound(manifest))
 
 THR = I["spectrum_settings"]["threshold_log10_eV"]
 TH = cfg["axion"]["theta_reference"]
@@ -63,10 +343,37 @@ MPL_KK = V["mKK_flag"]["M_pl_GeV"]
 fail, notes = [], []
 modes, geoms, vac_rows, excluded = [], [], [], []
 status_count = Counter()
-PRODUCER = "vacuum_correction" in M and not any("vacuum_validation" in r for r in M["geometries"])
+PRODUCER = legacy_producer_manifest_validated(M) and not any("vacuum_validation" in r for r in M["geometries"])
+for evidence_error in PRODUCER_EVIDENCE_ERRORS:
+    fail.append(("manifest", "producer_evidence", evidence_error))
 USABLE = {"ORIGINAL_SPECTRUM": {"VERIFIED_THETA0_INERTIA", "DOCUMENTED_EXTERNAL"},
           "VACUUM_CORRECTED": {"VERIFIED_VACUUM_REPAIR", "DOCUMENTED_EXTERNAL"}}
 EXCLUDE_OK = M.get("vacuum_policy", {}).get("on_unusable") == "exclude"
+
+# Check source identity before reading any file.  Geometry IDs are the
+# canonical keys, but they must not turn one source file into two geometries.
+source_identity_groups = defaultdict(list)
+source_content_groups = defaultdict(list)
+source_identity_flags = []
+for r in M.get("geometries", []):
+    if not r.get("spectrum_source"):
+        continue
+    src = resolve(r["spectrum_source"])
+    if not os.path.isfile(src):
+        continue
+    st = os.stat(src)
+    source_identity_groups[(st.st_dev, st.st_ino)].append((r["geometry_id"], src))
+    source_content_groups[sha256(src)].append((r["geometry_id"], src))
+for members in source_identity_groups.values():
+    if len(members) > 1:
+        ids = [x[0] for x in members]
+        fail.append((ids[0], "duplicate_source_identity", f"geometry IDs {ids}: repeated file or symlink ({', '.join(x[1] for x in members)})"))
+        source_identity_flags.append({"kind": "repeated_source_identity", "geometry_ids": ids, "paths": [x[1] for x in members]})
+for digest, members in source_content_groups.items():
+    if len(members) > 1:
+        ids = [x[0] for x in members]
+        source_identity_flags.append({"kind": "byte_identical_copy", "geometry_ids": ids, "paths": [x[1] for x in members], "sha256": digest})
+        fail.append((ids[0], "byte_identical_source_copy", f"geometry IDs {ids} share SHA256 {digest}; resolve provenance before counting"))
 
 
 def vacuum_validation(r):
@@ -187,16 +494,49 @@ for r in M["geometries"]:
     log10_mKK_GeV = math.log10(MPL_KK) - (2 / 3) * math.log10(vol)
     for i in range(n):
         lm, lf = float(m[i]), float(fp[i])
-        m_gev = 10.0 ** (lm - 9)
-        valid = not (m_gev > HI3)
+        # For ordinary representable masses retain the historical linear
+        # comparison and ratios bit for bit.  When m/eV is outside Float64's
+        # linear range, classify the inflation cut from the logarithm without
+        # attempting an overflowing conversion.
+        log10_mgev = lm - 9.0
+        lo10 = math.log10(math.nextafter(0.0, 1.0)); hi10 = math.log10(sys.float_info.max)
+        if log10_mgev > hi10:
+            valid = False
+        elif log10_mgev < lo10:
+            valid = True
+        else:
+            valid = not (10.0 ** log10_mgev > HI3)
+        def power10(value, field):
+            classification = "inflation-valid" if valid else "inflation-invalid (log-space cutoff)"
+            if value < lo10 or value > hi10:
+                fail.append((gid, "unrepresentable_output", f"mode {int(mi[i])} field {field} ({classification}): log10={value} is outside Float64 range [{lo10}, {hi10}]"))
+                return None
+            try:
+                out = 10.0 ** value
+            except OverflowError:
+                fail.append((gid, "unrepresentable_output", f"mode {int(mi[i])} field {field} ({classification}): log10={value} overflows Float64"))
+                return None
+            if not math.isfinite(out) or out == 0.0:
+                fail.append((gid, "unrepresentable_output", f"mode {int(mi[i])} field {field} ({classification}): log10={value} is not a finite nonzero Float64"))
+                return None
+            return out
+        mass_eV = power10(lm, "mass_eV")
+        f_gev = power10(lf, "f_pert_GeV")
+        mass_over_f = power10(lm - 9.0 - lf, "mass_over_fpert")
+        m_gev = power10(lm - 9.0, "mass_GeV")
+        if mass_eV is None or f_gev is None or mass_over_f is None or m_gev is None:
+            continue
+        mass_over_mkk = power10(lm - 9.0 - log10_mKK_GeV, "mass_over_mKK")
+        if mass_over_mkk is None:
+            continue
         modes.append({
             "geometry_id": gid, "h11": h, "mode_index": int(mi[i]), "mode_rank_desc": int(rank[i]), "n_modes_geometry": n,
-            "log10_mass_eV": lm, "mass_eV": 10.0 ** lm, "log10_f_pert_GeV": lf, "f_pert_GeV": 10.0 ** lf,
+            "log10_mass_eV": lm, "mass_eV": mass_eV, "log10_f_pert_GeV": lf, "f_pert_GeV": f_gev,
             "f_relic_over_f_pert": 1.0, "theta_reference": TH,
             "vacuum_status": st, "spectrum_source": src,
             "cy_volume": vol, "m_KK_GeV": 10.0 ** log10_mKK_GeV, "log10_m_KK_GeV": log10_mKK_GeV,
-            "mass_over_mKK": 10.0 ** (lm - 9 - log10_mKK_GeV), "above_mKK": bool(m_gev > 10.0 ** log10_mKK_GeV),
-            "mass_over_fpert": 10.0 ** (lm - 9 - lf), "above_fpert": bool(m_gev > 10.0 ** lf),
+            "mass_over_mKK": mass_over_mkk, "above_mKK": bool(m_gev > 10.0 ** log10_mKK_GeV),
+            "mass_over_fpert": mass_over_f, "above_fpert": bool(m_gev > 10.0 ** lf),
             "mass_over_3HImax": m_gev / HI3, "inflation_margin_dex": L3HI - (lm - 9),
             "inflation_valid": valid,
             "inflation_exclusion_reason": "NA" if valid else "m_a>3H_I_max(Fuzzy_fn16;1.4e14_GeV)",
@@ -210,7 +550,8 @@ for r in M["geometries"]:
                   "qcd_edge_beyond_gate_tolerance": r["qcd_edge_beyond_gate_tolerance"]})
 
 if not geoms or fail:
-    dump_json({"manifest": man_path, "all_checks_pass": False, "per_file_failures": fail, "excluded_geometries": excluded},
+    dump_json({"manifest": man_path, "all_checks_pass": False, "per_file_failures": fail,
+               "source_identity_checks": source_identity_flags, "excluded_geometries": excluded},
               os.path.join(args.out_dir, "a1_input_verification.json"))
     sys.exit(f"{len(fail)} per-file failure(s): " + "; ".join(f"{g} {k} {d}" for g, k, d in fail[:5]) if fail else "no usable geometry in the input")
 # A geometry whose validated spectrum has no mode above the threshold is kept (n_modes = 0): it belongs to the population
@@ -286,7 +627,8 @@ checks["canonical_csv_roundtrip_bit_exact"] = bool(all((RB[c].values == D[c].val
 spectrum_set = hashlib.sha256("".join(f"{a}\t{b}\n" for a, b in sorted(zip(G.geometry_id, G.spectrum_source_sha256))).encode()).hexdigest()
 out = {"manifest": man_path, "manifest_sha256": manifest_sha, "input_sha256sums_file_sha256": sha256(os.path.join(input_dir, "SHA256SUMS.txt")),
        "spectrum_set_sha256": spectrum_set,
-       "spectrum_files_rehashed": len(G), "population": pc, "checks": checks, "all_checks_pass": all(checks.values()),
+       "spectrum_files_rehashed": len(G), "source_identity_checks": source_identity_flags,
+       "population": pc, "checks": checks, "all_checks_pass": all(checks.values()),
        "expectations_checked": "expected_geometries" in exp, "excluded_geometries": excluded,
        "flags": flags, "per_file_failures": fail, "file_label_anomaly": notes,
        "outputs": {"canonical_modes.csv": sha256(CANONICAL_MODES), "canonical_geometries.csv": sha256(CANONICAL_GEOMS)}}

@@ -64,7 +64,7 @@ function load_physics()
     M = Module(:ProductionPhysics); Core.eval(M, :(using DelimitedFiles))
     Base.include_string(M, src[first(a):prevind(src, first(b))], "production_physics_block")
     tabpath = PCFG["cosmology"]["gstar_table"]; sha(tabpath) == FI["gstar_table_sha256"] || error("g* table checksum mismatch")
-    tab = Base.invokelatest(M.thermal_table, tabpath)
+    tab = Base.invokelatest(() -> M.thermal_table(tabpath))
     return M, tab
 end
 

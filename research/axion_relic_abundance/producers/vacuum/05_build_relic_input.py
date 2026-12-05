@@ -236,6 +236,17 @@ report = {
     "failed_polytopes": failed_poly,
 }
 json.dump(report, open(f"{W}/05_selection_report.json", "w"), indent=1)
+# Bind the historical producer claim to the exact evidence files consumed by
+# the classification step.  These hashes make the manifest self-contained:
+# A1 can refuse a copied, stale, or relabelled producer output before it uses
+# the descriptive ``created``/``vacuum_correction`` fields below.
+json.dump(per_geom_vac, open(f"{W}/05_vacuum_classification.json", "w"), indent=1)
+evidence_names = ("00_theta0_inertia_scan.jsonl", "01_theta0_structure.jsonl",
+                  "02_vacua_auto_groups.jsonl", "03_minima_validation.jsonl",
+                  "04_vacuum_spectra.jsonl", "05_selection_report.json",
+                  "05_vacuum_classification.json")
+manifest_evidence = {name: sha(f"{W}/{name}") for name in evidence_names}
+manifest["producer_evidence"] = {"root": "vacuum_repair", "files": manifest_evidence}
 if not_selected:        # only when a policy actually left accepted geometries out (never for the Shoroq reference)
     manifest["geometry_selection"] = {"mode": args.selection, "accepted": len(accepted_all), "selected": len(selected),
                                       "not_selected": [x["geometry_id"] for x in report["not_selected"]], "report": "vacuum_repair/05_selection_report.json"}
@@ -245,7 +256,6 @@ with open(f"{OUT}/relic_abundance_input_geometries.csv", "w", newline="") as f:
             "theta0_stored_modes_above_H0", "spectrum_source", "spectrum_source_sha256", "validation_status",
             "exclusion_reason", "qcd_edge_flag", "qcd_edge_beyond_gate_tolerance", "subH0_tachyonic_leading_directions_at_theta0", "normal_form_sha256"]
     w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore"); w.writeheader(); [w.writerow(r) for r in records]
-json.dump(per_geom_vac, open(f"{W}/05_vacuum_classification.json", "w"), indent=1)
 with open(f"{OUT}/SHA256SUMS.txt", "w") as f:                       # the input directory's own checksums (read by A1)
     for name in ("relic_abundance_input_manifest.json", "relic_abundance_input_geometries.csv"):
         f.write(f"{sha(f'{OUT}/{name}')}  {name}\n")

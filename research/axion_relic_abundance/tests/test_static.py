@@ -1,4 +1,4 @@
-"""Fast static checks of the repository (no pipeline run, no network). Run: python tests/test_static.py
+"""Fast static checks of the repository (offline after setup). Setup: bash data/fetch.sh. Run: python tests/test_static.py
 
   1. sample manifest: 4700 polytopes, 100 per h11 in 4..50, seed = 20260930 + position, distinct normal forms
   2. g* table checksum equals the approved value in the relic configuration
@@ -24,6 +24,9 @@ def check(name, ok, detail=""):
 
 sha = lambda b: hashlib.sha256(b).hexdigest()
 rd = lambda p: open(os.path.join(REPO, p), "rb").read()
+
+if not os.path.isfile(os.path.join(REPO, "data", "standardmodel2018.dat")):
+    sys.exit("Missing thermodynamics table. Run bash data/fetch.sh from the research module directory.")
 
 # 1. sample
 M = json.loads(rd("references/shoroq/data/polytope_manifest_h11_004_050.json"))

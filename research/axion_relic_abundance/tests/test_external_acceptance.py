@@ -20,8 +20,11 @@ behaviour. Engine stages run through the public drivers (engine/run_*.sh) exactl
   invalid_inputs   F12/F13: contract violations refused with a named reason, no traceback, no truncated JSON
   repeat           byte-identical tables on a second run
 Usage: SHOROQ_PATHS=paths.env python tests/test_external_acceptance.py WORK
+       PR219_PRODUCER_FIXTURE=WORK_FROM_LEGACY_PRODUCER PR219_ONLY=1 ...
 """
-import csv, json, math, os, shutil, subprocess, sys
+import copy, csv, hashlib, json, math, os, shutil, subprocess, sys
+
+import h5py
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 X = f"{REPO}/tests/external_acceptance"
@@ -409,11 +412,329 @@ def c_repeat():
     return ("PASS" if same and th else "FAIL"), f"tables identical={same} theta summary identical={th}"
 
 
-for n, fn in [("genuine", c_genuine), ("genuine_verify", c_genuine_verify), ("zero_mixed", c_zero_mixed), ("zero_only", c_zero_only),
+# ---- PR219 focused regressions ------------------------------------------------
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _rewrite_input_checksums(input_dir):
+    with open(f"{input_dir}/SHA256SUMS.txt", "w") as stream:
+        for name in ("relic_abundance_input_manifest.json", "relic_abundance_input_geometries.csv"):
+            stream.write(f"{_sha(f'{input_dir}/{name}')}  {name}\n")
+
+
+def _normalise_direct_input(input_dir, producer=False):
+    """Make a disposable prebuilt witness with stable relative source paths."""
+    path = f"{input_dir}/relic_abundance_input_manifest.json"
+    M = json.load(open(path))
+    for r in M["geometries"]:
+        r["spectrum_source"] = f"spectra/{r['geometry_id']}/cyax.h5"
+        if producer:
+            r.pop("vacuum_validation", None)
+    M["spectrum_source_base"] = ""
+    json.dump(M, open(path, "w"), indent=1)
+    _rewrite_input_checksums(input_dir)
+    return M
+
+
+def _run_a1(name, input_dir):
+    R = f"{T}/{name}.relic_template.json"; A = f"{T}/{name}.a1"
+    c = sh([PY, f"{REPO}/engine/relic/00_compose_run_config.py", "relic", f"{REPO}/configs/methodology_v1.json",
+            f"{FX}/run.json", R], log=f"{T}/{name}.compose.log")
+    if c.returncode:
+        return c, ""
+    r = sh([PY, f"{REPO}/engine/relic/01_build_mode_table.py", R, input_dir, A], log=f"{T}/{name}.a1.log")
+    return r, (r.stdout + r.stderr)
+
+
+def _run_builder(name, spectra_list):
+    out = f"{T}/{name}"
+    r = sh([PY, f"{REPO}/engine/input/build_input_from_spectra.py", spectra_list, out], log=f"{T}/{name}.builder.log")
+    return r, out, (r.stdout + r.stderr)
+
+
+def _builder_duplicate_list(name, first_path, first_gid, second_gid, second_path=None):
+    p = f"{T}/{name}.json"
+    json.dump({"schema": "cyaxiverse_relic_spectra/1", "vacuum_policy": {"on_unusable": "refuse"},
+               "spectra": [{"path": first_path, "geometry_id": first_gid},
+                            {"path": second_path or first_path, "geometry_id": second_gid}]}, open(p, "w"))
+    return p
+
+
+def _producer_witness(name):
+    src = f"{T}/genuine/relic_input"; dst = f"{T}/{name}"
+    shutil.copytree(src, dst, symlinks=True)
+    M = _normalise_direct_input(dst, producer=True)
+    for r in M["geometries"]:
+        r["vacuum_source"] = "theta = 0 (frozen production spectrum; no leading direction with |m| >= H0 is tachyonic)"
+        r["validation_status"] = "FROZEN_PRODUCTION_VALIDATED"
+    M["created"] = "built by producers/vacuum/05_build_relic_input.py"
+    M["frozen_dataset"] = {"root": "WORK (spectra/, geometry/, materialized/)", "code": "fixture",
+                           "spectra_settings": "batch_physical_spectrum.jl --prec 500 --quartics"}
+    M["vacuum_correction"] = {"workspace": "WORK/vacuum_repair", "method": "repository leading-branch minimum"}
+    M["summary"].update(unaffected_geometries=len(M["geometries"]), repaired_geometries=0)
+    # These rows are the producer's actual binding contract: a scan row for
+    # every manifest geometry, with no repaired rows in this small witness.
+    scan = []
+    for r in M["geometries"]:
+        scan.append({"h11": r["h11"], "position": r["position"], "frst": r["frst"],
+                     "stored_physical_count": r["theta0_stored_modes_above_H0"],
+                     "inertia_below_minus_H0": 0, "inertia_above_H0": r["theta0_stored_modes_above_H0"]})
+    evidence = {
+        "00_theta0_inertia_scan.jsonl": scan,
+        "01_theta0_structure.jsonl": [], "02_vacua_auto_groups.jsonl": [],
+        "03_minima_validation.jsonl": [], "04_vacuum_spectra.jsonl": [],
+        "05_selection_report.json": {}, "05_vacuum_classification.json": [],
+    }
+    for filename, rows in evidence.items():
+        path = f"{dst}/{filename}"
+        if filename.endswith(".jsonl"):
+            with open(path, "w") as stream:
+                for row in rows:
+                    stream.write(json.dumps(row, sort_keys=True) + "\n")
+        else:
+            json.dump(rows, open(path, "w"), indent=1, sort_keys=True)
+    M["producer_evidence"] = {"root": ".", "files": {filename: _sha(f"{dst}/{filename}") for filename in evidence}}
+    json.dump(M, open(f"{dst}/relic_abundance_input_manifest.json", "w"), indent=1)
+    _rewrite_input_checksums(dst)
+    return dst
+
+
+def _duplicate_record(M, source, gid, frst=2):
+    r = copy.deepcopy(source); r["geometry_id"] = gid; r["frst"] = frst; r["spectrum_source"] = f"spectra/{gid}/cyax.h5"
+    return r
+
+
+def _producer_corrected_witness(name):
+    """Add one repaired geometry with bound scan, minimum, and spectrum rows."""
+    dst = _producer_witness(name)
+    manifest_path = f"{dst}/relic_abundance_input_manifest.json"
+    M = json.load(open(manifest_path))
+    rec = next(r for r in M["geometries"] if r["h11"] == 15)
+    gid = rec["geometry_id"]
+    view = f"{dst}/spectra/{gid}/cyax.h5"
+    target = f"{dst}/vacuum_repair/corrected_spectra/{gid}/cyax.h5"
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    shutil.copy2(os.path.realpath(view), target)
+    with h5py.File(target, "r+") as f:
+        md = f["spectrum/physical/metadata"]
+        md.create_dataset("evaluation_point", data=b"validated_leading_branch_minimum")
+        f.create_group("vacuum_correction")
+    os.unlink(view); os.symlink(os.path.relpath(target, os.path.dirname(view)), view)
+    rec.update(status="VACUUM_CORRECTED", spectrum_source=f"vacuum_repair/corrected_spectra/{gid}/cyax.h5",
+               spectrum_source_sha256=_sha(target), vacuum_source="vacuum repair: leading-branch minimum copy 1/1; validation vacuum_repair/03_minima_validation.jsonl",
+               validation_status="VACUUM_VALIDATED (synthetic correction verdict)", theta0_tachyonic_abs_m_ge_H0=1)
+    M["summary"].update(unaffected_geometries=1, repaired_geometries=1)
+    scan = []
+    with open(f"{dst}/00_theta0_inertia_scan.jsonl") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["h11"] == 15:
+                row.update(inertia_below_minus_H0=1, inertia_above_H0=1)
+            scan.append(row)
+    with open(f"{dst}/00_theta0_inertia_scan.jsonl", "w") as stream:
+        for row in scan:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
+    valrow = {"h11": 15, "position": 1, "frst": 1, "copies": [{"copy": 1, "correction_status": "converged", "p1661_neg_ge_H0": 0, "p3322_neg_ge_H0": 0}]}
+    sprow = {"h11": 15, "position": 1, "frst": 1, "chosen_copy": 1, "output": os.path.abspath(target)}
+    with open(f"{dst}/03_minima_validation.jsonl", "w") as stream:
+        stream.write(json.dumps(valrow, sort_keys=True) + "\n")
+    with open(f"{dst}/04_vacuum_spectra.jsonl", "w") as stream:
+        stream.write(json.dumps(sprow, sort_keys=True) + "\n")
+    json.dump([{"geometry_id": gid, "h11": 15, "position": 1, "frst": 1, "vacuum_class": "MINIMUM_FOUND"}],
+              open(f"{dst}/05_vacuum_classification.json", "w"), indent=1, sort_keys=True)
+    names = ["00_theta0_inertia_scan.jsonl", "01_theta0_structure.jsonl", "02_vacua_auto_groups.jsonl",
+             "03_minima_validation.jsonl", "04_vacuum_spectra.jsonl", "05_selection_report.json", "05_vacuum_classification.json"]
+    M["producer_evidence"]["files"] = {filename: _sha(f"{dst}/{filename}") for filename in names}
+    json.dump(M, open(manifest_path, "w"), indent=1); _rewrite_input_checksums(dst)
+    return dst
+
+
+def c_pr219():
+    """Small, runnable coverage for all five PR219 defects and provenance boundaries."""
+    checks = {}
+    # Public input-builder contract: the shipped genuine example remains
+    # exactly two geometries and seven modes, while repeated paths, symlinks,
+    # hard links, and byte-identical copies stop before a manifest is written
+    # and report both canonical geometry IDs.
+    br, bout, blog = _run_builder("pr219_builder_normal", f"{FX}/list_genuine.json")
+    if br.returncode == 0:
+        bm = json.load(open(f"{bout}/relic_abundance_input_manifest.json"))
+        checks["builder_counts_2_geometries_7_modes"] = bm["summary"]["final_usable_geometries"] == 2 and bm["summary"]["final_usable_modes"] == 7
+    else:
+        checks["builder_counts_2_geometries_7_modes"] = False
+    seed = f"{T}/pr219_builder_seed.h5"; shutil.copy2(f"{REPO}/tests/external_acceptance/data/h11_009/np_0000001/cy_0000001/cyax.h5", seed)
+    ids = ("h11_009/np_0000001/cy_0000001", "h11_015/np_0000001/cy_0000001")
+    duplicate_sources = {"same_path": seed}
+    symlink = f"{T}/pr219_builder_symlink.h5"; os.symlink(seed, symlink); duplicate_sources["symlink"] = symlink
+    hardlink = f"{T}/pr219_builder_hardlink.h5"
+    try:
+        os.link(seed, hardlink); duplicate_sources["hardlink"] = hardlink
+    except OSError:
+        # The source and WORK can be on different filesystems on macOS.  Keep
+        # the public hard-link case runnable by placing both paths in WORK.
+        hardlink = f"{T}/pr219_builder_hardlink_seed.h5"; shutil.copy2(seed, hardlink); os.link(hardlink, f"{T}/pr219_builder_hardlink.h5")
+        duplicate_sources["hardlink"] = f"{T}/pr219_builder_hardlink.h5"
+    copied = f"{T}/pr219_builder_copied.h5"; shutil.copy2(seed, copied); duplicate_sources["byte_copy"] = copied
+    for kind, source in duplicate_sources.items():
+        p = _builder_duplicate_list("pr219_builder_" + kind, seed, ids[0], ids[1], None if kind == "same_path" else source)
+        r, _, log = _run_builder("pr219_builder_" + kind, p)
+        checks["builder_" + kind + "_refused_with_both_ids"] = r.returncode != 0 and all(gid in log for gid in ids)
+
+    legacy_fixture = os.environ.get("PR219_PRODUCER_FIXTURE") or os.path.join(X, "legacy_producer")
+    if not os.path.isdir(legacy_fixture):
+        legacy_fixture = None
+    legacy_detail = "legacy producer fixture unavailable"
+    if legacy_fixture:
+        # This is a read-only witness produced from shipped spectra and the
+        # actual producer scan.  Do not whitelist its identity: A1 must read
+        # the manifest's source hashes and evidence rows.
+        r, log = _run_a1("pr219_legacy_producer", f"{legacy_fixture}/relic_input")
+        out = f"{T}/pr219_legacy_producer.a1/a1_input_verification.json"
+        ok = False
+        if r.returncode == 0 and os.path.isfile(out):
+            a1 = json.load(open(out)); pop = a1["population"]
+            ok = a1["all_checks_pass"] and pop["geometries_read"] == 2 and pop["modes_read"] == 7 and pop["manifest_geometries"] == 2
+        checks["genuine_legacy_producer_fixture"] = ok
+        # The bundled fixture is deliberately pre-evidence.  Test a missing
+        # witness through an input-only view, without copying its
+        # repository-relative symlinks or mutating the fixture.
+        missing_root = f"{T}/pr219_legacy_missing_witness"; missing_input = f"{missing_root}/relic_input"
+        os.makedirs(missing_input)
+        os.symlink(os.path.relpath(f"{legacy_fixture}/spectra", missing_root), f"{missing_root}/spectra")
+        os.symlink(os.path.relpath(f"{legacy_fixture}/relic_input/spectra", missing_input), f"{missing_input}/spectra")
+        for filename in ("relic_abundance_input_manifest.json", "relic_abundance_input_geometries.csv"):
+            shutil.copy2(f"{legacy_fixture}/relic_input/{filename}", f"{missing_input}/{filename}")
+        _rewrite_input_checksums(missing_input)
+        r, log = _run_a1("pr219_legacy_missing_witness", missing_input)
+        checks["legacy_missing_witness_refused"] = r.returncode != 0 and "producer_evidence" in log
+        legacy_detail = "legacy producer fixture and pre-evidence compatibility passed"
+
+    # Normal producer-shaped witness: a descriptive correction key is accepted
+    # only when the scan/evidence rows and their manifest hashes bind it.
+    producer = _producer_witness("pr219_producer")
+    r, log = _run_a1("pr219_producer", producer)
+    checks["producer_witness"] = r.returncode == 0
+    corrected = _producer_corrected_witness("pr219_producer_corrected")
+    r, log = _run_a1("pr219_producer_corrected", corrected)
+    checks["producer_corrected_witness"] = r.returncode == 0
+
+    # A repaired row with a falsified classification verdict is rejected even
+    # when all locator and file hashes still match.
+    badverdict = f"{T}/pr219_bad_verdict"; shutil.copytree(corrected, badverdict, symlinks=True)
+    M = json.load(open(f"{badverdict}/relic_abundance_input_manifest.json")); json.dump([{"geometry_id": M["geometries"][1]["geometry_id"], "h11": 15, "position": 1, "frst": 1, "vacuum_class": "SADDLE_ONLY"}], open(f"{badverdict}/05_vacuum_classification.json", "w"), indent=1)
+    M["producer_evidence"]["files"]["05_vacuum_classification.json"] = _sha(f"{badverdict}/05_vacuum_classification.json")
+    json.dump(M, open(f"{badverdict}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(badverdict)
+    r, log = _run_a1("pr219_bad_verdict", badverdict)
+    checks["producer_verdict_refused"] = r.returncode != 0 and "MINIMUM_FOUND" in log
+
+    # A falsified evidence locator is not a warning: the producer witness must
+    # be rejected before a geometry can enter the canonical table.
+    badloc = f"{T}/pr219_bad_locator"; shutil.copytree(producer, badloc, symlinks=True)
+    M = json.load(open(f"{badloc}/relic_abundance_input_manifest.json")); M["producer_evidence"]["root"] = "not-the-workspace"
+    json.dump(M, open(f"{badloc}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(badloc)
+    r, log = _run_a1("pr219_bad_locator", badloc)
+    checks["producer_locator_refused"] = r.returncode != 0 and "producer_evidence" in log
+    badhash = f"{T}/pr219_bad_evidence_hash"; shutil.copytree(producer, badhash, symlinks=True)
+    M = json.load(open(f"{badhash}/relic_abundance_input_manifest.json")); M["producer_evidence"]["files"].pop("00_theta0_inertia_scan.jsonl")
+    json.dump(M, open(f"{badhash}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(badhash)
+    r, log = _run_a1("pr219_bad_evidence_hash", badhash)
+    checks["producer_missing_hash_refused_cleanly"] = r.returncode != 0 and "missing producer evidence hash" in log and "Traceback" not in log
+
+    # Direct input plus an untrusted top-level correction annotation remains
+    # unverified when its per-geometry evidence is absent.
+    direct = f"{T}/pr219_direct_annotation"; shutil.copytree(f"{T}/genuine/relic_input", direct, symlinks=True)
+    M = _normalise_direct_input(direct)
+    for row in M["geometries"]:
+        row.pop("vacuum_validation", None)
+    M["vacuum_correction"] = {"workspace": "WORK/vacuum_repair", "method": "unverified annotation"}
+    json.dump(M, open(f"{direct}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(direct)
+    r, log = _run_a1("pr219_direct_annotation", direct)
+    checks["direct_annotation_refused"] = r.returncode != 0 and "vacuum_validation_not_usable" in log
+
+    # Repeated symlink/inode and byte-identical copied source files are both
+    # refused, with the geometry IDs retained in the diagnostic.
+    base = f"{T}/genuine/relic_input"; baseM = json.load(open(f"{base}/relic_abundance_input_manifest.json"))
+    sy = f"{T}/pr219_symlink"; shutil.copytree(base, sy, symlinks=True); M = _normalise_direct_input(sy)
+    first = M["geometries"][0]; dupgid = f"h11_{first['h11']:03d}/np_{first['position']:07d}/cy_0000002"
+    dup = _duplicate_record(M, first, dupgid); dup["spectrum_source"] = first["spectrum_source"]; M["geometries"].append(dup)
+    source_view = f"{sy}/spectra/{first['geometry_id']}/cyax.h5"; dup_view = f"{sy}/spectra/{dupgid}/cyax.h5"
+    os.makedirs(os.path.dirname(dup_view), exist_ok=True); os.symlink(os.path.relpath(source_view, os.path.dirname(dup_view)), dup_view)
+    json.dump(M, open(f"{sy}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(sy)
+    r, log = _run_a1("pr219_symlink", sy); checks["symlink_refused"] = r.returncode != 0 and "duplicate_source_identity" in log
+
+    cp = f"{T}/pr219_copy"; shutil.copytree(base, cp, symlinks=True); M = _normalise_direct_input(cp)
+    first = M["geometries"][0]; dupgid = f"h11_{first['h11']:03d}/np_{first['position']:07d}/cy_0000002"
+    dup = _duplicate_record(M, first, dupgid); M["geometries"].append(dup)
+    dup_view = f"{cp}/spectra/{dupgid}/cyax.h5"; os.makedirs(os.path.dirname(dup_view), exist_ok=True)
+    shutil.copy2(os.path.realpath(f"{cp}/spectra/{first['geometry_id']}/cyax.h5"), dup_view)
+    json.dump(M, open(f"{cp}/relic_abundance_input_manifest.json", "w"), indent=1); _rewrite_input_checksums(cp)
+    r, log = _run_a1("pr219_copy", cp); checks["copy_refused"] = r.returncode != 0 and "byte_identical_source_copy" in log
+
+    stale = f"{T}/pr219_stale"; shutil.copytree(base, stale, symlinks=True); M = _normalise_direct_input(stale)
+    # A stale prebuilt manifest has a valid spectrum but an old source digest.
+    M["geometries"][0]["spectrum_source_sha256"] = "0" * 64
+    json.dump(M, open(f"{stale}/relic_abundance_input_manifest.json", "w"), indent=1)
+    _rewrite_input_checksums(stale)
+    r, log = _run_a1("pr219_stale", stale); checks["stale_refused"] = r.returncode != 0 and "spectrum_sha256" in log
+
+    # SHA256SUMS is an exact two-file allow-list: omission, duplication and
+    # altered digest all stop A1 before any named file is opened.
+    for kind in ("omitted", "duplicate", "altered"):
+        d = f"{T}/pr219_checksum_{kind}"; shutil.copytree(base, d, symlinks=True); _normalise_direct_input(d)
+        lines = open(f"{d}/SHA256SUMS.txt").read().splitlines()
+        if kind == "omitted":
+            lines = lines[:1]
+        elif kind == "duplicate":
+            lines.append(lines[0])
+        else:
+            h, name = lines[0].split(); lines[0] = ("0" * 64 if h != "0" * 64 else "1" * 64) + "  " + name
+        open(f"{d}/SHA256SUMS.txt", "w").write("\n".join(lines) + "\n")
+        r, log = _run_a1("pr219_checksum_" + kind, d)
+        checks["checksum_" + kind] = r.returncode != 0 and ("checksum" in log.lower() or "digest" in log.lower())
+
+    # Public composer/driver checks for schema and w_R compatibility, including
+    # omitted-vs-explicit zero and the stage-5 cross-version mismatch.
+    def compose_pr219(name, methodology, run):
+        path = f"{T}/pr219_{name}.json"; out = f"{T}/pr219_{name}.out.json"; json.dump(run, open(path, "w"))
+        return sh([PY, f"{REPO}/engine/relic/00_compose_run_config.py", "relic", f"{REPO}/configs/methodology_{methodology}.json", path, out]), out
+    v2_omit = {"schema": "cyaxiverse_relic_run/2", "scenarios": [{"label": "a", "T_reh_GeV": 1e4}]}
+    v2_zero = {"schema": "cyaxiverse_relic_run/2", "scenarios": [{"label": "a", "T_reh_GeV": 1e4, "w_R": 0}]}
+    ro, oo = compose_pr219("v2_omit", "v2", v2_omit); rz, oz = compose_pr219("v2_zero", "v2", v2_zero)
+    checks["wR_omitted_equals_zero"] = ro.returncode == 0 and rz.returncode == 0 and json.load(open(oo))["reheating"]["scenarios"][0]["w_R"] == json.load(open(oz))["reheating"]["scenarios"][0]["w_R"] == 0.0
+    rv1, _ = compose_pr219("v1_cross_version", "v1", v2_zero); checks["schema_cross_version_refused"] = rv1.returncode != 0 and "schema" in (rv1.stdout + rv1.stderr)
+    mismatch = f"{T}/pr219_v2_mismatch.json"; json.dump(v2_zero | {"scenarios": [{"label": "a", "T_reh_GeV": 1e4, "w_R": 1}]}, open(mismatch, "w"))
+    final = f"{T}/genuine/final_analysis"; hidden = final + ".pr219_hidden"; os.rename(final, hidden)
+    try:
+        r = sh(["bash", f"{REPO}/engine/run_theta.sh"], {"WORK": f"{T}/genuine", "RELIC_RUN": mismatch})
+    finally:
+        if os.path.exists(hidden):
+            os.rename(hidden, final)
+    checks["theta_cross_version_refused"] = r.returncode != 0 and ("schema" in (r.stdout + r.stderr).lower() or "w_r" in (r.stdout + r.stderr).lower())
+
+    # Extreme log cases stop with a field/mode diagnostic and preserve the
+    # inflation-invalid/valid classification in the message.
+    for label, marker, cls in (("extreme_mass", "field mass_eV", "inflation-invalid"), ("extreme_fpert", "field f_pert_GeV", "inflation-valid")):
+        codes, W = pipeline("pr219_" + label, f"{FX}/list_{label}.json", theta=False)
+        log = "".join(open(f"{T}/pr219_{label}.{s}.log").read() for s in ("run_prepare_from_spectra.sh", "run_relic.sh") if os.path.exists(f"{T}/pr219_{label}.{s}.log"))
+        checks[label] = codes[0] == 0 and codes[1] != 0 and marker in log and cls in log
+    good = all(checks.values())
+    return ("PASS" if good else "FAIL"), f"{sum(checks.values())}/{len(checks)} PR219 checks passed; failures={[k for k, v in checks.items() if not v]}; {legacy_detail}"
+
+
+_cases = [("genuine", c_genuine), ("genuine_verify", c_genuine_verify), ("zero_mixed", c_zero_mixed), ("zero_only", c_zero_only),
               ("integer", c_integer), ("nomatch", c_nomatch), ("noeligible", c_noeligible), ("populations", c_populations),
               ("all_invalid", c_all_invalid), ("boundary", c_boundary),
               ("canonical_tamper", c_canonical_tamper), ("composer", c_composer), ("engine_only", c_engine_only),
-              ("relocation", c_relocation), ("invalid_inputs", c_invalid_inputs), ("theta_mixed", c_theta_mixed), ("theta_retry", c_theta_retry), ("repeat", c_repeat)]:
+              ("relocation", c_relocation), ("invalid_inputs", c_invalid_inputs), ("theta_mixed", c_theta_mixed), ("theta_retry", c_theta_retry), ("repeat", c_repeat),
+              ("pr219_regressions", c_pr219)]
+if os.environ.get("PR219_ONLY"):
+    _cases = [("genuine", c_genuine), ("pr219_regressions", c_pr219)]
+for n, fn in _cases:
     case(n, fn)
 summary = {"test": "external_acceptance", "cases": results, "n_pass": sum(r["status"] == "PASS" for r in results),
            "n_fail": sum(r["status"] == "FAIL" for r in results), "n_skipped": sum(r["status"] == "SKIPPED" for r in results)}

@@ -291,7 +291,7 @@ No computation, criterion, tolerance or physics block changed.
 - **`tests/`**: `test_producer_selection.py`, `ode_onset_check.py`, `producer_selection/` (a two-polytope manifest) are *new*;
   `test_static.py` scans source files only; `test_external_acceptance.py` gained `theta_mixed` and `theta_retry` and a quoted engine-only
   environment file.
-- **`data/standardmodel2018.dat`**: unchanged; see `data/README.md` for its origin and terms.
+- **`data/standardmodel2018.dat`**: fetched from the upstream ancillary file by `data/fetch.sh`. Its pinned digest matches the historical table. See `data/README.md`.
 
 ## Methodology v2: constant pre-reheating equation of state w_R (2026-11-04)
 

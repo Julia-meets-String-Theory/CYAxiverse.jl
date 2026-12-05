@@ -60,6 +60,11 @@ write("partial", 509, [-12.1, 24.3], [16.2, 12.1])
 write("partial_late", 510, [-30.3, 24.4], [17.2, 12.1])
 write("boundary", 508, [THR, L3H0, up(L3H0), -30.0, dn(L3HEQ), L3HEQ, up(L3HEQ), -22.0, dn(L3HR250), L3HR250, up(L3HR250), 0.5, 23.0, LINF, 24.0],
       [17.0, 17.0, 17.0, 16.0, 17.0, 17.0, 17.0, 17.0, 12.0, 12.0, 12.0, 11.0, 30.0, 10.0, 10.0])
+# PR219: finite logarithms outside Float64's linear range.  The adapter must
+# reject these with a named mode/field and log-space inflation classification,
+# rather than silently dropping the row or overflowing during conversion.
+write("extreme_mass", 530, [309.0], [16.0])
+write("extreme_fpert", 531, [-20.0], [-400.0])
 ok2 = ([-20.3, -10.7], [17.1, 16.2])
 write("bad_missing_fpert", 520, *ok2, edit=lambda f: f["spectrum/physical"].__delitem__("fpert_log10"))
 write("bad_sign_zero", 521, *ok2, sign=[0, 1])
@@ -99,6 +104,8 @@ spectra_list("all_invalid", [cases["all_inflation"]])
 spectra_list("h15only", [BASE])
 spectra_list("h15_partial", [BASE, cases["partial"]])      # primary and sensitivity populations differ
 spectra_list("boundary", [G9, cases["boundary"]])
+spectra_list("extreme_mass", [cases["extreme_mass"]])
+spectra_list("extreme_fpert", [cases["extreme_fpert"]])
 for k in cases:
     if k.startswith("bad_"):
         spectra_list(k, [cases[k]])

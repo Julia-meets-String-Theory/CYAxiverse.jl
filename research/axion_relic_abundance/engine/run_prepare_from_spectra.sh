@@ -11,22 +11,7 @@ require "$LIST"
 [[ -e "$IN" || -e "$V" ]] && die "$IN or $V exists: refusing to overwrite a previous run"
 mkdir -p "$V/data"
 log "stage 0: spectra to verify by the theta = 0 inertia scan"
-"$PYTHON" - "$LIST" "$V/data" "$V/verify_list.tsv" <<'PY'
-import json, os, re, sys
-L = json.load(open(sys.argv[1])); base = os.path.dirname(sys.argv[1]); rows = []
-for e in L["spectra"]:
-    if (e.get("vacuum_validation") or {}).get("state") != "VERIFY":
-        continue
-    p = e["path"] if os.path.isabs(e["path"]) else os.path.normpath(os.path.join(base, e["path"]))
-    gid = e.get("geometry_id") or "/".join(p.split("/")[-4:-1])
-    m = re.fullmatch(r"h11_(\d{3})/np_(\d{7})/cy_(\d{7})", gid)
-    if not m:
-        sys.exit(f"geometry_id {gid!r} must be h11_XXX/np_XXXXXXX/cy_XXXXXXX")
-    link = os.path.join(sys.argv[2], gid, "cyax.h5"); os.makedirs(os.path.dirname(link), exist_ok=True); os.symlink(p, link)
-    rows.append("\t".join(str(int(x)) for x in m.groups()))
-open(sys.argv[3], "w").write("h11\tposition\tfrst\n" + "".join(r + "\n" for r in rows))
-print(len(rows), "geometries to verify")
-PY
+jana "$REPO/engine/input/prepare_inertia_scan.jl" "$LIST" "$V/data" "$V/verify_list.tsv"
 SCAN=()
 if (( $(wc -l < "$V/verify_list.tsv") > 1 )); then
   require_producer_toolchain             # VERIFY entries need CYAxiverse (inertia scan); DOCUMENTED-only input does not

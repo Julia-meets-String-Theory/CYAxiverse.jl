@@ -62,13 +62,7 @@ sample() {   # sample KIND RUNFILE
 }
 sample one "$SH/run.json"
 sample subset "$T/configs/custom.json"
-run "subset: vacuum states as designed (20 inertia-verified, 3 documented, 1 tachyonic and 1 unverified excluded)" "$PYTHON" - "$T/subset/relic_input/relic_abundance_input_manifest.json" <<'PY'
-import json, sys
-s = json.load(open(sys.argv[1]))["summary"]
-print(s)
-sys.exit(0 if s["by_vacuum_validation"] == {"VERIFIED_THETA0_INERTIA": 20, "DOCUMENTED_EXTERNAL": 3, "TACHYONIC_AT_THETA0": 1, "UNVERIFIED": 1}
-         and s["excluded_geometries"] == 2 else 1)
-PY
+run "subset: vacuum states as designed (20 inertia-verified, 3 documented, 1 tachyonic and 1 unverified excluded)" jana "$REPO/tests/regression_checks.jl" subset-states "$T/subset/relic_input/relic_abundance_input_manifest.json"
 
 # 4. refusals of the direct input
 "$PYTHON" "$H" make-list "$FR" "$T/configs/refuse_list.json" subset refuse > /dev/null
@@ -80,12 +74,4 @@ refused "direct input: evidence file checksum mismatch" "$PYTHON" "$REPO/engine/
 find "$FR" -newer "$T/start_marker" \( -type f -o -type l -o -type d \) > "$T/frozen_modified.txt" 2>/dev/null || true
 run "frozen reference directory not modified" test ! -s "$T/frozen_modified.txt"
 
-"$PYTHON" - "$T/test_general.json" "${#NAMES[@]}" "${NAMES[@]}" "${STATUS[@]}" <<'PY'
-import json, sys
-out, n = sys.argv[1], int(sys.argv[2]); names, st = sys.argv[3:3 + n], sys.argv[3 + n:3 + 2 * n]
-res = {"test": "test_general", "checks": [{"check": a, "status": b} for a, b in zip(names, st)], "n_pass": st.count("PASS"), "n_fail": st.count("FAIL")}
-res["verdict"] = "PASS" if res["n_fail"] == 0 else "FAIL"
-json.dump(res, open(out, "w"), indent=1)
-print(f"GENERAL TESTS {res['verdict']}: {res['n_pass']} passed, {res['n_fail']} failed -> {out}")
-sys.exit(0 if res["n_fail"] == 0 else 1)
-PY
+jana "$REPO/tests/regression_checks.jl" summary test_general "$T/test_general.json" "${#NAMES[@]}" "${NAMES[@]}" "${STATUS[@]}"

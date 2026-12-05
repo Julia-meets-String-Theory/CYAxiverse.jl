@@ -1,0 +1,5 @@
+# Historical producer input for the two-geometry example
+
+This fixture tests the historical manifest format without a `producer_evidence` field. The two HDF5 files are the shipped h11=9 and h11=15 spectra, linked through `spectra/`. A small fixture selection ledger lists those two geometries. The inertia records in `vacuum_repair/00_theta0_inertia_scan.jsonl` came from running `producers/vacuum/00_theta0_inertia_scan.jl` with CYAxiverse at `a5eacd8` and Julia 1.12.6. Both scans found zero tachyonic directions at or above the Hubble threshold, so steps 01–04 have empty evidence files.
+
+The selection report, classification, manifest, geometry CSV, and checksums were written by the original `producers/vacuum/05_build_relic_input.py` at `8c61392`, with this directory as its work root, `polytopes.json` as its manifest, and `--expected-tachyonic 0`. The expected reader output is two original geometries and seven modes. The producer's historical description refers to the larger thesis study. Only the two listed geometries were used in this fixture.

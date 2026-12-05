@@ -1,0 +1,20 @@
+{
+ "selection_mode": "all",
+ "polytopes_in_manifest": 2,
+ "polytopes_processed_by_G2": 2,
+ "polytopes_accepted": 2,
+ "polytopes_failed": 0,
+ "polytopes_failed_by_status": {},
+ "geometries_accepted_by_G2": 2,
+ "polytopes_with_more_than_one_accepted_geometry": 0,
+ "geometries_selected": 2,
+ "geometries_not_selected": 0,
+ "not_selected": [],
+ "geometries_excluded_after_selection": [],
+ "geometries_usable": 2,
+ "geometries_usable_by_status": {
+  "ORIGINAL_SPECTRUM": 2,
+  "VACUUM_CORRECTED": 0
+ },
+ "failed_polytopes": []
+}

@@ -8,13 +8,23 @@ function check!(name, ok, detail="")
     push!(checks, Dict("check" => name, "pass" => Bool(ok), "detail" => string(detail)))
     @printf("%-4s %s %s\n", ok ? "PASS" : "FAIL", name, detail)
 end
-function sumsfile_ok(path; base=dirname(path))
-    bad = String[]; n = 0
-    for ln in eachline(path)
+function sumsfile_ok(path; base=dirname(path), required=String[])
+    bad = String[]; n = 0; names = Dict{String,Int}()
+    if !isfile(path)
+        return 0, ["missing checksum file: $(path)"]
+    end
+    for (lineno, ln) in enumerate(eachline(path))
         isempty(strip(ln)) && continue
-        h, f = split(ln, limit=2); f = strip(f); f = startswith(f, "*") ? f[2:end] : f
-        p = isabspath(f) ? f : normpath(joinpath(base, f)); n += 1
-        (isfile(p) && sha(p) == h) || push!(bad, f)
+        fields = split(strip(ln))
+        length(fields) == 2 || (push!(bad, "line $(lineno): expected '<sha256> <filename>'"); continue)
+        h, f = fields; f = startswith(f, "*") ? f[2:end] : f
+        names[f] = get(names, f, 0) + 1; n += 1
+        f in required || (push!(bad, "unexpected checksum entry: $(f)"); continue)
+        p = isabspath(f) ? f : normpath(joinpath(base, f))
+        (length(h) == 64 && isfile(p) && sha(p) == lowercase(h)) || push!(bad, f)
+    end
+    for f in required
+        get(names, f, 0) == 1 || push!(bad, "$(get(names, f, 0) == 0 ? "missing" : "duplicate") required entry: $(f)")
     end
     return n, bad
 end
@@ -23,7 +33,8 @@ end
 check!("canonical mode table sha256 = run_config pin", sha(FI["canonical_mode_table"]) == FI["canonical_mode_table_sha256"])
 check!("relic input manifest sha256 = run_config pin", sha(FI["relic_input_manifest"]) == FI["relic_input_manifest_sha256"])
 check!("relic input SHA256SUMS file sha256 = run_config pin", sha(FI["relic_input_SHA256SUMS"]) == FI["relic_input_SHA256SUMS_sha256"])
-n, bad = sumsfile_ok(FI["relic_input_SHA256SUMS"]); check!("relic input SHA256SUMS ($(n) files)", isempty(bad), join(bad, ";"))
+n, bad = sumsfile_ok(FI["relic_input_SHA256SUMS"]; required=[basename(FI["relic_input_manifest"]), basename(FI["relic_input_geometries_csv"])])
+check!("relic input SHA256SUMS ($(n) files; manifest and geometry CSV each exactly once)", isempty(bad), join(bad, ";"))
 meta = JSON.parsefile(joinpath(PTAB, "run_metadata.json"))
 check!("run_metadata: manifest/config/script/mode-table checksums", meta["manifest_sha256"] == FI["relic_input_manifest_sha256"] &&
        meta["config_sha256"] == sha(FI["production_config"]) && meta["script_sha256"] == sha(FI["production_script"]) &&

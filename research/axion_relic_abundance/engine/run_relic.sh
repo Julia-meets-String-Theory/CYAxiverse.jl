@@ -20,7 +20,7 @@ stage4_cleanup() {
 }
 trap stage4_cleanup EXIT
 # The run file's schema selects the methodology: cyaxiverse_relic_run/1 -> methodology v1 (w_R = 0 fixed), /2 -> v2 (constant w_R per scenario)
-RUN_SCHEMA="$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("schema", ""))' "$RELIC_RUN")"
+RUN_SCHEMA="$(jana -e 'using JSON; print(get(JSON.parsefile(ARGS[1]), "schema", ""))' "$RELIC_RUN")"
 case "$RUN_SCHEMA" in
     cyaxiverse_relic_run/1) MV=1 ;;
     cyaxiverse_relic_run/2) MV=2 ;;
@@ -39,7 +39,7 @@ log "stage 4: A1 canonical mode table"
 log "stage 4: relic abundance"
 jana "$S/compute_relic_abundance.jl" "$R/run_config.json" "$R/a1/canonical_modes.csv" "$R/tables" abundance | tee "$WORK/logs/04_relic.log"
 export SHOROQ_RELIC_CONFIG="$R/run_config.json"
-EXPECTED_MODES="$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["run"].get("expected_modes", ""))' "$R/run_config.json")"
+EXPECTED_MODES="$(jana -e 'using JSON; print(get(JSON.parsefile(ARGS[1])["run"], "expected_modes", ""))' "$R/run_config.json")"
 "$PYTHON" "$S/03_validate_outputs.py" "$R/tables" $EXPECTED_MODES > "$WORK/logs/04_validate.log"
 "$PYTHON" "$S/04_verify_relic_outputs.py" "$R" > "$WORK/logs/04_verify.log"
 log "stage 4 done"

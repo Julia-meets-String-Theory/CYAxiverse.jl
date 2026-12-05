@@ -1,0 +1,3 @@
+geometry_id,h11,position,tranche,local_index,status,n_modes_above_H0,theta0_stored_modes_above_H0,spectrum_source,spectrum_source_sha256,validation_status,exclusion_reason,qcd_edge_flag,qcd_edge_beyond_gate_tolerance,subH0_tachyonic_leading_directions_at_theta0,normal_form_sha256
+h11_009/np_0000001/cy_0000001,9,1,NA,1,ORIGINAL_SPECTRUM,6,6,spectra/h11_009/np_0000001/cy_0000001/cyax.h5,f280caf7369818f0d7a20be6e0c58709fe9d595c8037321389dbfe166601384a,FROZEN_PRODUCTION_VALIDATED,,False,False,0,NA
+h11_015/np_0000001/cy_0000001,15,1,NA,1,ORIGINAL_SPECTRUM,1,1,spectra/h11_015/np_0000001/cy_0000001/cyax.h5,dbefd1579e3d437e592da8cabbea767a384128e90b09964bd53c9a123d251b56,FROZEN_PRODUCTION_VALIDATED,,False,False,0,NA

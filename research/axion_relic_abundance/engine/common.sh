@@ -8,7 +8,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 _WORK_FROM_ENV="${WORK:-}"
 source "$ENVFILE"
 [[ -n "$_WORK_FROM_ENV" ]] && WORK="$_WORK_FROM_ENV"      # an exported WORK overrides paths.env (used by the regression tests)
-# engine toolchain (every stage): Python and Julia 1.8.4
+# engine toolchain (every stage): Python and Julia 1.12 or 1.8.4
 for v in PYTHON JULIA_ANALYSIS WORK; do [[ -n "${!v:-}" ]] || die "$v is not set in $ENVFILE"; done
 [[ -x "$PYTHON" ]] || die "PYTHON=$PYTHON is not executable"
 [[ -x "$JULIA_ANALYSIS" ]] || die "JULIA_ANALYSIS=$JULIA_ANALYSIS is not executable"

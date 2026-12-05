@@ -43,11 +43,11 @@ Everything is in `research/axion_relic_abundance/`. The repository already uses 
 |---|---|---|
 | production code | `engine/input/`, `engine/relic/` (composer, A1 tables, relic driver with frozen physics block, validators, independent implementations C and B), `engine/theta/`, `engine/run_*.sh`, `engine/common.sh` | yes |
 | supporting workflows | `producers/geometry/`, `producers/vacuum/`, `producers/run_*.sh` (they call the upstream vmm scripts and copy none of them) | yes |
-| configuration and data | `configs/*.json`, `configs/paths.env.example`, `data/standardmodel2018.dat` (g\*(T), sha256-pinned) | yes |
+| configuration and data setup | `configs/*.json`, `configs/paths.env.example`, `data/fetch.sh` (upstream g\*(T), sha256-pinned) | yes |
 | public example | `examples/minimal/` (two shipped non-Shoroq geometries, three T_reh, relic and θ in under a minute) | yes |
 | tests and fixtures | `tests/test_static.py`, `tests/test_external_acceptance.py` (16 cases, self-contained), `tests/test_general.sh`, fixtures in `tests/external_acceptance/data/` (two genuine geometries, 0.3 MB) | yes |
 | reference case | `references/shoroq/` (configs, expectations, sample manifest of 1.9 MB, sample reconstruction, regression tests) | yes |
-| environments | `environment/julia_vmm/Manifest.toml` (a5eacd8), `environment/julia_analysis/` (Julia 1.8.4), Python requirements | yes |
+| environments | `environment/julia_vmm/Manifest.toml` (a5eacd8), `environment/julia_analysis/` (Julia 1.8.4 and 1.12), Python requirements | yes |
 | documentation | `README.md`, `METHODOLOGY.md`, `DATA_CONTRACTS.md`, `PROVENANCE.md`, `SCIENTIFIC_SCOPE_AND_CONVENTIONS.md`, this file | yes |
 | frozen reference evidence | the accepted Shoroq dataset and results (about 3.6 GB of HDF5 and tables) | **no**: an external archive with its own SHA256SUMS, required only by `references/shoroq/tests/` |
 | development-only material | audits, acceptance and physics-audit reports, logs, exploratory alternative-normalization and pair-sign spectra, legacy datasets, figures | **no** |
@@ -93,8 +93,7 @@ Everything is in `research/axion_relic_abundance/`. The repository already uses 
 
 1. **Julia version of the analysis stages.**
    - They run with Julia 1.8.4 (`environment/julia_analysis`), the version of the frozen production run, and are byte-identical there.
-   - The repository targets 1.12, and they have not been validated under 1.12.
-   - Moving to 1.12 needs a re-resolved analysis environment and a regression at scientific (not bitwise) tolerance.
+   - Julia 1.12 uses the version-specific analysis manifest. On the two-geometry minimal example, Julia 1.12.6 and 1.8.4 produced identical relic CSV tables, population membership, and exact theta interval tables for both populations.
 2. **Revision pin.**
    - Keep `a5eacd8` as the reproduction pin, or move it to `f12fbb8` after accepting the subset evidence, with new configuration digests.
 3. **Conventions** (`SCIENTIFIC_SCOPE_AND_CONVENTIONS.md` §3):
@@ -106,4 +105,4 @@ Everything is in `research/axion_relic_abundance/`. The repository already uses 
 5. **Optional:**
    - an SDD spec (`specs/<id>-axion-relic-abundance/spec.md`; AGENTS.md classes this as S2 scientific work);
    - a pointer in the upstream documentation;
-   - running `tests/test_static.py` in CI (needs Python with mpmath only).
+   - running `tests/test_static.py` in CI (provision the pinned table with `bash data/fetch.sh` and install mpmath first).

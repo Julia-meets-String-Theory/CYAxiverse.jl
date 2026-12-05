@@ -43,9 +43,10 @@ The **physics of the spectra is CYAxiverse vmm's**, used unchanged:
 
 ## Quick start (about one minute, no Shoroq data)
 
-Engine-only toolchain: Python 3.11 with `environment/python_engine_requirements.txt`, and Julia 1.8.4 with
+Engine-only toolchain: Python 3.11 with `environment/python_engine_requirements.txt`, and Julia 1.12 (1.8.4 for thesis replay) with
 `environment/julia_analysis` (see Requirements). Set `PYTHON`, `JULIA_ANALYSIS` and `WORK` in `configs/paths.env`, then:
 ```bash
+bash data/fetch.sh
 engine/run_prepare_from_spectra.sh examples/minimal/spectra_list.json
 RELIC_RUN=examples/minimal/run.json engine/run_relic.sh
 RELIC_RUN=examples/minimal/run.json engine/run_theta.sh
@@ -115,7 +116,7 @@ examples/minimal/           two shipped non-Shoroq geometries, three T_reh: reli
 examples/wR_general/        v2 run files: w_R scan, mixed (T_reh, w_R) scenarios, w_R = 0 reproducing v1
 tests/                      test_static.py, test_external_acceptance.py (+ fixtures), test_general.sh (+ general_helpers.py),
                             test_wR_general.py (methodology v2 validation), ode_onset_check_wR.py
-environment/                Julia projects (vmm 1.12.7; analysis 1.8.4) and Python requirements
+environment/                Julia projects (vmm 1.12.7; analysis 1.12 or 1.8.4) and Python requirements
 ```
 
 ## Requirements and installation
@@ -123,7 +124,7 @@ environment/                Julia projects (vmm 1.12.7; analysis 1.8.4) and Pyth
 | component | version | needed for |
 |---|---|---|
 | Python | 3.11 with `environment/python_engine_requirements.txt` (numpy, pandas, h5py, mpmath, **scipy**; from PyPI) | every stage (engine) |
-| Julia | **1.8.4** with `environment/julia_analysis/` (CSV, DataFrames, JSON, HDF5; resolved for 1.8.4, does not precompile under 1.12) | relic and theta stages |
+| Julia | 1.12 for current use or 1.8.4 for thesis replay with `environment/julia_analysis/` | relic and theta stages |
 | CYAxiverse.jl | branch `vmm`. Default: the enclosing checkout. Reproduction pin `a5eacd8`; other commits need `ALLOW_OTHER_CYAX_COMMIT=1`, then re-validate | producers; `VERIFY` entries of existing spectra only |
 | Julia | 1.12.7, with `environment/julia_vmm/Manifest.toml` copied to the CYAxiverse root and instantiated | producers; `VERIFY` entries only |
 | Python | full `environment/python_requirements.txt` (CYTools 1.4.12 from https://cy.tools; MOSEK must not be active) | producers only |
@@ -135,13 +136,12 @@ python3.11 -m venv .venv && .venv/bin/pip install -r environment/python_engine_r
 ```bash
 cp configs/paths.env.example configs/paths.env      # set PYTHON, JULIA_ANALYSIS, WORK (JULIA_VMM, CYAX_REPO only for producers/VERIFY)
 ```
-Julia 1.8.4: official binaries at https://julialang.org/downloads/oldreleases/ (macOS, Linux, Windows). Instantiate the
-analysis project once (needs network) and check that it loads; `Pkg.instantiate()` alone can succeed although a package
-fails to precompile:
+Run the following setup with your chosen Julia binary. Julia 1.12 selects `Manifest-v1.12.toml`. Julia 1.8.4 uses the frozen `Manifest.toml`.
 ```bash
+bash data/fetch.sh
 julia --project=environment/julia_analysis -e 'using Pkg; Pkg.instantiate(); using CSV, DataFrames, JSON, HDF5; println("OK ", VERSION)'
 ```
-Then run `tests/test_external_acceptance.py` (below): it needs no other data. `engine/common.sh` checks the toolchain a
+Then run `tests/test_external_acceptance.py` (below): the geometry fixtures are included and the test uses the table acquired above. `engine/common.sh` checks the toolchain a
 stage needs and stops with an explicit `ERROR:` when something is missing. Every stage reads only `$WORK`, refuses to
 overwrite earlier outputs, and stops when a previous gate did not pass. Outputs are not relocatable: a moved or copied
 `$WORK` is detected and refused (rerun the relic stage in the new location).
@@ -186,9 +186,15 @@ modes, and optional theta-analysis overrides. Hard limits on T_reh stop the run;
 
 ## Tests
 
+Provision the thermodynamics table with `bash data/fetch.sh`. Use Julia 1.8.4 for frozen byte comparisons in `test_wR_general.py` and the thesis regression scripts. On the minimal fixture Julia 1.12.6 reproduces the relic tables, population membership, and exact overlap intervals. Seeded bootstrap draws differ between the two Julia runtimes, and some interpolated quantiles differ in the last digits. Use the recorded Julia version when comparing bootstrap summaries. To repeat the cross-version check, run the quick start with each Julia version in a fresh work directory. Then run:
+
 ```bash
-python tests/test_static.py                                        # seconds, no data
-python tests/test_external_acceptance.py WORK                       # no external data (shipped non-Shoroq fixtures), about 10 min
+julia --project=environment/julia_analysis tests/compare_minimal_runs.jl WORK_184 WORK_112
+```
+
+```bash
+python tests/test_static.py                                        # offline after bash data/fetch.sh
+python tests/test_external_acceptance.py WORK                       # uses the installed table and shipped fixtures, about 10 min
 python tests/test_producer_selection.py [WORK]                      # seed precedence and FRST selection: unit part in seconds; with WORK and the producer toolchain, end to end (about 8 min)
 python tests/ode_onset_check.py                                    # exact field evolution vs the m = 3H sudden-onset estimate (METHODOLOGY, accuracy section)
 tests/test_general.sh FROZEN_ROOT WORK                              # general samples from the frozen Shoroq spectra, about 2 min

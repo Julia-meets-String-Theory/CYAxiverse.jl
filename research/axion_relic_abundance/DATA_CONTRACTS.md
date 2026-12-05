@@ -46,6 +46,12 @@ The two must match (a v1 run file with the v2 methodology file, or the reverse, 
 | `…method`, `…reference`, `…evidence[] {path, sha256}` | required for `DOCUMENTED_EXTERNAL`; every evidence file is re-hashed (hex, case-insensitive) when the input is built and again by A1 |
 | `spectra[].provenance` | optional pass-through: `tranche`, `local_index`, `normal_form_sha256`, `qcd_edge_flag`, `qcd_edge_beyond_gate_tolerance` (default `NA`; `local_index` defaults to the position) |
 
+The input builder counts a source file once. Repeated file identities,
+including symlinks and hard links, are refused with both geometry IDs. Byte-
+identical copies under different paths or IDs are also refused and reported
+for provenance resolution; a second geometry ID never creates a second copy
+of the spectrum population.
+
 `VERIFY` needs the potential in the file (`potential/{Q,L}`, `Kinv`, as written by the CYAxiverse materializer and kept
 by `scripts/batch_physical_spectrum.jl`) and applies only to θ = 0 spectra.
 
@@ -104,9 +110,27 @@ geometry with FRST > 1 is excluded as `EXCLUDED_VACUUM_UNRESOLVED` (vacuum repai
 optional `vacuum_policy`, and `geometries[]` with `geometry_id, h11, position, frst, tranche, local_index, status,
 spectrum_source, spectrum_source_sha256, n_modes_above_H0, validation_status, exclusion_reason, qcd_edge_flag,
 qcd_edge_beyond_gate_tolerance` and (direct-spectra input) `vacuum_validation {state, method, reference, evidence[]}`.
-Statuses: `ORIGINAL_SPECTRUM`, `VACUUM_CORRECTED`, `EXCLUDED_*`. Producer manifests carry no `vacuum_validation`: their
-state follows from the status (`METHODOLOGY.md`). Also: `relic_abundance_input_geometries.csv`, `SHA256SUMS.txt` (of the
-two files), `spectra/<geometry_id>/cyax.h5` (symlinks).
+Statuses: `ORIGINAL_SPECTRUM`, `VACUUM_CORRECTED`, `EXCLUDED_*`. Producer
+manifests carry no `vacuum_validation`: their state follows from the status
+only when the historical producer contract and producer evidence are present
+(or the independently pinned frozen manifest is used); a top-level
+`vacuum_correction` key alone is not evidence. A current producer manifest
+records `producer_evidence {root, files}`. `files` is the exact allow-list of
+SHA256-pinned `vacuum_repair/00_theta0_inertia_scan.jsonl` through
+`05_vacuum_classification.json` artifacts. A1 re-hashes those artifacts and
+binds every geometry to its inertia-scan row; a corrected geometry must also
+match the `MINIMUM_FOUND` classification, a converged validation-copy verdict,
+and the emitted corrected-spectrum locator. Also:
+`relic_abundance_input_geometries.csv`, `SHA256SUMS.txt` (exactly one
+checksum entry for each of the manifest and geometry CSV, with no unexpected
+entries), `spectra/<geometry_id>/cyax.h5` (symlinks).
+
+Historical producer manifests created before `producer_evidence` was added
+may omit the evidence map. A1 then reviews the original producer rows in the
+standard `vacuum_repair/00_theta0_inertia_scan.jsonl` through
+`05_vacuum_classification.json` paths and binds their geometry identities,
+counts, and correction verdicts to the manifest. If that witness is absent,
+the producer claim is rejected; the test fixture is not a whitelist.
 
 ## 6. Outputs
 

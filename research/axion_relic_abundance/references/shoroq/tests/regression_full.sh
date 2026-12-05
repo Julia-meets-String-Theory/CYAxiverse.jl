@@ -77,13 +77,4 @@ run "CYAxiverse checkout unchanged (HEAD and status)" \
 (cd "$WORK" && find geometry materialized spectra validation vacuum_repair relic_input relic final_analysis -type f 2>/dev/null | sort \
     | xargs shasum -a 256) > "$C/SHA256SUMS_outputs.txt" || true
 
-"$PYTHON" - "$RES" "${#NAMES[@]}" "${NAMES[@]}" "${STATUS[@]}" <<'PY'
-import json, sys
-out, n = sys.argv[1], int(sys.argv[2]); names, st = sys.argv[3:3 + n], sys.argv[3 + n:3 + 2 * n]
-res = {"test": "regression_full", "checks": [{"check": a, "status": b} for a, b in zip(names, st)],
-       "n_pass": st.count("PASS"), "n_fail": st.count("FAIL"), "n_skipped": st.count("SKIPPED")}
-res["verdict"] = "PASS" if res["n_fail"] == 0 and res["n_skipped"] == 0 else "FAIL"
-json.dump(res, open(out, "w"), indent=1)
-print(f"REGRESSION {res['verdict']}: {res['n_pass']} passed, {res['n_fail']} failed, {res['n_skipped']} skipped -> {out}")
-sys.exit(0 if res["verdict"] == "PASS" else 1)
-PY
+jana "$REPO/tests/regression_checks.jl" summary regression_full "$RES" "${#NAMES[@]}" "${NAMES[@]}" "${STATUS[@]}"

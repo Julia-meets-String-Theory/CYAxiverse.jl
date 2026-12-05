@@ -54,6 +54,9 @@ if a.inertia_scan:
         r = json.loads(line); scan[(r["h11"], r["position"], r.get("frst", 1))] = r
 
 records, seen, refused = [], set(), []
+source_identities = {}
+source_contents = {}
+source_identity_flags = []
 isinstance(L.get("spectra"), list) and L["spectra"] or sys.exit("spectra list: 'spectra' must be a non-empty list")
 for k, e in enumerate(L["spectra"]):
     isinstance(e, dict) and isinstance(e.get("path"), str) or sys.exit(f"spectra[{k}]: entry needs a 'path' string")
@@ -64,6 +67,25 @@ for k, e in enumerate(L["spectra"]):
     gid in seen and sys.exit(f"duplicate geometry_id {gid}")
     seen.add(gid)
     os.path.isfile(path) or sys.exit(f"{path}: no such spectrum file")
+    # A geometry identifier is not a source identity.  In particular, a
+    # symlink (or hard link) must not create a second universe in the census.
+    st = os.stat(path)
+    source_identity = (st.st_dev, st.st_ino)
+    if source_identity in source_identities:
+        other_gid, other_path = source_identities[source_identity]
+        sys.exit(f"duplicate spectrum source identity: geometry IDs {other_gid!r} and {gid!r} "
+                 f"refer to the same file ({other_path} and {path}); repeated files or symlinks "
+                 "must be resolved before building the manifest")
+    source_identities[source_identity] = (gid, path)
+    source_sha = sha(path)
+    if source_sha in source_contents:
+        other_gid, other_path = source_contents[source_sha]
+        source_identity_flags.append({"kind": "byte_identical_copy", "geometry_ids": [other_gid, gid],
+                                      "paths": [other_path, path], "sha256": source_sha})
+        sys.exit(f"byte-identical spectrum copies: geometry IDs {other_gid!r} and {gid!r} "
+                 f"have the same SHA256 {source_sha} ({other_path} and {path}); resolve "
+                 "provenance before counting input spectra")
+    source_contents[source_sha] = (gid, path)
     try:
         f = h5py.File(path, "r")
     except OSError as err:
@@ -128,7 +150,7 @@ for k, e in enumerate(L["spectra"]):
            "subH0_tachyonic_leading_directions_at_theta0": "NA", "vacuum_validation": v}
     usable = state in ("VERIFIED_THETA0_INERTIA", "DOCUMENTED_EXTERNAL")
     if usable:
-        rec.update(status=status, spectrum_source=path, spectrum_source_sha256=sha(path), n_modes_above_H0=n,
+        rec.update(status=status, spectrum_source=path, spectrum_source_sha256=source_sha, n_modes_above_H0=n,
                    vacuum_source=v.get("reference", ""), validation_status=state, exclusion_reason=None)
     else:
         refused.append((gid, state, reason))
@@ -163,6 +185,7 @@ manifest = {
     "source_list": {"path": os.path.abspath(a.spectra_list), "sha256": sha(a.spectra_list)},
     "vacuum_policy": {"on_unusable": POLICY},
     "inertia_scan": {"path": os.path.abspath(a.inertia_scan), "sha256": sha(a.inertia_scan)} if a.inertia_scan else None,
+    "source_identity_checks": {"byte_identical_copies": source_identity_flags},
     "spectra_view": "spectra/ (absolute symlinks; one cyax.h5 per usable geometry; read spectrum/physical/*)",
     "summary": summary,
     "per_h11": {h: dict(by_h[h]) for h in sorted(by_h)},

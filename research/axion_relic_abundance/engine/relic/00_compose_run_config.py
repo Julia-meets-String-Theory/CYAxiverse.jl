@@ -26,9 +26,15 @@ from common import REPO, dump_json  # noqa: E402
 
 EXP, RUN = "@expectation", "@run"
 ap = argparse.ArgumentParser()
-ap.add_argument("kind", choices=("relic", "theta")); ap.add_argument("methodology"); ap.add_argument("run"); ap.add_argument("out")
+ap.add_argument("kind", choices=("relic", "theta", "check-reheating")); ap.add_argument("methodology"); ap.add_argument("run"); ap.add_argument("out", nargs="?")
 ap.add_argument("--expectations", default=None); ap.add_argument("--checks", default=None)
 a = ap.parse_args()
+if a.kind != "check-reheating" and a.out is None:
+    ap.error("output path is required for config composition")
+checking_history = a.kind == "check-reheating"
+if checking_history:
+    a.kind = "relic"  # parse the requested scenarios with the stage-4 methodology in the saved config
+
 def load(path, what):
     try:
         return json.load(open(path))
@@ -50,7 +56,6 @@ else:                                                    # theta methodology v1 
     isinstance(R, dict) and R.get("schema") in RUN_SCHEMA.values() or sys.exit(f"{a.run}: schema must be one of {sorted(RUN_SCHEMA.values())}")
 # every key must be known: a misspelt option would otherwise be ignored silently (w_R is refused in a v1 run file)
 RUN_KEYS = {"schema", "description", "scenarios", "production_run_approved", "theta_analysis"}
-SCEN_KEYS = {"label", "T_reh_GeV", "description"} | ({"w_R"} if METHOD_VERSION == 2 and a.kind == "relic" else set())
 THETA_SECTIONS = {"theta", "dark_matter", "optimisation", "enabled"}
 unknown = sorted(set(R) - RUN_KEYS)
 unknown and sys.exit(f"run file: unknown key(s) {unknown}; allowed: {sorted(RUN_KEYS)}")
@@ -95,44 +100,57 @@ def overlay(tree, pre=()):
 overlay(X)
 checks = {"kind": a.kind, "expectations": os.path.abspath(a.expectations) if a.expectations else None, "warnings": [], "notes": []}
 
+def parse_scenarios(run):
+    version = 2 if run["schema"] == RUN_SCHEMA[2] else 1
+    keys = {"label", "T_reh_GeV", "description"} | ({"w_R"} if version == 2 else set())
+    scenarios = run.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        sys.exit("run file: 'scenarios' must be a non-empty list of {label, T_reh_GeV}")
+    parsed, labels, pairs = [], set(), {}
+    for scenario in scenarios:
+        if not isinstance(scenario, dict):
+            sys.exit("each scenario must be an object")
+        label = scenario.get("label")
+        unknown = sorted(set(scenario) - keys)
+        if unknown:
+            detail = "; w_R is fixed at 0 by methodology v1" if version == 1 and "w_R" in unknown else ""
+            sys.exit(f"scenario {label!r}: unknown key(s) {unknown}{detail}")
+        if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9.+-]{1,32}", label):
+            sys.exit(f"invalid scenario label {label!r}: expected 1–32 ASCII letters, digits, '.', '+' or '-'")
+        if label.lower() in labels:
+            sys.exit("scenario labels must be unique, also ignoring case")
+        labels.add(label.lower())
+        t = scenario.get("T_reh_GeV")
+        if not isnum(t) or t <= 0:
+            sys.exit(f"{label}: T_reh_GeV must be a positive number")
+        w = scenario.get("w_R", 0.0)
+        if not isnum(w):
+            sys.exit(f"scenario {label}: w_R must be a finite number, got {w!r}")
+        if not -1 < w <= 1:
+            sys.exit(f"scenario {label}: w_R = {w} is outside the supported domain -1 < w_R <= 1")
+        pair = (float(t), float(w))
+        if version == 2 and pair in pairs:
+            sys.exit(f"scenarios {pairs[pair]!r} and {label!r} have the same (T_reh_GeV, w_R) = {pair}")
+        pairs[pair] = label
+        parsed.append((scenario, *pair))
+    return parsed
+
+
+scenarios = parse_scenarios(R)
 if a.kind == "relic":
     from reference_mp import Ref  # noqa: E402  (50-digit implementation B)
     import mpmath as mp
     pol = json.load(open(os.path.join(REPO, "configs", f"reheating_policy_v{METHOD_VERSION}.json")))
-    sc = R.get("scenarios")
-    isinstance(sc, list) and sc and all(isinstance(s, dict) for s in sc) or sys.exit("run file: 'scenarios' must be a non-empty list of {label, T_reh_GeV}")
-    for s in sc:
-        bad = sorted(set(s) - SCEN_KEYS)
-        bad and sys.exit(f"scenario {s.get('label')!r}: unknown key(s) {bad}; allowed: {sorted(SCEN_KEYS)} (the cosmology is fixed by the methodology" + ("; w_R is fixed at 0 by methodology v1: use a v2 methodology and run file)" if METHOD_VERSION == 1 else ")"))
-    labels = [s.get("label") for s in sc]
-    for lab in labels:
-        isinstance(lab, str) and re.fullmatch(r"[A-Za-z0-9.+-]{1,32}", lab) or sys.exit(f"scenario label {lab!r}: {pol['label_rule']}")
-    len({lab.lower() for lab in labels}) == len(labels) or sys.exit("scenario labels must be unique, also ignoring case (they are file names; "
-                                                                        "macOS and Windows file systems do not distinguish case)")
     WD = M["reheating"].get("w_R_domain", {}) if METHOD_VERSION == 2 else {}
-    seen_pairs = {}
     B = Ref()
     teq = float(B.T_eq())
     tmin, tmax = float(B.tab.T[0]), float(B.tab.T[-1])
     hi3 = mp.mpf(repr(float(cfg["validity"]["inflation_cut"]["three_H_I_max_GeV"])))
     tsearch = float(cfg["oscillation"]["T_search_max_GeV"])
     out = []
-    for s in sc:
-        t = s.get("T_reh_GeV")
-        isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0 or sys.exit(f"{s['label']}: T_reh_GeV must be a positive number")
-        t = float(t)
-        w = 0.0
+    for s, t, w in scenarios:
         if METHOD_VERSION == 2:
             w_defaulted = "w_R" not in s
-            w = s.get("w_R", M["reheating"]["w_R_default"])
-            isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) or \
-                sys.exit(f"scenario {s['label']}: w_R must be a finite number, got {w!r}")
-            -1 < w <= 1 or sys.exit(f"scenario {s['label']}: w_R = {w} is outside the supported domain -1 < w_R <= 1. "
-                                    f"{WD['lower_reason'] if w <= -1 else WD['upper_reason']}")
-            w = float(w)
-            (t, w) in seen_pairs and sys.exit(f"scenarios {seen_pairs[(t, w)]!r} and {s['label']!r} have the same (T_reh_GeV, w_R) = ({t}, {w}): "
-                                              "identical physics under two labels is ambiguous")
-            seen_pairs[(t, w)] = s["label"]
             if w < -1 / 3:
                 checks["warnings"].append({"scenario": s["label"], "w_R": w, "warning": WD["warn_accelerated_text"]})
             if w < WD["warn_near_de_sitter_below"]:
@@ -161,6 +179,12 @@ if a.kind == "relic":
                     **({"PRE_mass_exponent_2w_over_1pw": 2 * w / (1 + w)} if METHOD_VERSION == 2 else {}),
                     **({} if METHOD_VERSION == 2 else {"Omega_pre_h2_at_f_1e16GeV_theta_pi_over_2": float(B.omega_pre_closed_form(mp.mpf("1e16"), mp.pi / 2, TR))}),
                     "H_R_over_H_I_max": float(HR / (hi3 / 3))})
+    if checking_history:
+        def history(scenarios):
+            return [(s["label"], s["T_reh_GeV"], s.get("w_R", 0.0)) for s in scenarios]
+        if history(out) != history(M["reheating"]["scenarios"]):
+            sys.exit("reheating scenario labels, temperatures or equations of state differ")
+        sys.exit(0)
     setp(cfg, ("reheating", "scenarios"), out)
     appr = R.get("production_run_approved", False)
     isinstance(appr, bool) or sys.exit("production_run_approved must be true or false")
