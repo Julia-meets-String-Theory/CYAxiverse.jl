@@ -68,9 +68,11 @@ with every sampled mode. The JSON validation report records `sampled_mode_witnes
 `sampled_geometry_witnesses`, each binding the actual `h11` to its canonical
 geometry or mode ID. It also includes deterministic complete-geometry
 witnesses at the largest observed h11 and at h11=491 only when those rows are
-present; a zero-mode geometry is retained as an explicit endpoint witness
-when available. These are bounded verification witnesses, not a population
-claim and not a change to the relic-abundance calculation.
+present. Julia selects a nonempty geometry at each endpoint when available and
+selects a zero-mode geometry separately when one exists; the verifier checks
+every returned ID, h11, and mode count against the persisted geometry table.
+These are bounded verification witnesses, not a population claim and not a
+change to the relic-abundance calculation.
 
 ## Choosing the pre-reheating equation of state w_R (methodology v2)
 
@@ -205,6 +207,7 @@ julia --project=environment/julia_analysis tests/compare_minimal_runs.jl WORK_18
 ```
 
 ```bash
+julia --project=environment/julia_analysis tests/test_verifier_sampling.jl  # high-h11 stage-4 regression using bundled spectra
 python tests/test_static.py                                        # offline after bash data/fetch.sh
 python tests/test_external_acceptance.py WORK                       # uses the installed table and shipped fixtures, about 10 min
 python tests/test_producer_selection.py [WORK]                      # seed precedence and FRST selection: unit part in seconds; with WORK and the producer toolchain, end to end (about 8 min)

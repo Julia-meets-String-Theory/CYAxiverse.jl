@@ -8,8 +8,8 @@
       append 50-wide h11 bins (51-100, 101-150, ...), record the actual h11
       beside every sampled mode/geometry identity, and add deterministic
       whole-geometry witnesses at the largest observed h11 and h11=491 when
-      those geometries are present.  A zero-mode geometry is retained as an
-      explicit endpoint witness when an extended input contains one.
+      those geometries are present.  A zero-mode geometry is retained as a
+      separate deterministic witness when an extended input contains one.
 The pre-production benchmark reproduction (part (c) of the original verifier) compared the run with dry-run artefacts
 that are not part of this repository and is omitted; (a) remains unchanged and the historical part of (b) is frozen.
 Usage: SHOROQ_RELIC_CONFIG=RUN_CONFIG python 04_verify_relic_outputs.py RELIC_OUT_DIR   (tables in RELIC_OUT_DIR/tables)
@@ -27,6 +27,15 @@ import independent_relic as C
 
 OUT = os.path.abspath(sys.argv[1]); T = f"{OUT}/tables"; V = f"{OUT}/validation"
 os.makedirs(V, exist_ok=True)
+REPORT = f"{V}/production_verification.json"
+# Invalidate a prior successful report before reading any input.  If this
+# verifier aborts during a rerun, stage 5 must see false (or no report), never
+# a stale all_pass=true verdict from the previous attempt.
+try:
+    os.remove(REPORT)
+except FileNotFoundError:
+    pass
+dump_json({"all_pass": False, "status": "verification_in_progress"}, REPORT)
 cfg = load_config(); check_run_location(cfg, OUT); TH = cfg["axion"]["theta_reference"]; HI3 = cfg["validity"]["inflation_cut"]["three_H_I_max_GeV"]
 SC = cfg["reheating"]["scenarios"]
 tab = C.GTab(); c = C.Cosmo("vmm", tab); H0c, Heqc = c.H(C.T0), c.H(c.T_eq())
@@ -35,6 +44,47 @@ res = {"C_full": {}, "B_sample": {}, "B_geometries": {}}
 mx = lambda x: float(x.max()) if x.notna().any() else 0.0     # largest relative difference; 0.0 when a class has no row in this sample
 M = {s["label"]: read_table(f"{T}/master_modes_{s['label']}.csv", "master_modes_<label>.csv") for s in SC}       # schema-typed (F2)
 G = {s["label"]: read_table(f"{T}/geometry_summary_{s['label']}.csv", "geometry_summary_<label>.csv") for s in SC}
+
+
+def _require_persisted_identity_consistency(modes, geometries):
+    """Reject identity/count corruption before any scientific sampling or sums."""
+    def require_integral(frame, column, lab):
+        try:
+            values = pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{lab}: persisted {column} is not numeric") from exc
+        if not np.isfinite(values).all() or not np.equal(values, np.floor(values)).all():
+            raise ValueError(f"{lab}: persisted {column} is not integral")
+
+    for lab in (s["label"] for s in SC):
+        A, Gl = modes[lab], geometries[lab]
+        for frame, columns in ((A, ("h11", "mode_index")), (Gl, ("h11", "number_of_modes"))):
+            for column in columns:
+                require_integral(frame, column, lab)
+        if Gl.geometry_id.duplicated().any():
+            raise ValueError(f"{lab}: duplicate persisted geometry_id")
+        if A.duplicated(subset=["geometry_id", "mode_index"]).any():
+            raise ValueError(f"{lab}: duplicate persisted mode key")
+        if Gl.geometry_id.isna().any() or (Gl.geometry_id.astype(str).str.len() == 0).any():
+            raise ValueError(f"{lab}: empty persisted geometry_id")
+        if A.geometry_id.isna().any() or (A.geometry_id.astype(str).str.len() == 0).any():
+            raise ValueError(f"{lab}: empty persisted mode geometry_id")
+        if Gl.number_of_modes.astype(int).lt(0).any():
+            raise ValueError(f"{lab}: negative persisted number_of_modes")
+        if not set(A.geometry_id).issubset(set(Gl.geometry_id)):
+            raise ValueError(f"{lab}: mode references a missing geometry_id")
+        Gi = Gl.set_index("geometry_id")
+        expected_h11 = A.geometry_id.map(Gi.h11)
+        if not (A.h11.astype(int).values == expected_h11.astype(int).values).all():
+            raise ValueError(f"{lab}: persisted mode h11 disagrees with its geometry")
+        counts = A.groupby("geometry_id", sort=False).size()
+        expected_counts = Gi.number_of_modes.astype(int)
+        actual_counts = expected_counts.index.to_series().map(counts).fillna(0).astype(int)
+        if not (actual_counts.values == expected_counts.values).all():
+            raise ValueError(f"{lab}: persisted geometry number_of_modes disagrees with master mode rows")
+
+
+_require_persisted_identity_consistency(M, G)
 
 # A mass within 1e-12 dex of a class threshold (3H0, 3H(T_eq), 3H_R, 3H_I,max) is a tie: the side is decided by the last bit of
 # each implementation's threshold value, so independent implementations may legitimately disagree there. Such rows are listed
@@ -132,65 +182,105 @@ def hbin(h):
     raise ValueError("high-h11 bins are supplied by verifier_sampling.jl")
 
 
-def _high_h11_policy(h11_values):
-    """Ask the Julia policy helper for bins/endpoints only when needed."""
-    h11_values = sorted({int(h) for h in h11_values})
+def _valid_h11_bin(label, h11):
+    """Check the helper's returned interval shape without reimplementing bin policy."""
+    fields = str(label).split("-")
+    if len(fields) != 2:
+        return False
+    try:
+        lower, upper = (int(field) for field in fields)
+    except ValueError:
+        return False
+    return upper - lower == 49 and lower <= int(h11) <= upper
+
+
+def _high_h11_policy(geometry_table):
+    """Ask Julia for high-h11 bins and all deterministic geometry witnesses."""
+    h11_values = sorted({int(h) for h in geometry_table.h11.unique()})
     labels = {h: hbin(h) for h in h11_values if h <= H11_LEGACY_MAX}
     high = [h for h in h11_values if h > H11_LEGACY_MAX]
     if not high:
-        return labels, []
+        return labels, [], []
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verifier_sampling.jl")
     julia = os.environ.get("JULIA_ANALYSIS") or os.environ.get("JULIA") or shutil.which("julia")
     if not julia:
         raise RuntimeError("extended h11 verification requires JULIA_ANALYSIS or julia for verifier_sampling.jl")
+    payload = []
+    for geometry_id, h11, number_of_modes in geometry_table[["geometry_id", "h11", "number_of_modes"]].itertuples(index=False, name=None):
+        if any(c in str(geometry_id) for c in ("\t", "\r", "\n")):
+            raise ValueError("geometry_id cannot be encoded for the Julia witness helper")
+        payload.append(f"{geometry_id}\t{h11}\t{number_of_modes}")
     try:
-        p = subprocess.run([julia, "--startup-file=no", helper, ",".join(map(str, h11_values))],
-                           check=True, capture_output=True, text=True)
+        p = subprocess.run([julia, "--startup-file=no", helper, "--geometry-rows"],
+                           input="\n".join(payload) + "\n", check=True, capture_output=True, text=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
         raise RuntimeError(f"verifier_sampling.jl failed: {detail.strip()}") from exc
-    endpoints = []
+    bins = {}
+    endpoints_records = []
+    witnesses = []
     for line in p.stdout.splitlines():
         fields = line.split("\t")
         if fields[:1] == ["BIN"] and len(fields) == 3:
-            labels[int(fields[1])] = fields[2]
-        elif fields[:1] == ["ENDPOINTS"]:
-            endpoints = [int(x) for x in fields[1].split(",") if x]
-    if any(h not in labels for h in high):
-        raise RuntimeError("verifier_sampling.jl did not return every observed high h11 bin")
-    return labels, endpoints
+            if int(fields[1]) in bins:
+                raise RuntimeError("verifier_sampling.jl returned duplicate high h11 bins")
+            bins[int(fields[1])] = fields[2]
+        elif fields[:1] == ["ENDPOINTS"] and len(fields) == 2:
+            endpoints_records.append([int(x) for x in fields[1].split(",") if x])
+        elif fields[:1] == ["WITNESS"] and len(fields) == 5:
+            witnesses.append((fields[1], int(fields[2]), fields[3], int(fields[4])))
+        else:
+            raise RuntimeError(f"verifier_sampling.jl returned malformed output: {line!r}")
+    if set(bins) != set(high) or any(not _valid_h11_bin(bins[h], h) for h in high):
+        raise RuntimeError("verifier_sampling.jl did not return exactly one label for every observed high h11")
+    if len(endpoints_records) != 1:
+        raise RuntimeError("verifier_sampling.jl must return exactly one ENDPOINTS record")
+    endpoints = endpoints_records[0]
+    expected_endpoints = [max(high)] + ([491] if 491 in high and max(high) != 491 else [])
+    if endpoints != expected_endpoints:
+        raise RuntimeError(f"verifier_sampling.jl endpoint response {endpoints} != observed {expected_endpoints}")
+    unknown_roles = {role for role, _, _, _ in witnesses} - {"endpoint", "zero"}
+    if unknown_roles:
+        raise RuntimeError(f"verifier_sampling.jl returned unknown witness roles: {sorted(unknown_roles)}")
+    endpoint_witnesses = [(h, gid, n) for role, h, gid, n in witnesses if role == "endpoint"]
+    zero_witnesses = [(h, gid, n) for role, h, gid, n in witnesses if role == "zero"]
+    endpoint_h11s = {h for h, _, _ in endpoint_witnesses}
+    if len(endpoint_witnesses) != len(endpoints) or endpoint_h11s != set(endpoints):
+        raise RuntimeError("verifier_sampling.jl must return one witness per endpoint h11")
+    if len(zero_witnesses) > 1 or (geometry_table.number_of_modes.astype(int).eq(0).any() != bool(zero_witnesses)):
+        raise RuntimeError("verifier_sampling.jl zero-mode witness response is incomplete")
+    rows = geometry_table.set_index("geometry_id")
+    selected = []
+    for h11 in endpoints:
+        _, geometry_id, number_of_modes = next(item for item in endpoint_witnesses if item[0] == h11)
+        if geometry_id not in rows.index:
+            raise RuntimeError(f"verifier_sampling.jl selected an unknown endpoint geometry_id {geometry_id!r}")
+        row = rows.loc[geometry_id]
+        if int(row.h11) != h11 or int(row.number_of_modes) != number_of_modes:
+            raise RuntimeError(f"verifier_sampling.jl endpoint witness disagrees with persisted geometry {geometry_id!r}")
+        if (geometry_table.h11.astype(int).eq(h11) & geometry_table.number_of_modes.astype(int).gt(0)).any() and number_of_modes <= 0:
+            raise RuntimeError(f"verifier_sampling.jl did not select a nonempty endpoint geometry at h11={h11}")
+        selected.append(geometry_id)
+    if zero_witnesses:
+        zero_h11, zero_id, zero_count = zero_witnesses[0]
+        if zero_id not in rows.index:
+            raise RuntimeError(f"verifier_sampling.jl selected an unknown zero-mode geometry_id {zero_id!r}")
+        row = rows.loc[zero_id]
+        if int(row.h11) != zero_h11 or int(row.number_of_modes) != zero_count or zero_count != 0:
+            raise RuntimeError(f"verifier_sampling.jl zero witness disagrees with persisted geometry {zero_id!r}")
+        selected.append(zero_id)
+    return {**labels, **bins}, endpoints, selected
 
 
 H11_BIN = {}
-HIGH_ENDPOINTS = {}
+HIGH_WITNESSES = {}
 for s in SC:
     # Geometry tables include the zero-mode rows.  Keep the policy input
     # bounded to their distinct h11 values, once per scenario.
     lab = s["label"]
-    labels, endpoints = _high_h11_policy(G[lab].h11.unique())
+    labels, _, witnesses = _high_h11_policy(G[lab])
     H11_BIN.update(labels)
-    HIGH_ENDPOINTS[lab] = endpoints
-
-
-def _deterministic_high_geometry_witnesses(Gl, endpoint_h11s):
-    """Return high-tail whole-geometry witnesses without changing RNG state."""
-    if not endpoint_h11s:
-        return []
-    high = Gl[Gl.h11 > H11_LEGACY_MAX]
-    ids = []
-    # The largest *present geometry h11* is the largest value for which a
-    # complete witness can be evaluated.  Do not infer a missing high h11
-    # from a mode table or from the known KS endpoint.
-    for h in endpoint_h11s:
-        d = high[high.h11 == h].sort_values("geometry_id")
-        if not d.empty:
-            ids.append(d.geometry_id.iloc[0])
-    # Keep one explicit zero-mode endpoint in extended reports.  This is a
-    # geometry witness, not a mode claim, and is conditional on input data.
-    z = Gl[Gl.number_of_modes == 0].sort_values(["h11", "geometry_id"], ascending=[False, True])
-    if not z.empty:
-        ids.append(z.geometry_id.iloc[0])
-    return list(dict.fromkeys(ids))
+    HIGH_WITNESSES[lab] = witnesses
 
 
 def _mode_witness_records(S):
@@ -263,7 +353,7 @@ for s in SC:
     if extended_run:
         # Endpoint IDs are selected after the existing random samples and do
         # not consume RNG state.
-        gids += _deterministic_high_geometry_witnesses(Gl, HIGH_ENDPOINTS[lab])
+        gids += HIGH_WITNESSES[lab]
     gr = []
     geometry_rows = Gl.set_index("geometry_id")
     for gid in dict.fromkeys(gids):
@@ -279,6 +369,8 @@ for s in SC:
                    "rel_pre": rd(g.Omega_pre_reheating_h2_at_theta_ref, float(pre)) if pre > 0 else 0.0,
                    "rel_post": rd(g.Omega_post_reheating_h2_at_theta_ref, float(post)) if post > 0 else 0.0})
     gd = pd.DataFrame(gr)
+    if extended_run and not set(HIGH_WITNESSES[lab]).issubset(set(gd.geometry_id)):
+        raise RuntimeError(f"extended endpoint geometry witness was not evaluated for {lab}")
     res["B_geometries"][lab] = {"geometries": len(gd), "modes": int(gd.modes.sum()), "max_rel_total": float(gd.rel_total.max()),
                                 "max_rel_pre": float(gd.rel_pre.max()), "max_rel_post": float(gd.rel_post.max()), "ids": gd.geometry_id.tolist()}
     if extended_run:
@@ -305,6 +397,6 @@ if methodology_version(cfg) == 2:                  # the physics the verifiers u
     res["methodology_version"] = 2
     res["scenario_w_R"] = {s["label"]: scenario_w_R(cfg, s) for s in SC}
 res["tolerances"] = TOL; res["checks"] = chk; res["all_pass"] = all(chk.values())
-dump_json(res, f"{V}/production_verification.json")
+dump_json(res, REPORT)
 print(json.dumps(res, indent=1))
 sys.exit(0 if res["all_pass"] else 1)
