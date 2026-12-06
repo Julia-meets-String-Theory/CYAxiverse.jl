@@ -625,7 +625,7 @@ function _zstd_decompress(compressed::AbstractVector{UInt8}, scratch_root::Abstr
     executable = _zstd_binary()
     scratch = _root_path(scratch_root)
     isdir(scratch) || throw(A1Error(:SCRATCH_UNAVAILABLE, "scratch root is unavailable"))
-    mktempdir(scratch; cleanup=false) do directory
+    mktempdir(scratch) do directory
         input = joinpath(directory, "asset.zst")
         output = joinpath(directory, "asset.cyaxt")
         write(input, compressed)
