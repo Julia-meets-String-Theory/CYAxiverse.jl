@@ -2219,9 +2219,10 @@ function _load_geometry_and_superrad(context, scratch_root::AbstractString)
             expected_content_sha256=asset.plain_sha256)
         verified[String(role)] = (asset, parsed)
     end
-    set = S3.SuperRadTriangulationSet(verified["wr"][2], verified["wi"][2];
-                                       boundary_binding=:shared_hull)
-    bound = S3.bind_superrad_triangulation_set(set, grid)
+    wr_bound = S3.bind_superrad_triangulation(verified["wr"][2], grid)
+    wi_bound = S3.bind_superrad_triangulation(verified["wi"][2], grid)
+    bound = S3.SuperRadTriangulationSet(wr_bound, wi_bound;
+                                         boundary_binding=:shared_hull)
     S3.verify_superrad_triangulation_set(bound)
     return (fits, grid, triangulations=bound, superrad_source_bytes=source_bytes,
             superrad_source_sha256=_sha256_bytes(source_bytes),

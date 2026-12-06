@@ -2916,3 +2916,30 @@ end
     @test nonfinite_result.check.details["superrad_fit"]["unavailable"] >= 1
     @test rate_calls[] > 0
 end
+
+@testset "CYAX-0252 A1 harness bind flow accepts parsed unbound triangulations" begin
+    grid, bound_set, _ = synthetic_a1_superrad()
+    wr_unbound = A1S3.parse_superrad_triangulation(
+        A1S3.encode_superrad_triangulation(:wr, bound_set.wr.points,
+            bound_set.wr.simplices); expected_role=:wr)
+    wi_unbound = A1S3.parse_superrad_triangulation(
+        A1S3.encode_superrad_triangulation(:wi, bound_set.wi.points,
+            bound_set.wi.simplices); expected_role=:wi)
+
+    old_flow_error = try
+        unbound_set = A1S3.SuperRadTriangulationSet(wr_unbound, wi_unbound;
+            boundary_binding=:shared_hull)
+        A1S3.bind_superrad_triangulation_set(unbound_set, grid)
+        nothing
+    catch err
+        err
+    end
+    @test old_flow_error isa A1S3.Step3Error &&
+          old_flow_error.category == :UNBOUND_TRIANGULATION
+
+    wr_bound = A1S3.bind_superrad_triangulation(wr_unbound, grid)
+    wi_bound = A1S3.bind_superrad_triangulation(wi_unbound, grid)
+    correct_set = A1S3.SuperRadTriangulationSet(wr_bound, wi_bound;
+        boundary_binding=:shared_hull)
+    @test correct_set isa A1S3.SuperRadTriangulationSet
+end
