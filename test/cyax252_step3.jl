@@ -1197,13 +1197,64 @@ end
     @test S3._truncate_binary_rational(q(-15, 4), 3) == q(-7, 2)
     @test S3._truncate_binary_rational(q(7, 8), 3) == q(7, 8)
 
-    field = Nemo.ArbField(3)
-    positive = S3._point_round(field(Nemo.QQ(q(5, 3))))
-    negative = S3._point_round(field(Nemo.QQ(q(-5, 3))))
-    @test Nemo.is_exact(positive) && Nemo.is_zero(positive - field(Nemo.QQ(q(3, 2))))
-    @test Nemo.is_exact(negative) && Nemo.is_zero(negative - field(Nemo.QQ(q(-3, 2))))
+    for bits in (3, 53, 80, 269, 402)
+        field = Nemo.ArbField(bits)
+        values = (field(Nemo.QQ(q(5, 3))), field(Nemo.QQ(q(-5, 3))),
+                  field(Nemo.QQ(q(-15, 4))), field(Nemo.QQ(q(7, 8))),
+                  field(Nemo.QQ((BigInt(2)^200 + 1)//BigInt(1))),
+                  field(Nemo.QQ(-BigInt(1)//(BigInt(2)^240))),
+                  field(Nemo.QQ(q(1, 3))) + field(Nemo.QQ(q(1, 7))))
+        for value in values
+            midpoint = S3._arb_midpoint_rational(value)
+            expected = field(Nemo.QQ(S3._truncate_binary_rational(midpoint, bits)))
+            before = S3.canonical_scalar(value)
+            observed = S3._point_round(value)
+            @test Nemo.is_exact(observed)
+            @test Nemo.is_zero(observed - expected)
+            @test S3._arb_midpoint_rational(observed) ==
+                  S3._truncate_binary_rational(midpoint, bits)
+            @test S3.canonical_scalar(value) == before
+        end
+
+        complex_field = Nemo.AcbField(bits)
+        complex_value = complex_field(first(values), last(values))
+        complex_before = S3.canonical_scalar(complex_value)
+        expected_complex = complex_field(
+            field(Nemo.QQ(S3._truncate_binary_rational(
+                S3._arb_midpoint_rational(real(complex_value)), bits))),
+            field(Nemo.QQ(S3._truncate_binary_rational(
+                S3._arb_midpoint_rational(imag(complex_value)), bits))))
+        observed_complex = S3._point_round(complex_value)
+        @test Nemo.is_exact(observed_complex)
+        @test S3.canonical_scalar(observed_complex) ==
+              S3.canonical_scalar(expected_complex)
+        @test S3.canonical_scalar(complex_value) == complex_before
+    end
     @test S3.KERNEL_ROUNDING_CONTRACT ==
           "Arb ball arithmetic; midpoint after each operation; ARB_RND=ARF_RND_DOWN"
+end
+
+@testset "CYAX-0252 bounded repeated synthetic kernel jobs" begin
+    if get(ENV, "CYAX252_RUN_SYNTHETIC_MEMORY_REGRESSION", "0") != "1"
+        @test_skip get(ENV, "CYAX252_RUN_SYNTHETIC_MEMORY_REGRESSION", "0") == "1"
+    else
+        controls = ((q(2, 125), q(1, 2)), (q(3, 250), q(1, 2)),
+                    (q(9, 1000), q(1, 2)), (q(33, 1000), q(73, 100)),
+                    (q(57, 1000), q(83, 100)))
+        job = last(S3.KERNEL_JOBS)
+        GC.gc(true)
+        baseline_live = Base.gc_live_bytes()
+        for index in 1:8
+            alpha, spin = controls[mod1(index, length(controls))]
+            status = let result = S3.solve_kernel_job(
+                    S3.KernelInput(q(1), alpha, spin), job)
+                result.status
+            end
+            @test status == :ROOT_QUALIFIED
+            GC.gc(true)
+            @test Base.gc_live_bytes() <= baseline_live + 256 * 1024^2
+        end
+    end
 end
 
 @testset "CYAX-0252 step 3 synthetic 20-solve kernel matrix" begin
@@ -1276,6 +1327,7 @@ end
                 result = S3.solve_kernel_job(input, job)
                 push!(results, result)
                 push!(observations, S3.kernel_observation(result))
+                GC.gc(true)
                 total += 1
                 if result.status == :ROOT_QUALIFIED
                     @test result.failure === nothing

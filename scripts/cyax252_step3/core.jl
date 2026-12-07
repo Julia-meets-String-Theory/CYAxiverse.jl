@@ -675,6 +675,10 @@ function build_r_table(node_list::FrozenNodeList, grid::GridSpec;
             result isa KernelObservation ||
                 throw(Step3Error(:INVALID_KERNEL_CALLBACK, "kernel callback must return KernelObservation"))
             push!(observations, result)
+            # Each production job creates many short-lived Arb/FLINT values.
+            # Reclaim them before starting the next frozen job so their
+            # finalizers do not accumulate across the R-table build.
+            GC.gc(true)
         end
         push!(rows, _node_result(node, mass, mu, threshold, observations, field))
     end

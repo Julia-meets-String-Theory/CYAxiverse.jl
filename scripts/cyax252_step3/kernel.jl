@@ -96,21 +96,48 @@ function _midpoint_rational(value::Nemo.ArbFieldElem)
     end
 end
 
-"""Project an Arb result to its midpoint with ARF_RND_DOWN (toward zero)."""
-function _point_round(value::Nemo.ArbFieldElem)
+"""Round an owned Arb temporary in place to its midpoint, toward zero."""
+function _point_round_owned!(value::Nemo.ArbFieldElem)
     bits = Nemo.precision(parent(value))
-    rational = _truncate_binary_rational(_midpoint_rational(value), bits)
-    projected = parent(value)(Nemo.QQ(rational))
-    Nemo.is_exact(projected) ||
+    GC.@preserve value begin
+        @ccall Nemo.libflint.arf_set_round(
+            Nemo._mid_ptr(value)::Ptr{Nemo.arf_struct},
+            Nemo._mid_ptr(value)::Ptr{Nemo.arf_struct}, bits::Int,
+            Nemo.ARB_RND_DOWN::Cint)::Nothing
+        @ccall Nemo.libflint.mag_zero(
+            Nemo._rad_ptr(value)::Ptr{Nemo.mag_struct})::Nothing
+    end
+    Nemo.is_exact(value) ||
         _kernel_fail(:ROUNDING_FAILURE, :midpoint, "toward-zero point is not exact")
-    return projected
+    return value
+end
+
+"""Round both components of an owned Acb temporary in place."""
+function _point_round_owned!(value::Nemo.AcbFieldElem)
+    bits = Nemo.precision(parent(value))
+    GC.@preserve value begin
+        for component in (Nemo._real_ptr(value), Nemo._imag_ptr(value))
+            @ccall Nemo.libflint.arf_set_round(
+                Nemo._mid_ptr(component)::Ptr{Nemo.arf_struct},
+                Nemo._mid_ptr(component)::Ptr{Nemo.arf_struct}, bits::Int,
+                Nemo.ARB_RND_DOWN::Cint)::Nothing
+            @ccall Nemo.libflint.mag_zero(
+                Nemo._rad_ptr(component)::Ptr{Nemo.mag_struct})::Nothing
+        end
+    end
+    Nemo.is_exact(value) ||
+        _kernel_fail(:ROUNDING_FAILURE, :midpoint, "toward-zero point is not exact")
+    return value
+end
+
+_point_round_owned!(value) = value
+
+function _point_round(value::Nemo.ArbFieldElem)
+    return _point_round_owned!(parent(value)(value))
 end
 
 function _point_round(value::Nemo.AcbFieldElem)
-    field = parent(value)
-    real_part = _point_round(real(value))
-    imag_part = _point_round(imag(value))
-    return field(real_part, imag_part)
+    return _point_round_owned!(parent(value)(value))
 end
 
 _point_round(value) = value
@@ -120,11 +147,11 @@ const KERNEL_ROUNDING_CONTRACT =
 const KERNEL_OPERATION_ORDER =
     "cyax252-kernel-arithmetic-v2; coefficient sums left-to-right; integer powers are single Arb operations"
 
-_kadd(left, right) = _point_round(left + right)
-_ksub(left, right) = _point_round(left - right)
-_kmul(left, right) = _point_round(left * right)
-_kdiv(left, right) = _point_round(left / right)
-_kpow(value, exponent) = _point_round(value^exponent)
+_kadd(left, right) = _point_round_owned!(left + right)
+_ksub(left, right) = _point_round_owned!(left - right)
+_kmul(left, right) = _point_round_owned!(left * right)
+_kdiv(left, right) = _point_round_owned!(left / right)
+_kpow(value, exponent) = _point_round_owned!(value^exponent)
 _ksqrt(function_, value) = _point_round(function_(value))
 function _klog(function_, value, operation::Symbol=:log_branch)
     observed = function_(value)
@@ -133,8 +160,8 @@ function _klog(function_, value, operation::Symbol=:log_branch)
                      "logarithm callback returned a nonfinite value")
     return _point_round(observed)
 end
-_kabs(value) = _point_round(abs(value))
-_katan(value) = _point_round(atan(value))
+_kabs(value) = _point_round_owned!(abs(value))
+_katan(value) = _point_round_owned!(atan(value))
 
 function _kernel_runtime_identity()
     identity = try
@@ -165,14 +192,14 @@ function _kernel_arb(field::Nemo.ArbField, value::Integer)
 end
 
 function _kernel_arb(field::Nemo.ArbField, value::Nemo.ArbFieldElem)
-    return _point_round(field(value))
+    return _point_round_owned!(field(value))
 end
 
 function _continued_fraction_coefficients(alpha, spin, rg, omega;
                                           sqrt_fn=sqrt)
     C = parent(omega)
     R = parent(real(omega))
-    U = _point_round(C(alpha))
+    U = _point_round_owned!(C(alpha))
     Omega = _kmul(rg, omega)
     q0_squared = _ksub(_kpow(U, 2), _kpow(Omega, 2))
     q0 = _ksqrt(sqrt_fn, q0_squared)
@@ -180,10 +207,10 @@ function _continued_fraction_coefficients(alpha, spin, rg, omega;
     Nemo.is_positive(real(q0)) ||
         _kernel_fail(:DOMAIN_REJECTED, :coefficient_domain,
                      "principal q0 must have certified positive real part")
-    q = _point_round(-q0)
+    q = _point_round_owned!(-q0)
     _require_kernel_nonzero(q, :coefficient_domain, "q")
 
-    a = _point_round(_kernel_arb(R, spin))
+    a = _point_round_owned!(_kernel_arb(R, spin))
     b_squared = _ksub(R(1), _kpow(a, 2))
     Nemo.is_positive(b_squared) ||
         _kernel_fail(:DOMAIN_REJECTED, :coefficient_domain,
@@ -259,12 +286,14 @@ function _tail_term(alpha, spin, rg, omega, depth::Integer, coeffs)
 end
 
 """Backward recurrence for exact algebra tests and the production kernel."""
-function backward_fraction(A::Function, B::Function, C::Function, tail,
-                           depth::Integer; b0)
+function _backward_fraction(A::Function, B::Function, C::Function, tail,
+                            depth::Integer, b0, round_coefficient::F) where {F}
     depth > 0 || throw(ArgumentError("continued-fraction depth must be positive"))
     f = tail
     for n in depth:-1:1
-        an, bn, cn = _point_round(A(n)), _point_round(B(n)), _point_round(C(n))
+        an = round_coefficient(A(n))
+        bn = round_coefficient(B(n))
+        cn = round_coefficient(C(n))
         denominator = _ksub(bn, _kmul(an, f))
         _recurrence_contains_zero(denominator) &&
             _kernel_fail(:UNDEFINED_DIVISION, :backward_fraction,
@@ -277,6 +306,11 @@ function backward_fraction(A::Function, B::Function, C::Function, tail,
     return _kdiv(b0, f)
 end
 
+function backward_fraction(A::Function, B::Function, C::Function, tail,
+                           depth::Integer; b0)
+    return _backward_fraction(A, B, C, tail, depth, b0, _point_round)
+end
+
 """Independent forward matrix recurrence for exact algebra tests and QA."""
 function forward_fraction(A::Function, B::Function, C::Function, tail,
                           depth::Integer; b0)
@@ -286,9 +320,9 @@ function forward_fraction(A::Function, B::Function, C::Function, tail,
     p11, p12, p21, p22 = one_value, zero_value, zero_value, one_value
     for n in 1:depth
         an, bn, cn = A(n), B(n), C(n)
-        n11 = _point_round(-_kmul(p12, an))
+        n11 = _point_round_owned!(-_kmul(p12, an))
         n12 = _kadd(_kmul(p11, cn), _kmul(p12, bn))
-        n21 = _point_round(-_kmul(p22, an))
+        n21 = _point_round_owned!(-_kmul(p22, an))
         n22 = _kadd(_kmul(p21, cn), _kmul(p22, bn))
         scale = max(_kabs(n11), _kabs(n12), _kabs(n21), _kabs(n22))
         (isfinite(scale) && scale > 0) ||
@@ -309,8 +343,9 @@ function evaluate_fraction(alpha, spin, rg, omega, depth::Integer;
                            sqrt_fn=sqrt, log_fn=log)
     coeffs = _continued_fraction_coefficients(alpha, spin, rg, omega; sqrt_fn)
     tail = _tail_term(alpha, spin, rg, omega, depth, coeffs)
-    q = _point_round(backward_fraction(coeffs.A, coeffs.B, coeffs.C,
-                                       tail, depth; b0=coeffs.b0))
+    q = _point_round_owned!(_backward_fraction(
+        coeffs.A, coeffs.B, coeffs.C, tail, depth, coeffs.b0,
+        _point_round_owned!))
     _require_kernel_finite(q, :backward_fraction, "Q")
     Nemo.is_positive(real(q)) ||
         _kernel_fail(:DOMAIN_REJECTED, :log_branch,
@@ -377,7 +412,7 @@ function _finite_difference(alpha, spin, rg, mu, seed_u, seed_v, omega, depth, d
 end
 
 function _correction(F, derivative)
-    delta = _point_round(-_kdiv(F, derivative))
+    delta = _point_round_owned!(-_kdiv(F, derivative))
     _require_kernel_finite(delta, :newton_correction, "delta")
     return delta
 end
@@ -406,7 +441,7 @@ end
 
 function _fraction_in_field(z::Nemo.AcbFieldElem, value::Rational)
     R = parent(real(z))
-    return _point_round(_kernel_arb(R, value))
+    return _point_round_owned!(_kernel_arb(R, value))
 end
 
 function _finite_difference_residual(residual_at::Function, omega, d)
@@ -510,9 +545,9 @@ function _solve_kernel(input::KernelInput, job::KernelJob;
         _kernel_fail(:PRECISION_MISMATCH, :runtime_guard, "Arb field precision differs from job identity")
 
     rg_exact = WP.c13_g_ev_inverse_per_msun() * input.mass_msun
-    rg = _point_round(_kernel_arb(R, rg_exact))
-    alpha = _point_round(_kernel_arb(R, input.alpha))
-    spin = _point_round(_kernel_arb(R, input.spin))
+    rg = _point_round_owned!(_kernel_arb(R, rg_exact))
+    alpha = _point_round_owned!(_kernel_arb(R, input.alpha))
+    spin = _point_round_owned!(_kernel_arb(R, input.spin))
     mu = _kdiv(alpha, rg)
     all(Nemo.isfinite, (rg, alpha, spin, mu)) ||
         _kernel_fail(:NONFINITE, :input_conversion, "physical input conversion is nonfinite")
