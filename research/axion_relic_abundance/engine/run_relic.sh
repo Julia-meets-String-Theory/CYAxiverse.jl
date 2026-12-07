@@ -39,6 +39,10 @@ log "stage 4: A1 canonical mode table"
 log "stage 4: relic abundance"
 jana "$S/compute_relic_abundance.jl" "$R/run_config.json" "$R/a1/canonical_modes.csv" "$R/tables" abundance | tee "$WORK/logs/04_relic.log"
 export SHOROQ_RELIC_CONFIG="$R/run_config.json"
+# The verifier invokes its dependency-free Julia sampling-policy helper only
+# for extended h11 inputs.  Keep the configured analysis Julia available to
+# that direct Python entry point; historical runs do not invoke it.
+export JULIA_ANALYSIS
 EXPECTED_MODES="$(jana -e 'using JSON; print(get(JSON.parsefile(ARGS[1])["run"], "expected_modes", ""))' "$R/run_config.json")"
 "$PYTHON" "$S/03_validate_outputs.py" "$R/tables" $EXPECTED_MODES > "$WORK/logs/04_validate.log"
 "$PYTHON" "$S/04_verify_relic_outputs.py" "$R" > "$WORK/logs/04_verify.log"

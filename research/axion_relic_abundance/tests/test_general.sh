@@ -74,4 +74,6 @@ refused "direct input: evidence file checksum mismatch" "$PYTHON" "$REPO/engine/
 find "$FR" -newer "$T/start_marker" \( -type f -o -type l -o -type d \) > "$T/frozen_modified.txt" 2>/dev/null || true
 run "frozen reference directory not modified" test ! -s "$T/frozen_modified.txt"
 
+run "high-h11 public verifier regression" jana "$REPO/tests/test_verifier_sampling.jl"
+
 jana "$REPO/tests/regression_checks.jl" summary test_general "$T/test_general.json" "${#NAMES[@]}" "${NAMES[@]}" "${STATUS[@]}"

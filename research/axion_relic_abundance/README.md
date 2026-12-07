@@ -60,6 +60,20 @@ a physical abundance. Physical statements need the common-angle analysis (stage 
 a geometry with Ω = 0 has an evaluated empty sum. A geometry in class `PARTIAL_VALIDITY` carries only the sum over its valid modes (sensitivity population): that partial sum is not
 an abundance and, at negative w_R, can differ by many orders of magnitude between scenarios because the surviving modes are the PRE ones.
 
+**High-h11 verification samples.** The 50-digit verifier keeps its historical
+`4-10`, `11-20`, `21-30`, `31-40`, and `41-50` strata and appends bounded
+50-wide strata (`51-100`, `101-150`, and so on) when the input contains higher
+values. Extended validation CSVs include the actual `h11` and its bin label
+with every sampled mode. The JSON validation report records `sampled_mode_witnesses` and
+`sampled_geometry_witnesses`, each binding the actual `h11` to its canonical
+geometry or mode ID. It also includes deterministic complete-geometry
+witnesses at the largest observed h11 and at h11=491 only when those rows are
+present. Julia selects a nonempty geometry at each endpoint when available and
+selects a zero-mode geometry separately when one exists; the verifier checks
+every returned ID, h11, and mode count against the persisted geometry table.
+These are bounded verification witnesses, not a population claim and not a
+change to the relic-abundance calculation.
+
 ## Choosing the pre-reheating equation of state w_R (methodology v2)
 
 Methodology v1 fixes w_R = 0 (modulus-dominated epoch before reheating). With a **v2 run file** (`"schema": "cyaxiverse_relic_run/2"`) every scenario may state
@@ -193,6 +207,7 @@ julia --project=environment/julia_analysis tests/compare_minimal_runs.jl WORK_18
 ```
 
 ```bash
+julia --project=environment/julia_analysis tests/test_verifier_sampling.jl  # high-h11 stage-4 regression using bundled spectra
 python tests/test_static.py                                        # offline after bash data/fetch.sh
 python tests/test_external_acceptance.py WORK                       # uses the installed table and shipped fixtures, about 10 min
 python tests/test_producer_selection.py [WORK]                      # seed precedence and FRST selection: unit part in seconds; with WORK and the producer toolchain, end to end (about 8 min)

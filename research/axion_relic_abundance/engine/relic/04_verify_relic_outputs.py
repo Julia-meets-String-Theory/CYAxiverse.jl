@@ -4,11 +4,33 @@
       1+z_osc and Omega h^2 for EVERY production row (16,313 modes x 3 scenarios) and every per-geometry sum.
   (b) B, the 50-digit analytic evaluation, re-derives a stratified sample (scenario x state x h11 bin x vacuum status,
       plus extremes and boundary-nearest modes) and complete per-geometry sums for a stratified set of geometries.
+      The historical h11 <= 50 sampling route is unchanged.  Extended runs
+      append 50-wide h11 bins (51-100, 101-150, ...), record the actual h11
+      beside every sampled mode/geometry identity, and add deterministic
+      whole-geometry witnesses at the largest observed h11 and h11=491 when
+      those geometries are present.  A zero-mode geometry is retained as a
+      separate deterministic witness when an extended input contains one.
 The pre-production benchmark reproduction (part (c) of the original verifier) compared the run with dry-run artefacts
-that are not part of this repository and is omitted; (a) and (b) are unchanged.
+that are not part of this repository and is omitted; (a) remains unchanged and the historical part of (b) is frozen.
 Usage: SHOROQ_RELIC_CONFIG=RUN_CONFIG python 04_verify_relic_outputs.py RELIC_OUT_DIR   (tables in RELIC_OUT_DIR/tables)
 """
-import json, math, os, sys
+import json, math, os, shutil, subprocess, sys
+
+# Invalidate a prior successful report with standard-library code before any
+# analysis dependency is imported. A failed direct rerun must not leave stage 5
+# a stale all_pass=true verdict.
+OUT = os.path.abspath(sys.argv[1]); T = f"{OUT}/tables"; V = f"{OUT}/validation"
+os.makedirs(V, exist_ok=True)
+REPORT = f"{V}/production_verification.json"
+try:
+    os.remove(REPORT)
+except FileNotFoundError:
+    pass
+_report_tmp = f"{REPORT}.writing"
+with open(_report_tmp, "w") as _f:
+    json.dump({"all_pass": False, "status": "verification_in_progress"}, _f)
+    _f.write("\n")
+os.replace(_report_tmp, REPORT)
 
 import mpmath as mp
 import numpy as np
@@ -19,8 +41,6 @@ from common import check_run_location, dump_json, load_config, methodology_versi
 import reference_mp as Bm
 import independent_relic as C
 
-OUT = os.path.abspath(sys.argv[1]); T = f"{OUT}/tables"; V = f"{OUT}/validation"
-os.makedirs(V, exist_ok=True)
 cfg = load_config(); check_run_location(cfg, OUT); TH = cfg["axion"]["theta_reference"]; HI3 = cfg["validity"]["inflation_cut"]["three_H_I_max_GeV"]
 SC = cfg["reheating"]["scenarios"]
 tab = C.GTab(); c = C.Cosmo("vmm", tab); H0c, Heqc = c.H(C.T0), c.H(c.T_eq())
@@ -29,6 +49,47 @@ res = {"C_full": {}, "B_sample": {}, "B_geometries": {}}
 mx = lambda x: float(x.max()) if x.notna().any() else 0.0     # largest relative difference; 0.0 when a class has no row in this sample
 M = {s["label"]: read_table(f"{T}/master_modes_{s['label']}.csv", "master_modes_<label>.csv") for s in SC}       # schema-typed (F2)
 G = {s["label"]: read_table(f"{T}/geometry_summary_{s['label']}.csv", "geometry_summary_<label>.csv") for s in SC}
+
+
+def _require_persisted_identity_consistency(modes, geometries):
+    """Reject identity/count corruption before any scientific sampling or sums."""
+    def require_integral(frame, column, lab):
+        try:
+            values = pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{lab}: persisted {column} is not numeric") from exc
+        if not np.isfinite(values).all() or not np.equal(values, np.floor(values)).all():
+            raise ValueError(f"{lab}: persisted {column} is not integral")
+
+    for lab in (s["label"] for s in SC):
+        A, Gl = modes[lab], geometries[lab]
+        for frame, columns in ((A, ("h11", "mode_index")), (Gl, ("h11", "number_of_modes"))):
+            for column in columns:
+                require_integral(frame, column, lab)
+        if Gl.geometry_id.duplicated().any():
+            raise ValueError(f"{lab}: duplicate persisted geometry_id")
+        if A.duplicated(subset=["geometry_id", "mode_index"]).any():
+            raise ValueError(f"{lab}: duplicate persisted mode key")
+        if Gl.geometry_id.isna().any() or (Gl.geometry_id.astype(str).str.len() == 0).any():
+            raise ValueError(f"{lab}: empty persisted geometry_id")
+        if A.geometry_id.isna().any() or (A.geometry_id.astype(str).str.len() == 0).any():
+            raise ValueError(f"{lab}: empty persisted mode geometry_id")
+        if Gl.number_of_modes.astype(int).lt(0).any():
+            raise ValueError(f"{lab}: negative persisted number_of_modes")
+        if not set(A.geometry_id).issubset(set(Gl.geometry_id)):
+            raise ValueError(f"{lab}: mode references a missing geometry_id")
+        Gi = Gl.set_index("geometry_id")
+        expected_h11 = A.geometry_id.map(Gi.h11)
+        if not (A.h11.astype(int).values == expected_h11.astype(int).values).all():
+            raise ValueError(f"{lab}: persisted mode h11 disagrees with its geometry")
+        counts = A.groupby("geometry_id", sort=False).size()
+        expected_counts = Gi.number_of_modes.astype(int)
+        actual_counts = expected_counts.index.to_series().map(counts).fillna(0).astype(int)
+        if not (actual_counts.values == expected_counts.values).all():
+            raise ValueError(f"{lab}: persisted geometry number_of_modes disagrees with master mode rows")
+
+
+_require_persisted_identity_consistency(M, G)
 
 # A mass within 1e-12 dex of a class threshold (3H0, 3H(T_eq), 3H_R, 3H_I,max) is a tie: the side is decided by the last bit of
 # each implementation's threshold value, so independent implementations may legitimately disagree there. Such rows are listed
@@ -102,9 +163,132 @@ def b_eval(row, TR, wR=0):
     b = R.evaluate(row.log10_mass_eV, row.log10_f_pert_GeV, TH, TR, HI3, wR)
     return b
 rng = np.random.default_rng(20261001)
-hbin = lambda h: "4-10" if h <= 10 else "11-20" if h <= 20 else "21-30" if h <= 30 else "31-40" if h <= 40 else "41-50"
+H11_LEGACY_MAX = 50
+
+
+def hbin(h):
+    """Return the historical h11 bin.
+
+    The first five labels and their ordering are deliberately unchanged:
+    they are part of the frozen verifier replay.  High-h11 labels are
+    supplied by the Julia policy helper below.
+    """
+    h = int(h)
+    if h <= 10:
+        return "4-10"
+    if h <= 20:
+        return "11-20"
+    if h <= 30:
+        return "21-30"
+    if h <= 40:
+        return "31-40"
+    if h <= H11_LEGACY_MAX:
+        return "41-50"
+    raise ValueError("high-h11 bins are supplied by verifier_sampling.jl")
+
+
+def _parse_policy_transport(response, geometry_table):
+    """Extract validated helper fields; Julia owns their scientific meaning."""
+    try:
+        text = response.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("verifier_sampling.jl returned non-UTF-8 bytes") from exc
+    bins = {}
+    selected = []
+    endpoint_records = 0
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields[:1] == ["BIN"] and len(fields) == 3:
+            h11 = int(fields[1])
+            if h11 in bins:
+                raise RuntimeError("verifier_sampling.jl returned duplicate high h11 bins")
+            bins[h11] = fields[2]
+        elif fields[:1] == ["ENDPOINTS"] and len(fields) == 2:
+            endpoint_records += 1
+            continue
+        elif fields[:1] == ["WITNESS"] and len(fields) == 5:
+            selected.append(fields[3])
+        else:
+            raise RuntimeError(f"verifier_sampling.jl returned malformed output: {line!r}")
+    if endpoint_records != 1:
+        raise RuntimeError("verifier_sampling.jl must return exactly one ENDPOINTS record")
+    if not bins or not selected:
+        raise RuntimeError("verifier_sampling.jl returned an incomplete policy response")
+    if not set(selected).issubset(set(geometry_table.geometry_id)):
+        raise RuntimeError("verifier_sampling.jl returned an unknown geometry_id")
+    return bins, selected
+
+
+def _high_h11_policy(geometry_table):
+    """Transport Julia's canonical high-h11 policy and deterministic witnesses."""
+    h11_values = sorted({int(h) for h in geometry_table.h11.unique()})
+    labels = {h: hbin(h) for h in h11_values if h <= H11_LEGACY_MAX}
+    high = [h for h in h11_values if h > H11_LEGACY_MAX]
+    if not high:
+        return labels, []
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verifier_sampling.jl")
+    julia = os.environ.get("JULIA_ANALYSIS") or os.environ.get("JULIA") or shutil.which("julia")
+    if not julia:
+        raise RuntimeError("extended h11 verification requires JULIA_ANALYSIS or julia for verifier_sampling.jl")
+    payload = []
+    for geometry_id, h11, number_of_modes in geometry_table[["geometry_id", "h11", "number_of_modes"]].itertuples(index=False, name=None):
+        if any(c in str(geometry_id) for c in ("\t", "\r", "\n")):
+            raise ValueError("geometry_id cannot be encoded for the Julia witness helper")
+        payload.append(f"{geometry_id}\t{h11}\t{number_of_modes}")
+    try:
+        geometry_bytes = ("\n".join(payload) + "\n").encode("utf-8")
+        p = subprocess.run([julia, "--startup-file=no", helper, "--geometry-rows"],
+                           input=geometry_bytes, check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        detail = detail.decode("utf-8", errors="replace") if isinstance(detail, bytes) else str(detail)
+        raise RuntimeError(f"verifier_sampling.jl failed: {detail.strip()}") from exc
+    response = p.stdout
+    bins, selected = _parse_policy_transport(response, geometry_table)
+    check_input = geometry_bytes + b"\n--RESPONSE--\n" + response
+    try:
+        checked = subprocess.run([julia, "--startup-file=no", helper, "--validate-response"],
+                                 input=check_input, check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", b"") or str(exc)
+        detail = detail.decode("utf-8", errors="replace") if isinstance(detail, bytes) else str(detail)
+        raise RuntimeError(f"verifier_sampling.jl response validation failed: {detail.strip()}") from exc
+    if checked.stdout != b"VALID\n":
+        raise RuntimeError("verifier_sampling.jl response validator returned an invalid checker response")
+    return {**labels, **bins}, selected
+
+
+H11_BIN = {}
+HIGH_WITNESSES = {}
 for s in SC:
-    lab, TR = s["label"], s["T_reh_GeV"]; wR = scenario_w_R(cfg, s); A = M[lab].assign(hb=M[lab].h11.map(hbin))
+    # Geometry tables include the zero-mode rows.  Keep the policy input
+    # bounded to their distinct h11 values, once per scenario.
+    lab = s["label"]
+    labels, witnesses = _high_h11_policy(G[lab])
+    H11_BIN.update(labels)
+    HIGH_WITNESSES[lab] = witnesses
+
+
+def _mode_witness_records(S):
+    """Serialize sampled mode identities with their observed h11 metadata."""
+    return [{"h11": int(r.h11), "h11_bin": r.hb, "geometry_id": r.geometry_id,
+             "mode_index": int(r.mode_index), "state": r.abundance_state}
+            for _, r in S.iterrows()]
+
+
+def _geometry_witness_records(Gl, geometry_ids):
+    """Serialize sampled complete-geometry identities and observed h11 metadata."""
+    rows = Gl.set_index("geometry_id")
+    return [{"h11": int(rows.loc[gid, "h11"]), "h11_bin": rows.loc[gid, "hb"],
+             "geometry_id": gid, "number_of_modes": int(rows.loc[gid, "number_of_modes"])}
+            for gid in geometry_ids]
+
+
+for s in SC:
+    lab, TR = s["label"], s["T_reh_GeV"]; wR = scenario_w_R(cfg, s); A = M[lab].assign(hb=M[lab].h11.map(H11_BIN))
+    extended_run = bool((A.h11 > H11_LEGACY_MAX).any() or (G[lab].h11 > H11_LEGACY_MAX).any())
+    # Preserve the grandfathered groupby/RNG/extrema route.  The only input
+    # change is the Julia-supplied high-h11 label map.
     idx = []
     for _, d in A.groupby(["abundance_state", "hb", "vacuum_status"]):
         idx += list(rng.choice(d.index.values, size=min(2, len(d)), replace=False))
@@ -119,16 +303,22 @@ for s in SC:
     for _, r in S.iterrows():
         b = b_eval(r, TR, wR)
         aom = r.Omega_h2_at_theta_ref if r.category != "LATE" else r.Omega_h2_late_census_only_at_theta_ref
-        rows.append({"scenario": lab, "geometry_id": r.geometry_id, "mode_index": int(r.mode_index), "state": r.abundance_state,
+        rows.append({"scenario": lab, "geometry_id": r.geometry_id, "h11": int(r.h11), "h11_bin": r.hb,
+                     "mode_index": int(r.mode_index), "state": r.abundance_state,
                      "cat_agree": b["category"] == r.category, "valid_agree": b["inflation_valid"] == bool(r.inflation_valid),
                      "rel_Omega": rd(aom, float(b["Omega_h2"])) if b["Omega_h2"] is not None else (0.0 if math.isnan(aom) else np.inf),
                      "rel_Tosc": rd(r.T_osc_GeV, float(b["T_osc_GeV"])) if b["T_osc_GeV"] is not None else (0.0 if math.isnan(r.T_osc_GeV) else np.inf),
                      "rel_1pz": rd(r.z_osc + 1, float(b["one_plus_z_osc"])) if b["one_plus_z_osc"] is not None else (0.0 if math.isnan(r.z_osc) else np.inf)})
-    Sd = pd.DataFrame(rows, columns=["scenario", "geometry_id", "mode_index", "state", "cat_agree", "valid_agree", "rel_Omega", "rel_Tosc", "rel_1pz"])
+    sample_cols = ["scenario", "geometry_id", "mode_index", "state", "cat_agree", "valid_agree", "rel_Omega", "rel_Tosc", "rel_1pz"]
+    if extended_run:
+        sample_cols.insert(2, "h11")
+        sample_cols.insert(3, "h11_bin")
+    Sd = pd.DataFrame(rows, columns=sample_cols)
     Sd = Sd.astype({"cat_agree": bool, "valid_agree": bool, "rel_Omega": float, "rel_Tosc": float, "rel_1pz": float}); Sd.to_csv(f"{V}/B_stratified_sample_{lab}.csv", index=False, float_format="%.6g")
     HRc_b = C.fuzzy_HR(tab, TR)
+    sampled_log_mass = [float(r.log10_mass_eV) for _, r in S.iterrows()]
     bt = [[g, int(i)] for g, i, a_, lm in zip(Sd.geometry_id, Sd.mode_index, Sd.cat_agree & Sd.valid_agree,
-                                              [A.loc[(A.geometry_id == g) & (A.mode_index == i), "log10_mass_eV"].iloc[0] for g, i in zip(Sd.geometry_id, Sd.mode_index)])
+                                              sampled_log_mass)
           if not a_ and is_tie(lm, HRc_b)]
     DIS[("B", lab)] = (int((~(Sd.cat_agree.astype(bool) & Sd.valid_agree.astype(bool))).sum()), len(bt))
     if bt:
@@ -141,27 +331,37 @@ for s in SC:
                             "max_rel_Tosc": mx(Sd.rel_Tosc), "max_rel_1pz": mx(Sd.rel_1pz),
                             "NA_pattern_ok": bool(np.isfinite(Sd.rel_Omega).all())}
     # complete geometries: two per h11 bin, one vacuum-corrected, one with inflation-excluded modes
-    Gl = G[lab].assign(hb=G[lab].h11.map(hbin))
+    Gl = G[lab].assign(hb=G[lab].h11.map(H11_BIN))
     gids = []
     for _, d in Gl.groupby("hb"):
         gids += list(rng.choice(d.geometry_id.values, size=min(2, len(d)), replace=False))
     gids += [d.geometry_id.iloc[0] for d in (Gl[Gl.vacuum_status == "VACUUM_CORRECTED"], Gl[Gl.number_inflation_excluded > 0]) if not d.empty]
+    if extended_run:
+        # Endpoint IDs are selected after the existing random samples and do
+        # not consume RNG state.
+        gids += HIGH_WITNESSES[lab]
     gr = []
+    geometry_rows = Gl.set_index("geometry_id")
     for gid in dict.fromkeys(gids):
         modes = A[A.geometry_id == gid]; tot = mp.mpf(0); pre = mp.mpf(0); post = mp.mpf(0)
         for _, r in modes.iterrows():
             b = b_eval(r, TR, wR)
             if b["Omega_h2"] is not None and b["category"] in ("POST_REHEATING", "PRE_REHEATING"):
                 tot += b["Omega_h2"]; pre += b["Omega_h2"] if b["category"] == "PRE_REHEATING" else 0; post += b["Omega_h2"] if b["category"] == "POST_REHEATING" else 0
-        g = Gl.set_index("geometry_id").loc[gid]
+        g = geometry_rows.loc[gid]
         og = g.Omega_geometry_h2_at_theta_ref           # no included mode: 0 (evaluated) or NA (a mode not evaluated)
         rel_total = rd(og, float(tot)) if tot > 0 else (0.0 if og == 0 or (math.isnan(og) and int(g.number_inflation_excluded) > 0) else np.inf)
         gr.append({"geometry_id": gid, "modes": len(modes), "rel_total": rel_total,
                    "rel_pre": rd(g.Omega_pre_reheating_h2_at_theta_ref, float(pre)) if pre > 0 else 0.0,
                    "rel_post": rd(g.Omega_post_reheating_h2_at_theta_ref, float(post)) if post > 0 else 0.0})
     gd = pd.DataFrame(gr)
+    if extended_run and not set(HIGH_WITNESSES[lab]).issubset(set(gd.geometry_id)):
+        raise RuntimeError(f"extended endpoint geometry witness was not evaluated for {lab}")
     res["B_geometries"][lab] = {"geometries": len(gd), "modes": int(gd.modes.sum()), "max_rel_total": float(gd.rel_total.max()),
                                 "max_rel_pre": float(gd.rel_pre.max()), "max_rel_post": float(gd.rel_post.max()), "ids": gd.geometry_id.tolist()}
+    if extended_run:
+        res["B_sample"][lab]["sampled_mode_witnesses"] = _mode_witness_records(S)
+        res["B_geometries"][lab]["sampled_geometry_witnesses"] = _geometry_witness_records(Gl, gd.geometry_id)
 
 # ---------------- verdict
 TOL = {"POST": 1e-10, "PRE": 1e-12, "geometry": 1e-10}
@@ -183,6 +383,6 @@ if methodology_version(cfg) == 2:                  # the physics the verifiers u
     res["methodology_version"] = 2
     res["scenario_w_R"] = {s["label"]: scenario_w_R(cfg, s) for s in SC}
 res["tolerances"] = TOL; res["checks"] = chk; res["all_pass"] = all(chk.values())
-dump_json(res, f"{V}/production_verification.json")
+dump_json(res, REPORT)
 print(json.dumps(res, indent=1))
 sys.exit(0 if res["all_pass"] else 1)
