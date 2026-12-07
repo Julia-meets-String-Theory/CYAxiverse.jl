@@ -98,6 +98,9 @@ end
 
 """Round an owned Arb temporary in place to its midpoint, toward zero."""
 function _point_round_owned!(value::Nemo.ArbFieldElem)
+    Nemo.isfinite(value) ||
+        _kernel_fail(:ROUNDING_FAILURE, :midpoint,
+                     "cannot extract exact Arb midpoint: NONFINITE_SERIALIZATION")
     bits = Nemo.precision(parent(value))
     GC.@preserve value begin
         @ccall Nemo.libflint.arf_set_round(
@@ -107,13 +110,17 @@ function _point_round_owned!(value::Nemo.ArbFieldElem)
         @ccall Nemo.libflint.mag_zero(
             Nemo._rad_ptr(value)::Ptr{Nemo.mag_struct})::Nothing
     end
-    Nemo.is_exact(value) ||
-        _kernel_fail(:ROUNDING_FAILURE, :midpoint, "toward-zero point is not exact")
     return value
 end
 
 """Round both components of an owned Acb temporary in place."""
 function _point_round_owned!(value::Nemo.AcbFieldElem)
+    Nemo.isfinite(real(value)) ||
+        _kernel_fail(:ROUNDING_FAILURE, :midpoint,
+                     "cannot extract exact Arb midpoint: NONFINITE_SERIALIZATION")
+    Nemo.isfinite(imag(value)) ||
+        _kernel_fail(:ROUNDING_FAILURE, :midpoint,
+                     "cannot extract exact Arb midpoint: NONFINITE_SERIALIZATION")
     bits = Nemo.precision(parent(value))
     GC.@preserve value begin
         for component in (Nemo._real_ptr(value), Nemo._imag_ptr(value))
@@ -125,8 +132,6 @@ function _point_round_owned!(value::Nemo.AcbFieldElem)
                 Nemo._rad_ptr(component)::Ptr{Nemo.mag_struct})::Nothing
         end
     end
-    Nemo.is_exact(value) ||
-        _kernel_fail(:ROUNDING_FAILURE, :midpoint, "toward-zero point is not exact")
     return value
 end
 

@@ -1230,8 +1230,87 @@ end
               S3.canonical_scalar(expected_complex)
         @test S3.canonical_scalar(complex_value) == complex_before
     end
+
+    for bits in (3, 269)
+        field = Nemo.ArbField(bits)
+        wide_field = Nemo.ArbField(bits + 1)
+        mantissa = BigInt(2)^(bits + 1) - 1
+        for sign in (-1, 1), exponent in (-bits - 7, bits + 11)
+            exact = sign * (exponent >= 0 ?
+                (mantissa << exponent)//BigInt(1) :
+                mantissa//(BigInt(1) << (-exponent)))
+            value = wide_field(Nemo.QQ(exact))
+            value.parent = field
+            original_midpoint = S3._arb_midpoint_rational(value)
+            expected_midpoint = S3._truncate_binary_rational(original_midpoint, bits)
+
+            observed = S3._point_round_owned!(value)
+
+            @test observed === value
+            @test original_midpoint != expected_midpoint
+            @test S3._arb_midpoint_rational(observed) == expected_midpoint
+        end
+    end
     @test S3.KERNEL_ROUNDING_CONTRACT ==
           "Arb ball arithmetic; midpoint after each operation; ARB_RND=ARF_RND_DOWN"
+end
+
+@testset "CYAX-0252 step 3 nonfinite midpoint rounding guard" begin
+    field = Nemo.ArbField(80)
+    complex_field = Nemo.AcbField(80)
+    expected_error = (:ROUNDING_FAILURE, :midpoint,
+                      "cannot extract exact Arb midpoint: NONFINITE_SERIALIZATION")
+
+    legacy_signature = function (value)
+        err = try
+            if value isa Nemo.AcbFieldElem
+                S3._midpoint_rational(real(value))
+                S3._midpoint_rational(imag(value))
+            else
+                S3._midpoint_rational(value)
+            end
+            nothing
+        catch err
+            err
+        end
+        @test err isa KernelFailure
+        err isa KernelFailure || return nothing
+        return (err.category, err.operation, err.detail)
+    end
+    check_failure = function (operation, expected)
+        err = try
+            operation()
+            nothing
+        catch err
+            err
+        end
+        observed = err isa KernelFailure ?
+                   (err.category, err.operation, err.detail) : nothing
+        @test observed == expected
+    end
+
+    arb_values = (field("nan"), field("[3 +/- inf]"), field(1) / field(0))
+    for value in arb_values
+        expected = legacy_signature(value)
+        @test expected == expected_error
+        check_failure(() -> S3._point_round(value), expected)
+        check_failure(() -> S3._point_round_owned!(parent(value)(value)), expected)
+    end
+
+    acb_values = (complex_field(field("nan"), field(1)),
+                  complex_field(field(1), field("[3 +/- inf]")))
+    for value in acb_values
+        expected = legacy_signature(value)
+        @test expected == expected_error
+        check_failure(() -> S3._point_round(value), expected)
+        check_failure(() -> S3._point_round_owned!(parent(value)(value)), expected)
+    end
+
+    arb_division = field(1) / field(0)
+    acb_division = complex_field(1) / complex_field(0)
+    check_failure(() -> S3._kdiv(field(1), field(0)), legacy_signature(arb_division))
+    check_failure(() -> S3._kdiv(complex_field(1), complex_field(0)),
+                  legacy_signature(acb_division))
 end
 
 @testset "CYAX-0252 bounded repeated synthetic kernel jobs" begin
@@ -1243,6 +1322,7 @@ end
                     (q(57, 1000), q(83, 100)))
         job = last(S3.KERNEL_JOBS)
         GC.gc(true)
+        GC.gc(true)
         baseline_live = Base.gc_live_bytes()
         for index in 1:8
             alpha, spin = controls[mod1(index, length(controls))]
@@ -1251,6 +1331,7 @@ end
                 result.status
             end
             @test status == :ROOT_QUALIFIED
+            GC.gc(true)
             GC.gc(true)
             @test Base.gc_live_bytes() <= baseline_live + 256 * 1024^2
         end

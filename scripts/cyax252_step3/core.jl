@@ -679,6 +679,12 @@ function build_r_table(node_list::FrozenNodeList, grid::GridSpec;
             # Reclaim them before starting the next frozen job so their
             # finalizers do not accumulate across the R-table build.
             GC.gc(true)
+            # Working explanation for the A-I46 heap snapshots is that some
+            # BigInt-backed finalizers need a following collection to reclaim
+            # their objects. In the 77-node / 308-call 80/269/2000 synthetic
+            # profile, this second collection held second-half live-heap and
+            # current-RSS slopes to 0.145 and 0.150 MB/job (max RSS 1.680 GB).
+            GC.gc(true)
         end
         push!(rows, _node_result(node, mass, mu, threshold, observations, field))
     end
