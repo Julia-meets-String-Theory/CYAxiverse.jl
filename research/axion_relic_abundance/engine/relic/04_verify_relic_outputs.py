@@ -16,6 +16,22 @@ Usage: SHOROQ_RELIC_CONFIG=RUN_CONFIG python 04_verify_relic_outputs.py RELIC_OU
 """
 import json, math, os, shutil, subprocess, sys
 
+# Invalidate a prior successful report with standard-library code before any
+# analysis dependency is imported. A failed direct rerun must not leave stage 5
+# a stale all_pass=true verdict.
+OUT = os.path.abspath(sys.argv[1]); T = f"{OUT}/tables"; V = f"{OUT}/validation"
+os.makedirs(V, exist_ok=True)
+REPORT = f"{V}/production_verification.json"
+try:
+    os.remove(REPORT)
+except FileNotFoundError:
+    pass
+_report_tmp = f"{REPORT}.writing"
+with open(_report_tmp, "w") as _f:
+    json.dump({"all_pass": False, "status": "verification_in_progress"}, _f)
+    _f.write("\n")
+os.replace(_report_tmp, REPORT)
+
 import mpmath as mp
 import numpy as np
 import pandas as pd
@@ -25,17 +41,6 @@ from common import check_run_location, dump_json, load_config, methodology_versi
 import reference_mp as Bm
 import independent_relic as C
 
-OUT = os.path.abspath(sys.argv[1]); T = f"{OUT}/tables"; V = f"{OUT}/validation"
-os.makedirs(V, exist_ok=True)
-REPORT = f"{V}/production_verification.json"
-# Invalidate a prior successful report before reading any input.  If this
-# verifier aborts during a rerun, stage 5 must see false (or no report), never
-# a stale all_pass=true verdict from the previous attempt.
-try:
-    os.remove(REPORT)
-except FileNotFoundError:
-    pass
-dump_json({"all_pass": False, "status": "verification_in_progress"}, REPORT)
 cfg = load_config(); check_run_location(cfg, OUT); TH = cfg["axion"]["theta_reference"]; HI3 = cfg["validity"]["inflation_cut"]["three_H_I_max_GeV"]
 SC = cfg["reheating"]["scenarios"]
 tab = C.GTab(); c = C.Cosmo("vmm", tab); H0c, Heqc = c.H(C.T0), c.H(c.T_eq())
@@ -182,25 +187,45 @@ def hbin(h):
     raise ValueError("high-h11 bins are supplied by verifier_sampling.jl")
 
 
-def _valid_h11_bin(label, h11):
-    """Check the helper's returned interval shape without reimplementing bin policy."""
-    fields = str(label).split("-")
-    if len(fields) != 2:
-        return False
+def _parse_policy_transport(response, geometry_table):
+    """Extract validated helper fields; Julia owns their scientific meaning."""
     try:
-        lower, upper = (int(field) for field in fields)
-    except ValueError:
-        return False
-    return upper - lower == 49 and lower <= int(h11) <= upper
+        text = response.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("verifier_sampling.jl returned non-UTF-8 bytes") from exc
+    bins = {}
+    selected = []
+    endpoint_records = 0
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields[:1] == ["BIN"] and len(fields) == 3:
+            h11 = int(fields[1])
+            if h11 in bins:
+                raise RuntimeError("verifier_sampling.jl returned duplicate high h11 bins")
+            bins[h11] = fields[2]
+        elif fields[:1] == ["ENDPOINTS"] and len(fields) == 2:
+            endpoint_records += 1
+            continue
+        elif fields[:1] == ["WITNESS"] and len(fields) == 5:
+            selected.append(fields[3])
+        else:
+            raise RuntimeError(f"verifier_sampling.jl returned malformed output: {line!r}")
+    if endpoint_records != 1:
+        raise RuntimeError("verifier_sampling.jl must return exactly one ENDPOINTS record")
+    if not bins or not selected:
+        raise RuntimeError("verifier_sampling.jl returned an incomplete policy response")
+    if not set(selected).issubset(set(geometry_table.geometry_id)):
+        raise RuntimeError("verifier_sampling.jl returned an unknown geometry_id")
+    return bins, selected
 
 
 def _high_h11_policy(geometry_table):
-    """Ask Julia for high-h11 bins and all deterministic geometry witnesses."""
+    """Transport Julia's canonical high-h11 policy and deterministic witnesses."""
     h11_values = sorted({int(h) for h in geometry_table.h11.unique()})
     labels = {h: hbin(h) for h in h11_values if h <= H11_LEGACY_MAX}
     high = [h for h in h11_values if h > H11_LEGACY_MAX]
     if not high:
-        return labels, [], []
+        return labels, []
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verifier_sampling.jl")
     julia = os.environ.get("JULIA_ANALYSIS") or os.environ.get("JULIA") or shutil.which("julia")
     if not julia:
@@ -211,65 +236,26 @@ def _high_h11_policy(geometry_table):
             raise ValueError("geometry_id cannot be encoded for the Julia witness helper")
         payload.append(f"{geometry_id}\t{h11}\t{number_of_modes}")
     try:
+        geometry_bytes = ("\n".join(payload) + "\n").encode("utf-8")
         p = subprocess.run([julia, "--startup-file=no", helper, "--geometry-rows"],
-                           input="\n".join(payload) + "\n", check=True, capture_output=True, text=True)
+                           input=geometry_bytes, check=True, capture_output=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
+        detail = detail.decode("utf-8", errors="replace") if isinstance(detail, bytes) else str(detail)
         raise RuntimeError(f"verifier_sampling.jl failed: {detail.strip()}") from exc
-    bins = {}
-    endpoints_records = []
-    witnesses = []
-    for line in p.stdout.splitlines():
-        fields = line.split("\t")
-        if fields[:1] == ["BIN"] and len(fields) == 3:
-            if int(fields[1]) in bins:
-                raise RuntimeError("verifier_sampling.jl returned duplicate high h11 bins")
-            bins[int(fields[1])] = fields[2]
-        elif fields[:1] == ["ENDPOINTS"] and len(fields) == 2:
-            endpoints_records.append([int(x) for x in fields[1].split(",") if x])
-        elif fields[:1] == ["WITNESS"] and len(fields) == 5:
-            witnesses.append((fields[1], int(fields[2]), fields[3], int(fields[4])))
-        else:
-            raise RuntimeError(f"verifier_sampling.jl returned malformed output: {line!r}")
-    if set(bins) != set(high) or any(not _valid_h11_bin(bins[h], h) for h in high):
-        raise RuntimeError("verifier_sampling.jl did not return exactly one label for every observed high h11")
-    if len(endpoints_records) != 1:
-        raise RuntimeError("verifier_sampling.jl must return exactly one ENDPOINTS record")
-    endpoints = endpoints_records[0]
-    expected_endpoints = [max(high)] + ([491] if 491 in high and max(high) != 491 else [])
-    if endpoints != expected_endpoints:
-        raise RuntimeError(f"verifier_sampling.jl endpoint response {endpoints} != observed {expected_endpoints}")
-    unknown_roles = {role for role, _, _, _ in witnesses} - {"endpoint", "zero"}
-    if unknown_roles:
-        raise RuntimeError(f"verifier_sampling.jl returned unknown witness roles: {sorted(unknown_roles)}")
-    endpoint_witnesses = [(h, gid, n) for role, h, gid, n in witnesses if role == "endpoint"]
-    zero_witnesses = [(h, gid, n) for role, h, gid, n in witnesses if role == "zero"]
-    endpoint_h11s = {h for h, _, _ in endpoint_witnesses}
-    if len(endpoint_witnesses) != len(endpoints) or endpoint_h11s != set(endpoints):
-        raise RuntimeError("verifier_sampling.jl must return one witness per endpoint h11")
-    if len(zero_witnesses) > 1 or (geometry_table.number_of_modes.astype(int).eq(0).any() != bool(zero_witnesses)):
-        raise RuntimeError("verifier_sampling.jl zero-mode witness response is incomplete")
-    rows = geometry_table.set_index("geometry_id")
-    selected = []
-    for h11 in endpoints:
-        _, geometry_id, number_of_modes = next(item for item in endpoint_witnesses if item[0] == h11)
-        if geometry_id not in rows.index:
-            raise RuntimeError(f"verifier_sampling.jl selected an unknown endpoint geometry_id {geometry_id!r}")
-        row = rows.loc[geometry_id]
-        if int(row.h11) != h11 or int(row.number_of_modes) != number_of_modes:
-            raise RuntimeError(f"verifier_sampling.jl endpoint witness disagrees with persisted geometry {geometry_id!r}")
-        if (geometry_table.h11.astype(int).eq(h11) & geometry_table.number_of_modes.astype(int).gt(0)).any() and number_of_modes <= 0:
-            raise RuntimeError(f"verifier_sampling.jl did not select a nonempty endpoint geometry at h11={h11}")
-        selected.append(geometry_id)
-    if zero_witnesses:
-        zero_h11, zero_id, zero_count = zero_witnesses[0]
-        if zero_id not in rows.index:
-            raise RuntimeError(f"verifier_sampling.jl selected an unknown zero-mode geometry_id {zero_id!r}")
-        row = rows.loc[zero_id]
-        if int(row.h11) != zero_h11 or int(row.number_of_modes) != zero_count or zero_count != 0:
-            raise RuntimeError(f"verifier_sampling.jl zero witness disagrees with persisted geometry {zero_id!r}")
-        selected.append(zero_id)
-    return {**labels, **bins}, endpoints, selected
+    response = p.stdout
+    bins, selected = _parse_policy_transport(response, geometry_table)
+    check_input = geometry_bytes + b"\n--RESPONSE--\n" + response
+    try:
+        checked = subprocess.run([julia, "--startup-file=no", helper, "--validate-response"],
+                                 input=check_input, check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", b"") or str(exc)
+        detail = detail.decode("utf-8", errors="replace") if isinstance(detail, bytes) else str(detail)
+        raise RuntimeError(f"verifier_sampling.jl response validation failed: {detail.strip()}") from exc
+    if checked.stdout != b"VALID\n":
+        raise RuntimeError("verifier_sampling.jl response validator returned an invalid checker response")
+    return {**labels, **bins}, selected
 
 
 H11_BIN = {}
@@ -278,7 +264,7 @@ for s in SC:
     # Geometry tables include the zero-mode rows.  Keep the policy input
     # bounded to their distinct h11 values, once per scenario.
     lab = s["label"]
-    labels, _, witnesses = _high_h11_policy(G[lab])
+    labels, witnesses = _high_h11_policy(G[lab])
     H11_BIN.update(labels)
     HIGH_WITNESSES[lab] = witnesses
 

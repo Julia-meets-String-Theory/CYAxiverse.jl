@@ -26,6 +26,7 @@ const PYTHON = get(ENV, "CYAX_VERIFIER_PYTHON", get(PATHS, "PYTHON", something(S
 const JULIA = get(ENV, "JULIA_ANALYSIS", get(PATHS, "JULIA_ANALYSIS", something(Sys.which("julia"), "")))
 const PREPARE = joinpath(RESEARCH_ROOT, "engine", "run_prepare_from_spectra.sh")
 const RELIC = joinpath(RESEARCH_ROOT, "engine", "run_relic.sh")
+const THETA = joinpath(RESEARCH_ROOT, "engine", "run_theta.sh")
 
 isempty(PYTHON) && error("the public verifier regression requires python3 or CYAX_VERIFIER_PYTHON")
 isempty(JULIA) && error("the public verifier regression requires julia or JULIA_ANALYSIS")
@@ -44,6 +45,31 @@ function failed_verifier(output; julia = JULIA)
     end
     report = JSON.parsefile(joinpath(output, "validation", "production_verification.json"))
     return !ok, read(log, String), report
+end
+
+function failed_site_verifier(output)
+    log = joinpath(output, "no_site_verifier.log")
+    config = joinpath(output, "run_config.json")
+    ok = open(log, "w") do io
+        success(pipeline(addenv(`$PYTHON -S -B $VERIFIER $output`,
+                                "SHOROQ_RELIC_CONFIG" => config), stdout = io, stderr = io))
+    end
+    report = JSON.parsefile(joinpath(output, "validation", "production_verification.json"))
+    return !ok, read(log, String), report
+end
+
+function failed_theta_gate(output)
+    work = dirname(output)
+    kind = replace(basename(work), "_work" => "")
+    relic_run = joinpath(dirname(work), "$(kind)_inputs", "run.json")
+    log = joinpath(work, "logs", "theta_gate.log")
+    ok = open(log, "w") do io
+        success(pipeline(addenv(`bash $THETA`,
+                                "SHOROQ_PATHS" => PATHS_FILE,
+                                "WORK" => work,
+                                "RELIC_RUN" => relic_run), stdout = io, stderr = io))
+    end
+    return !ok, read(log, String)
 end
 
 function run_public_stage(parent, kind)
@@ -115,6 +141,14 @@ end
         (_geometry_id(491, 6), 491, 489, "451-500"),
         (_geometry_id(491, 6), 491, 490, "451-500")])
 
+    missing_dependency_failed, missing_dependency_log, missing_dependency_report = failed_site_verifier(present)
+    @test missing_dependency_failed
+    @test occursin("No module named", missing_dependency_log)
+    @test missing_dependency_report["all_pass"] === false
+    missing_gate_failed, missing_gate_log = failed_theta_gate(present)
+    @test missing_gate_failed
+    @test occursin("stage 4 verification did not pass", missing_gate_log)
+
     @test success(verifier_command(absent))
     absent_report = JSON.parsefile(joinpath(absent, "validation", "production_verification.json"))
     @test absent_report["all_pass"] === true
@@ -161,4 +195,19 @@ end
     @test incomplete_failed
     @test occursin("exactly one ENDPOINTS record", incomplete_log)
     @test incomplete_report["all_pass"] === false
+
+    bad_bins_wrapper = joinpath(root, "julia_bad_bins")
+    tab = '\t'
+    awk_script = "BEGIN { FS = OFS = \"$(tab)\" } " *
+                 "\$1 == \"BIN\" && (\$2 == \"100\" || \$2 == \"101\") " *
+                 "{ \$3 = \"75-124\" } { print }"
+    open(bad_bins_wrapper, "w") do io
+        write(io, "#!/bin/sh\nset -eu\n")
+        write(io, "'$quoted_julia' \"\$@\" | awk '", awk_script, "'\n")
+    end
+    chmod(bad_bins_wrapper, 0o755)
+    bad_bins_failed, bad_bins_log, bad_bins_report = failed_verifier(present; julia = bad_bins_wrapper)
+    @test bad_bins_failed
+    @test occursin("response validator", bad_bins_log)
+    @test bad_bins_report["all_pass"] === false
 end

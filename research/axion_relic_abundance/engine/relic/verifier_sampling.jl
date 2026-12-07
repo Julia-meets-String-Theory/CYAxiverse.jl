@@ -56,15 +56,19 @@ function geometry_policy(rows::Vector{GeometryRecord})
     return labels, endpoint_h11s, witnesses
 end
 
-function print_policy(labels, endpoint_h11s, witnesses)
+function print_policy(io::IO, labels, endpoint_h11s, witnesses)
     for h11 in sort!(collect(keys(labels)))
-        println("BIN\t", h11, '\t', labels[h11])
+        println(io, "BIN\t", h11, '\t', labels[h11])
     end
-    println("ENDPOINTS\t", join(endpoint_h11s, ','))
+    println(io, "ENDPOINTS\t", join(endpoint_h11s, ','))
     for (role, h11, geometry_id, number_of_modes) in witnesses
-        println("WITNESS\t", role, '\t', h11, '\t', geometry_id, '\t', number_of_modes)
+        println(io, "WITNESS\t", role, '\t', h11, '\t', geometry_id, '\t', number_of_modes)
     end
     return nothing
+end
+
+function print_policy(labels, endpoint_h11s, witnesses)
+    print_policy(stdout, labels, endpoint_h11s, witnesses)
 end
 
 function parse_geometry_rows(text::String)
@@ -90,9 +94,27 @@ function geometry_policy_cli()
     return nothing
 end
 
+function validate_response(rows::Vector{GeometryRecord}, response::String)
+    labels, endpoint_h11s, witnesses = geometry_policy(rows)
+    io = IOBuffer()
+    print_policy(io, labels, endpoint_h11s, witnesses)
+    response == String(take!(io)) || throw(ArgumentError("received policy response is not the canonical Julia response"))
+    return nothing
+end
+
+function validate_response_cli()
+    parts = split(read(stdin, String), "\n--RESPONSE--\n"; limit = 2)
+    length(parts) == 2 || throw(ArgumentError("validation input is missing the response separator"))
+    validate_response(parse_geometry_rows(String(parts[1])), String(parts[2]))
+    println("VALID")
+    return nothing
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
     if length(ARGS) == 1 && ARGS[1] == "--geometry-rows"
         geometry_policy_cli()
+    elseif length(ARGS) == 1 && ARGS[1] == "--validate-response"
+        validate_response_cli()
     else
         isempty(ARGS) && throw(ArgumentError("usage: verifier_sampling.jl H11[,H11,...] | --geometry-rows"))
         values = try
