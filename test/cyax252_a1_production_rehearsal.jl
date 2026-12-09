@@ -1,3 +1,5 @@
+# SYNTHETIC CONTROL ONLY. The A1-3 record, all check statuses, exit reason and
+# verdict are synthetic and must never be cited as scientific results.
 # Full-scale synthetic Grant 2 rehearsal through production evaluators.
 # Requires CYAX252_STEP3_TMPDIR and CYAX252_A1_ENFORCE_RSS_GUARD=1.
 using Test, Nemo, SHA, Dates, InteractiveUtils
@@ -146,6 +148,7 @@ status = A1H._run_grant2!(context; rate_evaluator,
     grid_reference=synthetic_seam_reference,
     runtime_input_provider=provider, check_metric_hook)
 total_seconds = time() - started
+status == 0 || error("synthetic Grant 2 orchestration returned status $status")
 Sys.maxrss() <= A1_PRODUCTION_REHEARSAL_RSS_LIMIT ||
     error("production rehearsal exceeded 4 GiB final peak RSS")
 any(key -> key[2] == :low_table, keys(histogram)) ||
@@ -156,7 +159,42 @@ w_hits[] > 0 || error("production rehearsal did not consume a W binding")
 length(metrics) == 9 || error("expected nine per-check metrics, got $(length(metrics))")
 real_grid_reference_calls[] == 39 ||
     error("expected 39 real SuperRad seam lookups, got $(real_grid_reference_calls[])")
-println("status=", status, " elapsed_s=", round(total_seconds, digits=1),
+exit_record = A1S3.parse_step3_json(read(joinpath(context.output_root,
+    "records", "grant2-exit.json")))
+exit_reason = exit_record["reason"]
+exit_reason == "COMPLETED_FAIL" ||
+    error("expected synthetic exit reason COMPLETED_FAIL, got $exit_reason")
+expected_check_statuses = Dict(
+    "A1-1" => "PASS", "A1-3" => "PASS", "A1-2" => "FAIL",
+    "A1-4" => "DIAGNOSTIC_FAIL", "A1-5" => "UNGATED",
+    "A1-6" => "DIAGNOSTIC_FAIL", "A1-7" => "DIAGNOSTIC_FAIL",
+    "A1-8" => "DIAGNOSTIC_PASS", "NB-4" => "DIAGNOSTIC_PASS")
+check_path(id) = joinpath(context.output_root, "checks",
+    id == "NB-4" ? "NB-4_distinct_coverage_count.json" : string(id, ".json"))
+for id in ("A1-1", "A1-3", "A1-2", "A1-4", "A1-5", "A1-6",
+           "A1-7", "A1-8", "NB-4")
+    path = check_path(id)
+    isfile(path) || error("missing synthetic check record $id")
+    actual = A1S3.parse_step3_json(read(path))["status"]
+    expected = expected_check_statuses[id]
+    actual == expected ||
+        error("synthetic check $id expected $expected, got $actual")
+    println("synthetic check_status ", id, "=", actual)
+end
+verdict_record = A1S3.parse_step3_json(read(joinpath(context.output_root,
+    "records", "grant2-verdict.json")))
+verdict_record["harness_result"] == "FAIL" ||
+    error("expected synthetic verdict FAIL")
+verdict_record["owner_disposition"] == "PENDING" ||
+    error("expected synthetic owner disposition PENDING")
+verdict_record["joint"]["status"] == "FAIL" ||
+    error("expected synthetic joint status FAIL")
+verdict_record["joint"]["details"]["closing_check"] == "A1-2" ||
+    error("expected synthetic verdict to close on A1-2")
+println("synthetic_outcome process_status=", status,
+    " exit_reason=", exit_reason, " verdict=", verdict_record["harness_result"],
+    " closing_check=", verdict_record["joint"]["details"]["closing_check"])
+println("process_status=", status, " elapsed_s=", round(total_seconds, digits=1),
     " peak_rss_MB=", round(Sys.maxrss() / 2^20, digits=1),
     " rate_calls=", calls[], " w_binding_hits=", w_hits[],
     " real_grid_reference_calls=", real_grid_reference_calls[])

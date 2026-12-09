@@ -2336,7 +2336,7 @@ function _point_rate_input(alpha, spin::Rational, mass::Rational;
     alpha25 = mu_key.mu25_eV25 * (isnothing(r_g25) ? r_g^25 : r_g25)
     alpha_ball = r_g_ball * mu
     return S3.rate_input_from_mu_key(alpha_ball, spin, mu, mu_key, row_id,
-        omega_h, threshold; alpha25_eV25=alpha25)
+        omega_h, threshold; mass_msun=exact_mass, alpha25_eV25=alpha25)
 end
 
 _a1_production_kernel_evaluator(node, job, context) =
@@ -3520,6 +3520,35 @@ function _tally_record(tally, ordinal::Integer, point)
         "unresolved_weight" => _json_safe(tally.unresolved_weight))
 end
 
+function _verify_projection_binding(table::S3.RTable,
+                                    key::Tuple{Int,Int},
+                                    projection::S3.RTable,
+                                    table_rows::S3.RTableRowMap)
+    alpha_index, spin_index = key
+    1 <= alpha_index < length(table.grid.alpha_axis) &&
+        1 <= spin_index < length(table.grid.spin_axis) ||
+        throw(S3.Step3Error(:TABLE_CONTENT_CHANGED,
+                            "cached projection key is outside the verified table"))
+    projection.grid.alpha_axis == table.grid.alpha_axis[alpha_index:alpha_index+1] &&
+        projection.grid.spin_axis == table.grid.spin_axis[spin_index:spin_index+1] ||
+        throw(S3.Step3Error(:TABLE_CONTENT_CHANGED,
+                            "cached projection does not match its verified table cell"))
+    row_index = 0
+    for alpha in table.grid.alpha_axis[alpha_index:alpha_index+1],
+        spin in table.grid.spin_axis[spin_index:spin_index+1]
+        row_index += 1
+        table_row = get(table_rows, (alpha, spin), nothing)
+        row_index <= length(projection.rows) &&
+            projection.rows[row_index] === table_row ||
+            throw(S3.Step3Error(:TABLE_CONTENT_CHANGED,
+                                "cached projection rows differ from its verified table cell"))
+    end
+    row_index == length(projection.rows) ||
+        throw(S3.Step3Error(:TABLE_CONTENT_CHANGED,
+                            "cached projection row count differs from its verified table cell"))
+    return nothing
+end
+
 function _verify_superrad_grid_bindings(grid, triangulations)
     S3.verify_superrad_grid_data(grid)
     geometries = triangulations.boundary_binding === :separate_triangulations ?
@@ -3573,9 +3602,12 @@ function _run_grant2!(context;
     verify_integrity! = function ()
         S3.verify_table(context.table)
         S3._verify_node_row_map(context.table)
+        table_rows = S3._node_row_map(context.table)
         for cache in (projection_cache, low_side_projection_cache)
-            for projection in values(cache)
+            for (key, projection) in cache
                 S3.verify_table(projection)
+                _verify_projection_binding(context.table, key, projection,
+                                           table_rows)
                 S3._verify_node_row_map(projection)
             end
         end

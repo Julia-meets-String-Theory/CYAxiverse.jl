@@ -1240,7 +1240,7 @@ end
     @test mismatch === nothing
 
     for q in (BigInt(1)//BigInt(3), BigInt(-10)//BigInt(7),
-              BigInt(42)//BigInt(15))
+              BigInt(42)//BigInt(15), BigInt(1)//BigInt(0))
         actual_error = try
             A1S3._dyadic_text(q)
             nothing
@@ -2806,6 +2806,19 @@ end
             end
             return rate, calls, expected, reused_projection
         end
+        function make_a14_cache_mutator(context, mutate!)
+            expected = expected_a14_rate_calls(context)
+            calls = Ref(0)
+            rate = (input, table, inputs, discrepancy, lookup;
+                    projection_cache) -> begin
+                result = pass_stubs.rate_evaluator(input, table, inputs,
+                    discrepancy, lookup; projection_cache)
+                calls[] += 1
+                calls[] == expected && mutate!(projection_cache)
+                result
+            end
+            return rate, calls, expected
+        end
 
         table_row_context = synthetic_a1_grant2_context(root, runtime_inputs,
             grant1, "synthetic-a-i58-a1-4-table-row-mutation")
@@ -2832,6 +2845,99 @@ end
         @test !isnothing(reused_projection[])
         assert_guarded_mutation(projection_row_context, "A1-4",
             :TABLE_CONTENT_CHANGED, projection_row_failure)
+
+        function self_consistent_altered_r_projection(projection)
+            rows = A1S3.NodeBuildResult[
+                A1S3.NodeBuildResult(row.node, row.mass_msun, row.mu_eV,
+                    row.threshold_eV, row.status, row.jobs, row.pairs,
+                    row.r_value * 2, row.margin, row.failure)
+                for row in projection.rows]
+            provisional = A1S3.RTable(projection.node_list, projection.grid,
+                rows, projection.builder_identity, projection.kernel_config_identity,
+                UInt8[], "")
+            bytes = A1S3.canonical_table_bytes(provisional)
+            return A1S3.RTable(projection.node_list, projection.grid, rows,
+                projection.builder_identity, projection.kernel_config_identity,
+                bytes, bytes2hex(SHA.sha256(bytes)))
+        end
+
+        # A self-consistent projection with altered R must still bind to the
+        # exact rows in the verified table cell named by its cache key.
+        altered_projection_context = synthetic_a1_grant2_context(root,
+            runtime_inputs, grant1, "synthetic-a-i59-altered-projection")
+        altered_projection_ref = Ref{Union{Nothing,A1S3.RTable}}(nothing)
+        altered_projection_rate, altered_projection_calls,
+            altered_projection_expected = make_a14_cache_mutator(
+            altered_projection_context, cache -> begin
+                cache_keys = sort!(collect(keys(cache)))
+                length(cache_keys) >= 2 || error("A1-4 did not populate multiple projections")
+                key = first(cache_keys)
+                original = cache[key]
+                altered = self_consistent_altered_r_projection(original)
+                A1S3.verify_table(altered)
+                altered_projection_ref[] = altered
+                cache[key] = altered
+            end)
+        altered_projection_failure = run_guarded_mutation(
+            altered_projection_context, ("A1-3", "A1-4");
+            rate_evaluator=altered_projection_rate)
+        @test altered_projection_calls[] == altered_projection_expected
+        @test !isnothing(altered_projection_ref[])
+        @test A1S3.verify_table(altered_projection_ref[]) ==
+              altered_projection_ref[].sha256
+        assert_guarded_mutation(altered_projection_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, altered_projection_failure)
+
+        # A cache key cannot be silently rebound to another valid cell's rows.
+        rotated_projection_context = synthetic_a1_grant2_context(root,
+            runtime_inputs, grant1, "synthetic-a-i59-rotated-projections")
+        rotated_projection_count = Ref(0)
+        rotated_projection_rate, rotated_projection_calls,
+            rotated_projection_expected = make_a14_cache_mutator(
+            rotated_projection_context, cache -> begin
+                A1H._interpolation_projection(rotated_projection_context.table,
+                    rotated_projection_context.table.grid.alpha_axis[1],
+                    rotated_projection_context.table.grid.spin_axis[1], cache)
+                A1H._interpolation_projection(rotated_projection_context.table,
+                    rotated_projection_context.table.grid.alpha_axis[2],
+                    rotated_projection_context.table.grid.spin_axis[1], cache)
+                cache_keys = sort!(collect(keys(cache)))
+                length(cache_keys) >= 2 || error("A1-4 did not populate multiple projections")
+                projections = [cache[key] for key in cache_keys]
+                for (index, key) in enumerate(cache_keys)
+                    cache[key] = projections[mod1(index + 1, length(projections))]
+                end
+                rotated_projection_count[] = length(cache_keys)
+            end)
+        rotated_projection_failure = run_guarded_mutation(
+            rotated_projection_context, ("A1-3", "A1-4");
+            rate_evaluator=rotated_projection_rate)
+        @test rotated_projection_calls[] == rotated_projection_expected
+        @test rotated_projection_count[] >= 2
+        assert_guarded_mutation(rotated_projection_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, rotated_projection_failure)
+
+        # A projection's own cached row map is checked at the same boundary.
+        projection_map_context = synthetic_a1_grant2_context(root,
+            runtime_inputs, grant1, "synthetic-a-i59-projection-row-map")
+        forged_projection_map_count = Ref(0)
+        projection_map_rate, projection_map_calls, projection_map_expected =
+            make_a14_cache_mutator(projection_map_context, cache -> begin
+                projection = first(values(cache))
+                row_map = A1S3._node_row_map(projection)
+                key = first(keys(row_map))
+                original = row_map[key]
+                replacement = first(row for row in values(row_map)
+                                    if row !== original)
+                row_map[key] = replacement
+                forged_projection_map_count[] = 1
+            end)
+        projection_map_failure = run_guarded_mutation(projection_map_context,
+            ("A1-3", "A1-4"); rate_evaluator=projection_map_rate)
+        @test projection_map_calls[] == projection_map_expected
+        @test forged_projection_map_count[] == 1
+        assert_guarded_mutation(projection_map_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, projection_map_failure)
 
         row_map_context = synthetic_a1_grant2_context(root, runtime_inputs,
             grant1, "synthetic-a-i58-a1-4-row-map-mutation")
