@@ -873,21 +873,37 @@ function interpolate_superrad_triangulation(data::SuperRadTriangulation,
     return value
 end
 
-function interpolate_superrad_grid(data::SuperRadGridData,
-                                    triangulations::SuperRadTriangulationSet,
-                                    y::Real, spin::Real)
-    verify_superrad_grid_data(data)
+function interpolate_superrad_grid_preverified(data::SuperRadGridData,
+                                               triangulations::SuperRadTriangulationSet,
+                                               y::Real, spin::Real)
     yy = Float64(y)
     if yy == 1.0 && triangulations.boundary_binding === :separate_triangulations
         wr_geometry, wi_geometry = triangulations.wr_boundary, triangulations.wi_boundary
     else
         wr_geometry, wi_geometry = triangulations.wr, triangulations.wi
     end
-    verify_superrad_ordinate_binding(wr_geometry, data; verify_integrity=false)
-    verify_superrad_ordinate_binding(wi_geometry, data; verify_integrity=false)
     wr = interpolate_superrad_triangulation(wr_geometry, data.wr, y, spin)
     wi = interpolate_superrad_triangulation(wi_geometry, data.wi, y, spin)
     return (wr=wr, wi=wi)
+end
+
+function interpolate_superrad_grid(data::SuperRadGridData,
+                                    triangulations::SuperRadTriangulationSet,
+                                    y::Real, spin::Real)
+    verify_superrad_grid_data(data)
+    yy = Float64(y)
+    if yy == 1.0 && triangulations.boundary_binding === :separate_triangulations
+        verify_superrad_ordinate_binding(triangulations.wr_boundary, data;
+                                         verify_integrity=false)
+        verify_superrad_ordinate_binding(triangulations.wi_boundary, data;
+                                         verify_integrity=false)
+    else
+        verify_superrad_ordinate_binding(triangulations.wr, data;
+                                         verify_integrity=false)
+        verify_superrad_ordinate_binding(triangulations.wi, data;
+                                         verify_integrity=false)
+    end
+    return interpolate_superrad_grid_preverified(data, triangulations, y, spin)
 end
 
 function _superrad_float_arrays_sha256(arrays...)
@@ -1236,27 +1252,49 @@ function superrad_grid_point(alpha::Real, spin::Real, rg_eV_inverse::Real,
         (y, a) -> interpolate_superrad_grid(data, triangulations, y, a))
 end
 
+function superrad_grid_point_preverified(alpha::Real, spin::Real,
+                                         rg_eV_inverse::Real,
+                                         data::SuperRadGridData,
+                                         interpolate_y_a::Function)
+    return superrad_grid_point(alpha, spin, rg_eV_inverse,
+        (y, a) -> interpolate_y_a(data, y, a))
+end
+
+function superrad_grid_point_preverified(alpha::Real, spin::Real,
+                                         rg_eV_inverse::Real,
+                                         data::SuperRadGridData,
+                                         triangulations::SuperRadTriangulationSet)
+    return superrad_grid_point_preverified(alpha, spin, rg_eV_inverse, data,
+        (grid, y, a) -> interpolate_superrad_grid_preverified(
+            grid, triangulations, y, a))
+end
+
 """Run production dispatch with the frozen Julia SuperRad grid and low-real fit.
 
 The fit coefficients and triangulations are supplied by the SHA-bound readers.
 Frequency scaling retains the `RateInput` Arb field at its existing precision;
 only the m=1 SuperRad port and interpolator are binary64 operations.
 """
-function production_rate(input::RateInput, table::RTable,
-                         grid_data::SuperRadGridData,
-                         triangulations::SuperRadTriangulationSet,
-                         fits::SuperRadFitData;
-                         w_lookup::Function,
-                         seam_discrepancy,
-                         alpha_low::Rational=ALPHA_LOW)
+function _production_rate_with_data(input::RateInput, table::RTable,
+                                    grid_data::SuperRadGridData,
+                                    triangulations::SuperRadTriangulationSet,
+                                    fits::SuperRadFitData,
+                                    row_map::Union{Nothing,RTableRowMap};
+                                    w_lookup::Function,
+                                    seam_discrepancy,
+                                    alpha_low::Rational=ALPHA_LOW)
     grid_callback = function (rate_input)
         mu_field = rate_input.mu_eV
         alpha_field = rate_input.alpha isa Nemo.ArbFieldElem ?
             rate_input.alpha : parent(mu_field)(Nemo.QQ(rate_input.alpha))
         rg_eV_inverse = alpha_field / mu_field
-        return superrad_grid_point(Float64(rate_input.alpha),
-            Float64(rate_input.spin), Float64(rg_eV_inverse),
-            grid_data, triangulations)
+        point = isnothing(row_map) ? superrad_grid_point(
+            Float64(rate_input.alpha), Float64(rate_input.spin),
+            Float64(rg_eV_inverse), grid_data, triangulations) :
+            superrad_grid_point_preverified(Float64(rate_input.alpha),
+                Float64(rate_input.spin), Float64(rg_eV_inverse),
+                grid_data, triangulations)
+        return point
     end
     low_real_frequency = function (rate_input)
         dimensionless = fit_real(Float64(rate_input.alpha),
@@ -1267,12 +1305,43 @@ function production_rate(input::RateInput, table::RTable,
             rate_input.alpha : field(Nemo.QQ(rate_input.alpha))
         return field(dimensionless) * rate_input.mu_eV / alpha_field
     end
-    return production_rate(input, table;
+    if isnothing(row_map)
+        return production_rate(input, table;
+            superrad_grid=grid_callback,
+            low_real_frequency,
+            w_lookup,
+            seam_discrepancy,
+            alpha_low)
+    end
+    return production_rate_preverified(input, table, row_map;
         superrad_grid=grid_callback,
         low_real_frequency,
         w_lookup,
         seam_discrepancy,
         alpha_low)
+end
+
+function production_rate(input::RateInput, table::RTable,
+                         grid_data::SuperRadGridData,
+                         triangulations::SuperRadTriangulationSet,
+                         fits::SuperRadFitData;
+                         w_lookup::Function,
+                         seam_discrepancy,
+                         alpha_low::Rational=ALPHA_LOW)
+    return _production_rate_with_data(input, table, grid_data, triangulations,
+        fits, nothing; w_lookup, seam_discrepancy, alpha_low)
+end
+
+function production_rate_preverified(input::RateInput, table::RTable,
+                                     grid_data::SuperRadGridData,
+                                     triangulations::SuperRadTriangulationSet,
+                                     fits::SuperRadFitData,
+                                     row_map::RTableRowMap;
+                                     w_lookup::Function,
+                                     seam_discrepancy,
+                                     alpha_low::Rational=ALPHA_LOW)
+    return _production_rate_with_data(input, table, grid_data, triangulations,
+        fits, row_map; w_lookup, seam_discrepancy, alpha_low)
 end
 
 function _superrad_coordinate(id::AbstractString, alpha::Float64, spin::Float64, mu::Float64)

@@ -470,6 +470,10 @@ struct RTable
     sha256::String
 end
 
+const RTableRowMap = Dict{Tuple{BigRational,BigRational},NodeBuildResult}
+const _R_TABLE_ROW_MAP_CACHE = WeakKeyDict{Vector{NodeBuildResult},RTableRowMap}()
+const _R_TABLE_ROW_MAP_CACHE_LOCK = ReentrantLock()
+
 _arb(field::Nemo.ArbField, x::Nemo.ArbFieldElem) = field(x)
 _arb(field::Nemo.ArbField, x::Rational) = field(Nemo.QQ(x))
 _arb(field::Nemo.ArbField, x::Integer) = field(x)
@@ -710,21 +714,15 @@ function _exact_bigfloat(x, bits::Integer)
 end
 
 function _dyadic_text(q::Rational)
-    n = BigInt(numerator(q))
-    d = BigInt(denominator(q))
+    n = numerator(q)
+    d = denominator(q)
     q == 0 && return "0p0"
-    exponent = 0
-    while d > 1 && iseven(d)
-        d ÷= 2
-        exponent -= 1
-    end
-    d == 1 || throw(Step3Error(:NON_DYADIC_SERIALIZATION,
-                               "Arb endpoint is not an exact dyadic"))
-    while iseven(n)
-        n ÷= 2
-        exponent += 1
-    end
-    return string(n, "p", exponent)
+    denominator_power = trailing_zeros(d)
+    (d >> denominator_power) == 1 ||
+        throw(Step3Error(:NON_DYADIC_SERIALIZATION,
+                         "Arb endpoint is not an exact dyadic"))
+    numerator_power = trailing_zeros(n)
+    return string(n >> numerator_power, "p", numerator_power - denominator_power)
 end
 
 const _FLINT_MAG_BITS = 30
@@ -953,14 +951,27 @@ function verify_table(table::RTable)
     return table.sha256
 end
 
-function _node_row_map(table::RTable)
-    return Dict((row.node.alpha, row.node.spin) => row for row in table.rows)
+function _build_node_row_map(table::RTable)::RTableRowMap
+    rows = RTableRowMap()
+    sizehint!(rows, length(table.rows))
+    for row in table.rows
+        rows[(row.node.alpha, row.node.spin)] = row
+    end
+    return rows
 end
 
-function interpolate_r(table::RTable, alpha, spin::Rational)
-    verify_table(table)
+function _node_row_map(table::RTable)::RTableRowMap
+    lock(_R_TABLE_ROW_MAP_CACHE_LOCK) do
+        return get!(_R_TABLE_ROW_MAP_CACHE, table.rows) do
+            _build_node_row_map(table)
+        end
+    end
+end
+
+"""Interpolate using a caller-supplied table map after an integrity boundary."""
+function interpolate_r_preverified(table::RTable, alpha, spin::Rational,
+                                   rows::RTableRowMap)
     weights = bilinear_weights(table.grid, alpha, spin)
-    rows = _node_row_map(table)
     field = nothing
     terms = Any[]
     margin_values = Any[]
@@ -981,6 +992,20 @@ function interpolate_r(table::RTable, alpha, spin::Rational)
     end
     return (r=total, margin=maximum(margin_values), vertices=weights)
 end
+
+"""Interpolate a table using its cached row map after a caller-owned boundary check."""
+function interpolate_r_preverified(table::RTable, alpha, spin::Rational)
+    return interpolate_r_preverified(table, alpha, spin, _node_row_map(table))
+end
+
+"""Interpolate a table after verifying its canonical content."""
+function interpolate_r(table::RTable, alpha, spin::Rational)
+    verify_table(table)
+    return interpolate_r_preverified(table, alpha, spin)
+end
+
+interpolate_r_verified(table::RTable, alpha, spin::Rational) =
+    interpolate_r(table, alpha, spin)
 
 function _perfect_integer_root(value::BigInt, degree::Int)
     value >= 0 || return nothing
@@ -1486,12 +1511,13 @@ Callbacks are explicit so tests can use synthetic data. The grid callback must
 return a `SuperRadPoint`; the low-real callback returns a Float64/Arb value in
 eV. A missing seam bound or failed table dependency returns unresolved.
 """
-function production_rate(input::RateInput, table::RTable;
-                         superrad_grid::Function,
-                         low_real_frequency::Function,
-                         w_lookup::Function,
-                         seam_discrepancy,
-                         alpha_low::Rational=ALPHA_LOW)
+function _production_rate_with_interpolator(input::RateInput, table::RTable,
+                                            interpolation::Function;
+                                            superrad_grid::Function,
+                                            low_real_frequency::Function,
+                                            w_lookup::Function,
+                                            seam_discrepancy,
+                                            alpha_low::Rational=ALPHA_LOW)
     alpha_low == ALPHA_LOW ||
         throw(Step3Error(:ALPHA_LOW_MISMATCH, "production dispatch requires frozen alpha_low=1/50"))
     if input.alpha25 < GRID_SWITCH^25
@@ -1500,7 +1526,7 @@ function production_rate(input::RateInput, table::RTable;
                               nothing, nothing, nothing, nothing, :seam_bound_unavailable)
         projected_alpha = input.alpha25 < BigRational(alpha_low)^25 ? alpha_low : input.alpha
         interp = try
-            interpolate_r(table, projected_alpha, input.spin)
+            interpolation(table, projected_alpha, input.spin)
         catch err
             err isa Step3Error || rethrow()
             return RateResult(:unresolved, :low_table, nothing, nothing, nothing,
@@ -1577,6 +1603,29 @@ function production_rate(input::RateInput, table::RTable;
                           nothing, nothing, nothing, nothing, :invalid_horizon_frequency)
     return RateResult(:finite, :superrad_grid, w_production, gamma_low, gamma_high,
                       omega_r, GRID_HALF_WIDTH, nothing, saturation, :ok)
+end
+
+function production_rate(input::RateInput, table::RTable;
+                         superrad_grid::Function,
+                         low_real_frequency::Function,
+                         w_lookup::Function,
+                         seam_discrepancy,
+                         alpha_low::Rational=ALPHA_LOW)
+    interpolation = (t, a, s) -> interpolate_r_verified(t, a, s)
+    return _production_rate_with_interpolator(input, table, interpolation;
+        superrad_grid, low_real_frequency, w_lookup, seam_discrepancy, alpha_low)
+end
+
+function production_rate_preverified(input::RateInput, table::RTable,
+                                     row_map::RTableRowMap;
+                                     superrad_grid::Function,
+                                     low_real_frequency::Function,
+                                     w_lookup::Function,
+                                     seam_discrepancy,
+                                     alpha_low::Rational=ALPHA_LOW)
+    interpolation = (t, a, s) -> interpolate_r_preverified(t, a, s, row_map)
+    return _production_rate_with_interpolator(input, table, interpolation;
+        superrad_grid, low_real_frequency, w_lookup, seam_discrepancy, alpha_low)
 end
 
 struct RowEvidence

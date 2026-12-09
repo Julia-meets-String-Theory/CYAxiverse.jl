@@ -1573,7 +1573,8 @@ end
 function _interpolate_r(table::S3.RTable, alpha, spin::Rational;
                         projection_cache=Dict{Tuple{Int,Int},S3.RTable}())
     projection = _interpolation_projection(table, alpha, spin, projection_cache)
-    return S3.interpolate_r(projection, alpha, spin)
+    return S3.interpolate_r_preverified(projection, alpha, spin,
+                                         S3._node_row_map(projection))
 end
 
 function validate_cli_args(args::AbstractVector{<:AbstractString}, grant::Symbol)
@@ -2408,15 +2409,16 @@ function _production_result(input, table, runtime_inputs, seam_discrepancy, w_lo
     else
         table
     end
-    return S3.production_rate(input, table_view, runtime_inputs.grid,
-        runtime_inputs.triangulations, runtime_inputs.fits;
+    row_map = S3._node_row_map(table_view)
+    return S3.production_rate_preverified(input, table_view, runtime_inputs.grid,
+        runtime_inputs.triangulations, runtime_inputs.fits, row_map;
         w_lookup, seam_discrepancy)
 end
 
 function _grid_reference(alpha, spin, r_g, runtime_inputs)
     try
-        return S3.superrad_grid_point(Float64(alpha), Float64(spin), Float64(r_g),
-                                      runtime_inputs.grid, runtime_inputs.triangulations)
+        return S3.superrad_grid_point_preverified(Float64(alpha), Float64(spin),
+            Float64(r_g), runtime_inputs.grid, runtime_inputs.triangulations)
     catch err
         err isa S3.Step3Error || rethrow()
         return nothing
@@ -2610,6 +2612,17 @@ function _table_low_rate(table, alpha, spin, mass::Rational;
     return carrier * interpolation.r
 end
 
+const A1_MEMORY_RECLAIM_BATCH_ROWS = 8
+
+function _release_a1_temporary_memory!()
+    GC.gc(true)
+    # BigInt-backed Arb/FLINT finalizers can make newly unreachable objects
+    # reclaimable only after the first full collection has run them.
+    GC.gc(true)
+    yield()
+    return nothing
+end
+
 function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
                            projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
                            census_rows=nothing,
@@ -2625,7 +2638,7 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
     low_side_cache = Dict{Tuple{Int,Int},S3.RTable}()
     mass = S3.PREREGISTERED_NODE_MASS_MSUN
 
-    for row in table.rows
+    for (node_index, row) in enumerate(table.rows)
         node = row.node
         input = _point_rate_input(node.alpha, node.spin, mass)
         result = rate_evaluator(input, table, runtime_inputs,
@@ -2685,13 +2698,14 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
             low_side_reconstruction=low,
             low_side_vs_fit=low_fit, low_side_vs_nlo=low_nlo, kernel_w,
             gm_omega, kernel_w_over_mu, diagnosis))
+        node_index % 16 == 0 && _release_a1_temporary_memory!()
     end
 
     replay_mu = BigInt(27)//BigInt(10)^14
     replay_point = only(filter(point -> point.mu_ev == replay_mu, runtime_inputs.mu_points))
     replay_key = S3.mu_key_for(runtime_inputs.mu_keys, replay_mu^25)
     rows = isnothing(census_rows) ? _unique_census_rows(runtime_inputs.rows) : census_rows
-    for row in rows
+    for (row_index, row) in enumerate(rows)
         input = _point_rate_input(replay_mu, row.spin, row.mass_msun;
             mu_key=replay_key, mu_point=replay_point, row_id=row.row_id)
         result = rate_evaluator(input, table, runtime_inputs,
@@ -2703,6 +2717,12 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
             status, result.w_eV, fit, "census";
             diagnosis=status == :present ? :none :
                 result.status != :finite ? result.detail : :FIT_REFERENCE_UNAVAILABLE))
+        if row_index % A1_MEMORY_RECLAIM_BATCH_ROWS == 0 || row_index == length(rows)
+            input = nothing
+            result = nothing
+            fit = nothing
+            _release_a1_temporary_memory!()
+        end
     end
     fit_check = a1_check_2(fit_comparisons, nlo_comparisons)
     return (check=fit_check, fit_comparisons, nlo_comparisons, residuals,
@@ -2791,7 +2811,6 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
                               projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
                               rate_evaluator::Function=_production_result,
                               ymap_evaluator::Function=S3.superrad_y)
-    evidence_by_mu = Vector{Vector{S3.RowEvidence}}(undef, length(runtime_inputs.mu_points))
     tallies = Any[]
     replay_evidence = nothing
     replay_key = runtime_inputs.replay_key
@@ -2828,10 +2847,15 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
             row_evidence[row_index] = _rate_row_evidence(row, input, rate;
                 ymap_evaluator)
         end
-        evidence_by_mu[mu_index] = row_evidence
+        mu_index == replay_index && (replay_evidence = row_evidence)
         push!(tallies, S3.tally_rows(row_evidence))
+        if mu_index % 8 == 0 || mu_index == length(runtime_inputs.mu_points)
+            mu_index == replay_index || empty!(row_evidence)
+            _release_a1_temporary_memory!()
+        end
     end
-    replay_evidence = evidence_by_mu[replay_index]
+    isnothing(replay_evidence) &&
+        throw(A1Error(:REPLAY_KEY_MISSING, "frozen 0.27 peV replay evidence is absent"))
     overlap_ids = _replay_node_overlap_ids(runtime_inputs.rows,
         table.node_list.nodes, runtime_inputs.replay_mu)
     overlap_diagnostic = (status="COORDINATE_ONLY", overlap_count=length(overlap_ids),
@@ -2841,7 +2865,7 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
     replay_check = a1_check_7(replay_evidence; multiplicities=ones(Int, length(replay_evidence)),
         expected_count=1838, target=47,
         overlap_ids, overlap_diagnostic, original_status="NOT_SUPPLIED_BY_V4")
-    return (check=replay_check, evidence_by_mu, tallies,
+    return (check=replay_check, replay_evidence, tallies,
             projection_cache_entries=length(projection_cache))
 end
 
@@ -3106,8 +3130,11 @@ function _check_from_record(value, expected_id::AbstractString)
                          Dict{String,Any}(String(key) => item for (key, item) in details))
 end
 
-function _check_with_phase!(recorder, output_root, id::AbstractString, action::Function)
+function _check_with_phase!(recorder, output_root, id::AbstractString,
+                            action::Function;
+                            before_record::Function=() -> nothing)
     result = with_phase!(action, recorder, id)
+    before_record()
     pair = [event for event in recorder.events if event["phase"] == id]
     starts = [event["timestamp_utc"] for event in pair if event["outcome"] == "STARTED"]
     finishes = [event["timestamp_utc"] for event in pair if event["outcome"] != "STARTED"]
@@ -3149,7 +3176,8 @@ function _evaluate_ordered_result!(recorder, output_root, phase_id::AbstractStri
                                    check_id::AbstractString,
                                    closed_reason::Base.RefValue,
                                    diagnostic_stopped::Base.RefValue{Bool},
-                                   action::Function)
+                                   action::Function;
+                                   before_result_record::Function=() -> nothing)
     result = _check_with_phase!(recorder, output_root, phase_id, () -> begin
         was_closed = !isnothing(closed_reason[])
         check_id == "A1-5" && return _check_result(check_id, :UNGATED)
@@ -3181,16 +3209,17 @@ function _evaluate_ordered_result!(recorder, output_root, phase_id::AbstractStri
                 " failed; verdict is closed and remaining checks are diagnostic")
         end
         return raw
-    end)
+    end; before_record=before_result_record)
     return result
 end
 
 function _evaluate_ordered_check!(checks::AbstractVector{A1CheckResult}, recorder,
                                   output_root, id::AbstractString,
                                   closed_reason::Base.RefValue, action::Function;
-                                  diagnostic_stopped::Base.RefValue{Bool}=Ref(false))
+                                  diagnostic_stopped::Base.RefValue{Bool}=Ref(false),
+                                  before_result_record::Function=() -> nothing)
     result = _evaluate_ordered_result!(recorder, output_root, id, id,
-        closed_reason, diagnostic_stopped, action)
+        closed_reason, diagnostic_stopped, action; before_result_record)
     push!(checks, result)
     return result
 end
@@ -3324,6 +3353,7 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
             builder_identity=code_identity.builder,
             kernel_config_identity=code_identity.kernel_config,
             kernel_job=guarded_kernel_evaluator, comparison_bits=402)
+        S3.verify_table(table)
         table_ref[] = table
         write_record!(context.output_root, "records/grant1-jobs.json", Dict(
             "schema" => "cyax-0252-a1-jobs-v1", "work_id" => WORK_ID,
@@ -3334,9 +3364,9 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
     isnothing(table) && throw(A1Error(:TABLE_BUILD_FAILED, "table build produced no table"))
 
     _phase!(recorder, "table_digest_freeze", () -> begin
-        canonical = S3.canonical_table_bytes(table)
         canonical_sha = S3.verify_table(table)
-        serialized = table_object_bytes(table)
+        canonical = copy(table.bytes)
+        serialized = copy(table.bytes)
         object_sha = _sha256_bytes(serialized)
         canonical_sha == _sha256_bytes(canonical) ||
             throw(A1Error(:TABLE_DIGEST_MISMATCH, "canonical table digest changed"))
@@ -3374,6 +3404,7 @@ function _grant1_build_and_qualify!(context, recorder::PhaseRecorder, runtime_in
             "work_id" => WORK_ID, "run_id" => context.grant["run_id"],
             "fixtures" => _fixture_qualification_records(fixtures))
         qualification[] = (record=record, fixtures=fixtures)
+        S3.verify_table(table)
         qualification_sha[] = write_record!(context.output_root,
             "records/grant1-qualification.json", record)
         nothing
@@ -3468,13 +3499,27 @@ function _tally_record(tally, ordinal::Integer, point)
         "unresolved_weight" => _json_safe(tally.unresolved_weight))
 end
 
-function _write_tallies_if_missing!(context, population_state, runtime_inputs)
+function _verify_superrad_grid_bindings(grid, triangulations)
+    S3.verify_superrad_grid_data(grid)
+    geometries = triangulations.boundary_binding === :separate_triangulations ?
+        (triangulations.wr, triangulations.wi,
+         triangulations.wr_boundary, triangulations.wi_boundary) :
+        (triangulations.wr, triangulations.wi)
+    for geometry in geometries
+        S3.verify_superrad_ordinate_binding(geometry, grid; verify_integrity=false)
+    end
+    return grid.ordered_data_sha256
+end
+
+function _write_tallies_if_missing!(context, population_state, runtime_inputs;
+                                    before_record::Function=() -> nothing)
     relative = "records/per-mu-tallies.json"
     isfile(_safe_join(context.output_root, relative)) && return nothing
     tallies = isnothing(population_state) ? Any[] : population_state.tallies
     points = isnothing(runtime_inputs) ? nothing : runtime_inputs.mu_points
     records = isnothing(points) ? Any[] :
         [_tally_record(tally, index, points[index]) for (index, tally) in enumerate(tallies)]
+    before_record()
     write_record!(context.output_root, relative, Dict(
         "schema" => "cyax-0252-a1-per-mu-tallies-v1", "work_id" => WORK_ID,
         "run_id" => context.grant["run_id"],
@@ -3492,11 +3537,35 @@ function _run_grant2!(context;
                       ymap_evaluator::Function=S3.superrad_y,
                       runtime_input_provider::Function=_load_runtime_inputs,
                       population_evidence_provider::Function=_population_evidence,
-                      check_result_stubs::AbstractDict{String,<:Function}=Dict{String,Function}())
+                      check_result_stubs::AbstractDict{String,<:Function}=Dict{String,Function}(),
+                      check_metric_hook::Union{Nothing,Function}=nothing,
+                      retained_object_hook::Union{Nothing,Function}=nothing)
     recorder = context.recorder
     runtime_inputs_ref = Ref{Any}(hasproperty(context, :runtime_inputs) ?
                                   context.runtime_inputs : nothing)
     population_state = Ref{Any}(nothing)
+    projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
+    verify_integrity! = function ()
+        S3.verify_table(context.table)
+        for projection in values(projection_cache)
+            S3.verify_table(projection)
+        end
+        runtime_inputs = runtime_inputs_ref[]
+        if !isnothing(runtime_inputs)
+            _verify_superrad_grid_bindings(runtime_inputs.grid,
+                                           runtime_inputs.triangulations)
+        end
+        return nothing
+    end
+    record_check_metric! = function (id, started_ns)
+        isnothing(check_metric_hook) && return nothing
+        elapsed_ns = time_ns() - started_ns
+        GC.gc()
+        peak_rss_bytes = Sys.maxrss()
+        post_gc_heap_bytes = Base.gc_live_bytes()
+        check_metric_hook(id, elapsed_ns, peak_rss_bytes, post_gc_heap_bytes)
+        return nothing
+    end
     try
         loaded_state = _phase!(recorder, "input_and_geometry_verification", () -> begin
             runtime_identity = hasproperty(context, :runtime_identity) ?
@@ -3516,6 +3585,7 @@ function _run_grant2!(context;
                 runtime_input_provider(context, scratch, :grant2)
             _verify_fixture_coverage(context.table, loaded,
                                      context.grant1_qualification.fixtures)
+            _verify_superrad_grid_bindings(loaded.grid, loaded.triangulations)
             write_record!(context.output_root, "records/grant2-inputs.json",
                           _runtime_inputs_record(loaded, runtime_identity))
             (runtime_identity=runtime_identity, inputs=loaded)
@@ -3524,6 +3594,7 @@ function _run_grant2!(context;
         runtime_inputs = loaded_state.inputs
         runtime_inputs_ref[] = runtime_inputs
         table_identity = _phase!(recorder, "frozen_table_digest_verification", () -> begin
+            S3.verify_table(context.table)
             canonical_path = _safe_join(dirname(dirname(abspath(context.options["--grant1-custody"]))),
                 _safe_relative_path(context.custody["table_canonical_reference"]))
             canonical_bytes = read_verified_bytes(canonical_path,
@@ -3552,18 +3623,48 @@ function _run_grant2!(context;
         checks = A1CheckResult[]
         closed_reason = Ref{Union{Nothing,String}}(nothing)
         diagnostic_stopped = Ref(false)
-        projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
         seam_state = Ref{Any}(nothing)
         fit_state = Ref{Any}(nothing)
         grid_state = Ref{Any}(nothing)
         heldout_state = Ref{Any}(nothing)
         tally_diagnostic_failure = Ref{Union{Nothing,A1Error}}(nothing)
+        retained_object_snapshot! = function (id, extra=nothing)
+            isnothing(retained_object_hook) && return nothing
+            GC.gc()
+            inputs = runtime_inputs_ref[]
+            snapshot = (
+                table=context.table,
+                projection_cache,
+                row_map_cache=S3._R_TABLE_ROW_MAP_CACHE,
+                runtime_inputs=inputs,
+                superrad_grid=isnothing(inputs) ? nothing : inputs.grid,
+                superrad_triangulations=isnothing(inputs) ? nothing : inputs.triangulations,
+                w_index=isnothing(inputs) ? nothing : inputs.w_index,
+                grant1_fixtures=context.grant1_qualification.fixtures,
+                checks,
+                seam_state=seam_state[], fit_state=fit_state[],
+                grid_state=grid_state[], heldout_state=heldout_state[],
+                population_state=population_state[],
+                recorder, recorder_events=recorder.events,
+                extra)
+            retained_object_hook(id, snapshot)
+            return nothing
+        end
         stubbed_action = (id, action) ->
             haskey(check_result_stubs, id) ? check_result_stubs[id]() : action()
-        evaluate_check = (id, action) -> _evaluate_ordered_check!(checks,
-            recorder, context.output_root, id, closed_reason,
-            () -> stubbed_action(id, action);
-            diagnostic_stopped=diagnostic_stopped)
+        evaluate_check = (id, action) -> begin
+            started_ns = isnothing(check_metric_hook) ? 0 : time_ns()
+            result = _evaluate_ordered_check!(checks, recorder, context.output_root, id,
+                closed_reason, () -> stubbed_action(id, action);
+                diagnostic_stopped=diagnostic_stopped,
+                before_result_record=() -> begin
+                    verify_integrity!()
+                    record_check_metric!(id, started_ns)
+                end)
+            retained_object_snapshot!(id, result)
+            _release_a1_temporary_memory!()
+            return result
+        end
 
         evaluate_check("A1-1", () -> begin
             expected = context.build_record["identities"]
@@ -3643,6 +3744,7 @@ function _run_grant2!(context;
                 check
             end)
 
+        nb4_started_ns = isnothing(check_metric_hook) ? 0 : time_ns()
         coverage = _evaluate_ordered_result!(recorder, context.output_root,
             "NB-4_distinct_coverage_count", "NB-4", closed_reason,
             diagnostic_stopped, () -> stubbed_action("NB-4", () -> begin
@@ -3662,7 +3764,12 @@ function _run_grant2!(context;
                 end
                 return _check_result("NB-4", :UNAVAILABLE;
                     diagnosis="A1-4 comparison evidence is incomplete")
-            end))
+            end); before_result_record=() -> begin
+                verify_integrity!()
+                record_check_metric!("NB-4", nb4_started_ns)
+            end)
+        retained_object_snapshot!("NB-4", coverage)
+        _release_a1_temporary_memory!()
 
         _phase!(recorder, "tallies", () -> begin
             tallies = isnothing(population_state[]) ? Any[] : population_state[].tallies
@@ -3690,6 +3797,7 @@ function _run_grant2!(context;
                     end
                 end
             end
+            verify_integrity!()
             write_record!(context.output_root, "records/per-mu-tallies.json", Dict(
                 "schema" => "cyax-0252-a1-per-mu-tallies-v1", "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
@@ -3705,6 +3813,7 @@ function _run_grant2!(context;
             result = joint_verdict(checks, coverage, tallies;
                 closure_reason=closed_reason[],
                 tally_diagnostic_failure=tally_diagnostic_failure[])
+            verify_integrity!()
             write_record!(context.output_root, "records/grant2-verdict.json", Dict(
                 "schema" => JOINT_VERDICT_SCHEMA, "work_id" => WORK_ID,
                 "run_id" => context.grant["run_id"],
@@ -3717,21 +3826,28 @@ function _run_grant2!(context;
                 "owner_disposition" => "PENDING"))
             result
         end)
-        _phase!(recorder, "exit", () -> _write_exit_record!(context.output_root,
-            :grant2, context.grant["run_id"], 0,
-            verdict.status == :PASS ? "COMPLETED_PASS" : "COMPLETED_FAIL");
+        _phase!(recorder, "exit", () -> begin
+            verify_integrity!()
+            _write_exit_record!(context.output_root, :grant2,
+                context.grant["run_id"], 0,
+                verdict.status == :PASS ? "COMPLETED_PASS" : "COMPLETED_FAIL")
+        end;
             exit_status=0)
         return 0
     catch err
         try
-            _write_tallies_if_missing!(context, population_state[], runtime_inputs_ref[])
+            _write_tallies_if_missing!(context, population_state[], runtime_inputs_ref[];
+                                       before_record=verify_integrity!)
         catch
         end
         if isnothing(recorder.open_phase)
             try
-                _phase!(recorder, "exit", () -> _write_exit_record!(context.output_root,
-                    :grant2, context.grant["run_id"], 1,
-                    err isa A1Error ? String(err.category) : "TECHNICAL_FAILURE");
+                _phase!(recorder, "exit", () -> begin
+                    verify_integrity!()
+                    _write_exit_record!(context.output_root, :grant2,
+                        context.grant["run_id"], 1,
+                        err isa A1Error ? String(err.category) : "TECHNICAL_FAILURE")
+                end;
                     exit_status=1)
             catch
             end

@@ -18,12 +18,82 @@ const A1S3 = A1H.S3
 const A1BR = Rational{BigInt}
 const A1_TEST_ROOT_VALUE_SENTINEL = "CENSUS_ROOT_VALUE_SENTINEL"
 aq(n::Integer, d::Integer=1) = BigInt(n)//BigInt(d)
+# A-I57 measured 1.46 MiB/call after the fix, down from about 94 MB/call.
+const A1_TEST_SERIALIZATION_LIVE_GROWTH_LIMIT = 2 * 1024^2
 const A1_TEST_FROZEN_SEAM_ALPHAS = A1BR[aq(1, 20), aq(3, 50), aq(7, 100)]
 const A1_TEST_FROZEN_PUBLIC_MASSES = A1BR[
     aq(1095393879, 10^8), aq(1566121950, 10^8), aq(2120064482, 10^8)]
 const A1_TEST_NEVER_REACHED = (args...; kwargs...) ->
     error("synthetic test reached a production Grant 2 evaluator")
+const A1_TEST_RSS_GUARD_BYTES = 4 * 1024^3
+const A1_TEST_ENFORCE_RSS_GUARD =
+    get(ENV, "CYAX252_A1_ENFORCE_RSS_GUARD", "0") == "1"
+const A1_TEST_METRICS_FILE = get(ENV, "CYAX252_A1_METRICS_FILE", "")
 sha_token(char::Char) = repeat(string(char), 64)
+
+function a1_test_old_dyadic_text(q::Rational)
+    n = BigInt(numerator(q))
+    d = BigInt(denominator(q))
+    q == 0 && return "0p0"
+    exponent = 0
+    while d > 1 && iseven(d)
+        d ÷= 2
+        exponent -= 1
+    end
+    d == 1 || throw(A1S3.Step3Error(:NON_DYADIC_SERIALIZATION,
+                                   "Arb endpoint is not an exact dyadic"))
+    while iseven(n)
+        n ÷= 2
+        exponent += 1
+    end
+    return string(n, "p", exponent)
+end
+
+mutable struct A1TestDyadicRNG
+    state::UInt64
+end
+
+function a1_test_next_u64!(rng::A1TestDyadicRNG)
+    value = rng.state
+    value = xor(value, value << 13)
+    value = xor(value, value >> 7)
+    value = xor(value, value << 17)
+    rng.state = value
+    return value
+end
+
+function a1_test_random_odd_bigint!(rng::A1TestDyadicRNG)
+    value = BigInt(0)
+    for _ in 1:8
+        value = (value << 64) + BigInt(a1_test_next_u64!(rng))
+    end
+    return value | BigInt(1)
+end
+
+function a1_test_dyadic_exponent!(rng::A1TestDyadicRNG, index::Int)
+    index == 99_999 && return 10_000
+    index == 100_000 && return -10_000
+    if index % 1_000 == 0
+        return Int(a1_test_next_u64!(rng) % UInt64(20_001)) - 10_000
+    end
+    return Int(a1_test_next_u64!(rng) % UInt64(65)) - 32
+end
+
+function a1_test_discard_canonical_serializations(table, count::Int)
+    for _ in 1:count
+        A1S3.canonical_table_bytes(table)
+    end
+    return nothing
+end
+
+function a1_test_record_metric!(record::AbstractDict)
+    isempty(A1_TEST_METRICS_FILE) && return nothing
+    open(A1_TEST_METRICS_FILE, "a") do io
+        write(io, A1S3._canonical_json_bytes(record))
+        write(io, UInt8('\n'))
+    end
+    return nothing
+end
 
 function a1_test_grant2_evaluator_keywords(; nlo_evaluator::Function=A1_TEST_NEVER_REACHED,
         fit_evaluator::Function=A1_TEST_NEVER_REACHED,
@@ -474,10 +544,12 @@ function synthetic_a1_superrad()
         A1S3._superrad_float_arrays_sha256(fits.amat1, fits.bmat1, fits.cmat1))
     points = Float64[0.0 0.6; 1.0 0.6; 0.0 0.995; 1.0 0.995]
     simplices = Int64[0 1 3; 0 3 2]
-    y = [0.0, 1.0, 0.0, 1.0]
-    spins = [0.6, 0.6, 0.995, 0.995]
-    wr = [1.0, 2.0, 1.0, 2.0]
-    wi = [-2.0, -3.0, -2.0, -3.0]
+    y_axis = collect(range(0.0, 1.0; length=320))
+    spin_axis = collect(range(0.6, 0.995; length=320))
+    y = repeat(y_axis, outer=320)
+    spins = repeat(spin_axis, inner=320)
+    wr = 1.0 .+ y .* 0.5 .+ spins .* 0.1
+    wi = -2.0 .- y .* 0.25 .- spins .* 0.1
     order_sha = A1S3._ordered_superrad_grid_sha256(y, spins, wr, wi)
     grid = A1S3.SuperRadGridData(y, spins, wr, wi, repeat("b", 64),
         order_sha, (320, 320))
@@ -492,6 +564,34 @@ function synthetic_a1_superrad()
     triangulations = A1S3.SuperRadTriangulationSet(wr_tri, wi_tri;
         boundary_binding=:shared_hull)
     return (grid, triangulations, fit_data)
+end
+
+function synthetic_a1_w_index(runtime_inputs; record_count::Int=57_500)
+    identity = A1S3.FROZEN_W_IDENTITIES
+    entries = Dict{Tuple{A1BR,Int},A1S3.WBinding}()
+    sizehint!(entries, record_count)
+    w_value = Nemo.ArbField(402)(0)
+    for (point_index, point) in enumerate(runtime_inputs.mu_points)
+        row_limit = point_index == 1 ? 520 : 518
+        for row_id in 1:row_limit
+            length(entries) == record_count && break
+            key = point.mu25_ev25
+            origin_tuple = Tuple(point.origins)
+            entry = A1S3.WBinding(:COMPLETE, key, row_id, origin_tuple, w_value, 402,
+                identity.run_record_content_sha256,
+                identity.run_record_compressed_sha256,
+                identity.results_content_sha256,
+                identity.results_compressed_sha256)
+            entries[(key, row_id)] = entry
+        end
+        length(entries) == record_count && break
+    end
+    length(entries) == record_count || error("synthetic w index has the wrong record count")
+    return A1S3.FrozenWBindingIndex(entries,
+        identity.run_record_content_sha256,
+        identity.results_content_sha256,
+        identity.run_record_compressed_sha256,
+        identity.results_compressed_sha256, record_count)
 end
 
 function evidence(compatible::Bool)
@@ -1114,8 +1214,72 @@ end
     end
 end
 
+@testset "CYAX-0252 A1 dyadic serialization equivalence" begin
+    rng = A1TestDyadicRNG(0x6a09e667f3bcc909)
+    mismatch = nothing
+    for index in 1:100_000
+        q = if index % 997 == 0
+            BigInt(0)//BigInt(1)
+        else
+            magnitude = a1_test_random_odd_bigint!(rng)
+            signed_numerator = isodd(index) ? -magnitude : magnitude
+            exponent = a1_test_dyadic_exponent!(rng, index)
+            exponent >= 0 ?
+                (signed_numerator << exponent)//BigInt(1) :
+                signed_numerator//(BigInt(1) << -exponent)
+        end
+        actual = A1S3._dyadic_text(q)
+        expected = a1_test_old_dyadic_text(q)
+        if actual != expected
+            mismatch = (index=index, q=q, actual=actual, expected=expected)
+            break
+        end
+    end
+    @test mismatch === nothing
+
+    for q in (BigInt(1)//BigInt(3), BigInt(-10)//BigInt(7),
+              BigInt(42)//BigInt(15))
+        actual_error = try
+            A1S3._dyadic_text(q)
+            nothing
+        catch err
+            err
+        end
+        expected_error = try
+            a1_test_old_dyadic_text(q)
+            nothing
+        catch err
+            err
+        end
+        @test actual_error isa A1S3.Step3Error
+        @test expected_error isa A1S3.Step3Error
+        @test actual_error.category == expected_error.category ==
+              :NON_DYADIC_SERIALIZATION
+        @test actual_error.message == expected_error.message
+    end
+end
+
 @testset "CYAX-0252 A1 synthetic fixture qualification and projection" begin
     table = synthetic_full_a1_table()
+    a1_test_discard_canonical_serializations(table, 1)
+    GC.gc(true)
+    GC.gc(true)
+    yield()
+    serialization_live_baseline = Base.gc_live_bytes()
+    prior_serialization_count = 0
+    for total_serialization_count in (1, 2, 4, 8)
+        a1_test_discard_canonical_serializations(table,
+            total_serialization_count - prior_serialization_count)
+        GC.gc(true)
+        GC.gc(true)
+        yield()
+        serialization_live = Base.gc_live_bytes()
+        retained_growth = max(0, Int(serialization_live) -
+                                Int(serialization_live_baseline))
+        growth_per_call = retained_growth / total_serialization_count
+        @test growth_per_call < A1_TEST_SERIALIZATION_LIVE_GROWTH_LIMIT
+        prior_serialization_count = total_serialization_count
+    end
     heldouts = [(id="heldout-$index", alpha=alpha, spin=spin)
         for (index, (alpha, spin)) in enumerate(
             [(alpha, spin) for alpha in A1H.A1_HELDOUT_ALPHAS
@@ -1422,6 +1586,9 @@ end
         seam_discrepancy; projection_cache=population_cache,
         rate_evaluator=population_rate_evaluator,
         ymap_evaluator=population_ymap_evaluator)
+    @test hasproperty(population, :replay_evidence)
+    @test !hasproperty(population, :evidence_by_mu)
+    @test length(population.replay_evidence) == length(population_runtime.rows)
     @test length(population.tallies) == length(population_runtime.mu_points)
     @test !isempty(population_cache)
     @test population.projection_cache_entries == length(population_cache)
@@ -2132,10 +2299,115 @@ function synthetic_a1_stubs(table, runtime_inputs)
             grid_reference_calls, ymap_evaluator, ymap_calls)
 end
 
+@testset "CYAX-0252 A1 preverified interpolation equivalence and allocation" begin
+    table = synthetic_full_a1_table()
+    alpha, spin = aq(3, 100), aq(4, 5)
+    row_map = A1S3._node_row_map(table)
+    checked_interp = A1S3.interpolate_r(table, alpha, spin)
+    fast_interp = A1S3.interpolate_r_preverified(table, alpha, spin, row_map)
+    interp_record(value) = A1H._json_safe((r=value.r, margin=value.margin,
+                                            vertices=value.vertices))
+    @test A1S3._canonical_json_bytes(interp_record(checked_interp)) ==
+          A1S3._canonical_json_bytes(interp_record(fast_interp))
+
+    cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+    projected = A1H._interpolation_projection(table, alpha, spin, cache)
+    checked_projection = A1S3.interpolate_r(projected, alpha, spin)
+    fast_projection = A1H._interpolate_r(table, alpha, spin; projection_cache=cache)
+    @test A1S3._canonical_json_bytes(interp_record(checked_projection)) ==
+          A1S3._canonical_json_bytes(interp_record(fast_projection))
+
+    field = Nemo.ArbField(402)
+    mu = field(Nemo.QQ(aq(1, 100)))
+    input = A1S3.RateInput(alpha, spin, mu, aq(1, 100)^25, 7,
+        field(Nemo.QQ(aq(1, 2))), field(Nemo.QQ(aq(1, 10000))))
+    @test input.alpha25 < A1S3.GRID_SWITCH^25
+    seam = field(Nemo.QQ(aq(1, 1000)))
+    common = (; superrad_grid=(input -> error("unused synthetic grid branch")),
+        low_real_frequency=(input -> input.mu_eV),
+        w_lookup=((key, row) -> error("unused synthetic w lookup")),
+        seam_discrepancy=seam)
+    checked_rate = A1S3.production_rate(input, table; common...)
+    fast_rate = A1S3.production_rate_preverified(input, table, row_map; common...)
+    @test A1S3._canonical_json_bytes(Dict(String(name) => A1H._json_safe(
+        getfield(checked_rate, name)) for name in fieldnames(typeof(checked_rate)))) ==
+          A1S3._canonical_json_bytes(Dict(String(name) => A1H._json_safe(
+        getfield(fast_rate, name)) for name in fieldnames(typeof(fast_rate))))
+
+    rate_record(rate) = Dict(String(name) => A1H._json_safe(getfield(rate, name))
+                             for name in fieldnames(typeof(rate)))
+    check_record(rate) = A1H._check_record(A1H._check_result("A1-2", :PASS;
+                                                              rate=rate_record(rate)))
+    @test A1S3._canonical_json_bytes(check_record(checked_rate)) ==
+          A1S3._canonical_json_bytes(check_record(fast_rate))
+    row = (mass_msun=aq(1), spin, row_id=7)
+    ymap = (alpha, spin) -> (y=0.5,)
+    checked_evidence = A1H._rate_row_evidence(row, input, checked_rate;
+                                              ymap_evaluator=ymap)
+    fast_evidence = A1H._rate_row_evidence(row, input, fast_rate;
+                                           ymap_evaluator=ymap)
+    checked_tally = A1S3.tally_rows([checked_evidence])
+    fast_tally = A1S3.tally_rows([fast_evidence])
+    tally_point = (mu25_ev25=input.mu25_eV25,)
+    @test A1S3._canonical_json_bytes(A1H._tally_record(checked_tally, 1, tally_point)) ==
+          A1S3._canonical_json_bytes(A1H._tally_record(fast_tally, 1, tally_point))
+
+    A1S3.interpolate_r_preverified(table, alpha, spin, row_map)
+    GC.gc()
+    allocation_bytes = @allocated A1S3.interpolate_r_preverified(table, alpha, spin, row_map)
+    @test allocation_bytes <= 16 * 1024
+    println("A-I53 interpolate_r_preverified allocation_bytes=", allocation_bytes)
+end
+
+@testset "CYAX-0252 A1 mutations fail before check records" begin
+    a1_test_with_persistent_tempdir(CYAX252_A1_TMPDIR) do root
+        function assert_boundary_failure(label, mutate, verify, expected)
+            output_root = joinpath(root, label)
+            recorder = A1H.begin_phase_log(output_root, "grant2", string("synthetic-", label))
+            failure = try
+                A1H._check_with_phase!(recorder, output_root, "A1-1",
+                    () -> (mutate(); A1H._check_result("A1-1", :PASS));
+                    before_record=verify)
+                nothing
+            catch err
+                err
+            end
+            @test failure isa A1S3.Step3Error
+            @test failure isa A1S3.Step3Error && failure.category == expected
+            @test !isfile(joinpath(output_root, "checks", "A1-1.json"))
+        end
+
+        table = synthetic_a1_table()
+        assert_boundary_failure("table-mutation",
+            () -> (table.bytes[1] ⊻= 0x01), () -> A1S3.verify_table(table),
+            :TABLE_CONTENT_CHANGED)
+
+        projection_table = synthetic_a1_table()
+        projection_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+        A1H._interpolation_projection(projection_table, aq(3, 20), aq(11, 20),
+                                      projection_cache)
+        projection = only(values(projection_cache))
+        assert_boundary_failure("projection-mutation",
+            () -> (projection.bytes[1] ⊻= 0x01),
+            () -> foreach(A1S3.verify_table, values(projection_cache)),
+            :TABLE_CONTENT_CHANGED)
+
+        grid, triangulations, _ = synthetic_a1_superrad()
+        assert_boundary_failure("grid-mutation",
+            () -> (grid.wr[1] += 1.0),
+            () -> A1H._verify_superrad_grid_bindings(grid, triangulations),
+            :SUPERRAD_DATA_MUTATED)
+    end
+end
+
 @testset "CYAX-0252 A1 synthetic end-to-end grant orchestration" begin
     runtime_inputs = synthetic_a1_end_to_end_inputs()
     synthetic_build_mu25_values = Set(point.mu25_ev25 for point in runtime_inputs.mu_points)
     @test length(synthetic_build_mu25_values) == 111
+    @test length(runtime_inputs.rows) == 1838
+    @test runtime_inputs.grid.shape == (320, 320)
+    @test length(runtime_inputs.grid.wr) == 320 * 320
+    @test length(runtime_inputs.grid.wi) == 320 * 320
     @test runtime_inputs.replay_key.mu25_eV25 in synthetic_build_mu25_values
     @test runtime_inputs.census_root_value_sentinel == A1_TEST_ROOT_VALUE_SENTINEL
 
@@ -2151,11 +2423,27 @@ end
         grant1_context = synthetic_a1_context(root, runtime_inputs, :grant1,
                                                "synthetic-a-i23-grant1")
         calls1 = synthetic_a1_stubs(synthetic_a1_table(), runtime_inputs)
+        GC.gc()
+        grant1_started_ns = time_ns()
         grant1_status = A1H._run_grant1!(grant1_context;
             kernel_evaluator=calls1.kernel_evaluator,
             runtime_input_provider=(context, scratch, grant) -> runtime_inputs,
             r_table_grid=runtime_inputs.r_table_grid)
+        grant1_elapsed_ns = time_ns() - grant1_started_ns
+        GC.gc()
+        grant1_peak_rss_bytes = Sys.maxrss()
+        grant1_live_heap_bytes = Base.gc_live_bytes()
+        (!A1_TEST_ENFORCE_RSS_GUARD || grant1_peak_rss_bytes <= A1_TEST_RSS_GUARD_BYTES) ||
+            error("synthetic Grant 1 rehearsal tripped the 4 GB RSS guard")
+        a1_test_record_metric!(Dict("stage" => "grant1_build_and_qualification",
+            "wall_time_ns" => grant1_elapsed_ns,
+            "peak_rss_bytes" => grant1_peak_rss_bytes,
+            "post_gc_live_heap_bytes" => grant1_live_heap_bytes,
+            "rss_guard_bytes" => A1_TEST_RSS_GUARD_BYTES,
+            "node_count" => 77, "fixture_count" => 100))
         @test grant1_status == 0
+        @test !A1_TEST_ENFORCE_RSS_GUARD ||
+              grant1_peak_rss_bytes <= A1_TEST_RSS_GUARD_BYTES
         @test calls1.kernel_calls[] == 4 * (77 + 100)
         @test isfile(joinpath(grant1_context.ledger_root,
             "team-evidence", "step3", "a1", "attempts",
@@ -2185,6 +2473,13 @@ end
         table = A1H.load_verified_table(read(table_path),
             custody["table_object_sha256"], custody["table_canonical_sha256"])
 
+        if A1_TEST_ENFORCE_RSS_GUARD
+            runtime_inputs = merge(runtime_inputs,
+                (w_index=synthetic_a1_w_index(runtime_inputs),))
+            @test length(runtime_inputs.w_index.entries) == 57_500
+        else
+            @test isempty(runtime_inputs.w_index.entries)
+        end
         stubs = synthetic_a1_stubs(table, runtime_inputs)
         provider = (context, scratch, grant) -> begin
             @test isdir(scratch)
@@ -2293,6 +2588,20 @@ end
         pass_context = synthetic_a1_grant2_context(root, runtime_inputs, grant1,
                                                     "synthetic-a-i23-grant2-pass")
         pass_stubs = synthetic_a1_stubs(pass_context.table, runtime_inputs)
+        grant2_metrics = NamedTuple[]
+        check_metric_hook = A1_TEST_ENFORCE_RSS_GUARD ?
+          ((id, elapsed_ns, peak_rss_bytes, post_gc_heap_bytes) -> begin
+            (!A1_TEST_ENFORCE_RSS_GUARD || peak_rss_bytes <= A1_TEST_RSS_GUARD_BYTES) ||
+                error("synthetic Grant 2 rehearsal tripped the 4 GB RSS guard at $id")
+            metric = (stage="grant2_check", check_id=String(id),
+                wall_time_ns=elapsed_ns, peak_rss_bytes,
+                post_gc_live_heap_bytes=post_gc_heap_bytes,
+                rss_guard_bytes=A1_TEST_RSS_GUARD_BYTES)
+            push!(grant2_metrics, metric)
+            a1_test_record_metric!(Dict{String,Any}(String(key) => value
+                for (key, value) in pairs(metric)))
+            nothing
+          end) : nothing
         pass_status = A1H._run_grant2!(pass_context;
             a1_test_grant2_evaluator_keywords(
                 nlo_evaluator=pass_stubs.nlo_evaluator,
@@ -2301,8 +2610,17 @@ end
                 grid_reference=pass_stubs.grid_reference,
                 seam_discrepancy_evaluator=A1H._seam_discrepancy,
                 ymap_evaluator=pass_stubs.ymap_evaluator)...,
-            runtime_input_provider=provider)
+            runtime_input_provider=provider,
+            check_metric_hook)
         @test pass_status == 0
+        if A1_TEST_ENFORCE_RSS_GUARD
+            @test length(grant2_metrics) == 9
+            @test Set(metric.check_id for metric in grant2_metrics) ==
+                  Set(("A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A1-6",
+                       "A1-7", "A1-8", "NB-4"))
+        else
+            @test isempty(grant2_metrics)
+        end
         checks = A1S3.parse_step3_json(read(joinpath(pass_context.output_root,
             "records", "grant2-verdict.json")))["checks"]
         @test checks["A1-1"]["status"] == "PASS"
@@ -2341,6 +2659,29 @@ end
         @test !occursin(A1_TEST_ROOT_VALUE_SENTINEL, pass_text)
         pass_ledger_text = synthetic_a1_record_text(pass_context.ledger_root)
         @test !occursin(root, pass_ledger_text)
+
+        final_mutation_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i53-final-check-table-mutation")
+        final_mutation_stubs = Dict{String,Function}(
+            id => (() -> A1H._check_result(id, id == "A1-5" ? :UNGATED : :PASS))
+            for id in ("A1-1", "A1-2", "A1-3", "A1-4", "A1-5", "A1-6", "A1-7", "NB-4"))
+        final_mutation_stubs["A1-8"] = () -> begin
+            final_mutation_context.table.bytes[1] ⊻= 0x01
+            A1H._check_result("A1-8", :PASS)
+        end
+        final_mutation_failure = try
+            A1H._run_grant2!(final_mutation_context;
+                runtime_input_provider=provider,
+                check_result_stubs=final_mutation_stubs)
+            nothing
+        catch err
+            err
+        end
+        @test final_mutation_failure isa A1S3.Step3Error
+        @test final_mutation_failure isa A1S3.Step3Error &&
+              final_mutation_failure.category == :TABLE_CONTENT_CHANGED
+        @test !isfile(joinpath(final_mutation_context.output_root, "checks", "A1-8.json"))
+        @test !isfile(joinpath(final_mutation_context.output_root, "records", "grant2-exit.json"))
 
         closure_stubs = Dict{String,Function}(
             "A1-1" => () -> A1H._check_result("A1-1", :PASS),
