@@ -18,7 +18,9 @@ const A1S3 = A1H.S3
 const A1BR = Rational{BigInt}
 const A1_TEST_ROOT_VALUE_SENTINEL = "CENSUS_ROOT_VALUE_SENTINEL"
 aq(n::Integer, d::Integer=1) = BigInt(n)//BigInt(d)
-# A-I57 measured 1.46 MiB/call after the fix, down from about 94 MB/call.
+# Coordinator direction #2083: keep the 2 MiB/call regression alarm. The fix
+# measured 1.46 MiB/call, down from about 94 MB/call; gc_live_bytes is an alarm
+# only, not an RSS or acceptance measurement.
 const A1_TEST_SERIALIZATION_LIVE_GROWTH_LIMIT = 2 * 1024^2
 const A1_TEST_FROZEN_SEAM_ALPHAS = A1BR[aq(1, 20), aq(3, 50), aq(7, 100)]
 const A1_TEST_FROZEN_PUBLIC_MASSES = A1BR[
@@ -2682,6 +2684,193 @@ end
               final_mutation_failure.category == :TABLE_CONTENT_CHANGED
         @test !isfile(joinpath(final_mutation_context.output_root, "checks", "A1-8.json"))
         @test !isfile(joinpath(final_mutation_context.output_root, "records", "grant2-exit.json"))
+
+        mutation_check_ids = ("A1-1", "A1-2", "A1-3", "A1-4", "A1-5",
+                              "A1-6", "A1-7", "A1-8", "NB-4")
+        function mutation_check_stubs(real_checks)
+            return Dict{String,Function}(id => (() -> A1H._check_result(
+                id, id == "A1-5" ? :UNGATED : :PASS))
+                for id in mutation_check_ids if !(id in real_checks))
+        end
+        function run_guarded_mutation(context, real_checks;
+                                      nlo_evaluator=pass_stubs.nlo_evaluator,
+                                      rate_evaluator=pass_stubs.rate_evaluator,
+                                      grid_reference=pass_stubs.grid_reference,
+                                      low_side_projection_cache=nothing)
+            try
+                A1H._run_grant2!(context;
+                    nlo_evaluator,
+                    fit_evaluator=pass_stubs.fit_evaluator,
+                    rate_evaluator, grid_reference,
+                    seam_discrepancy_evaluator=A1H._seam_discrepancy,
+                    ymap_evaluator=pass_stubs.ymap_evaluator,
+                    runtime_input_provider=provider,
+                    check_result_stubs=mutation_check_stubs(real_checks),
+                    low_side_projection_cache)
+            catch err
+                return err
+            end
+            return nothing
+        end
+        function assert_guarded_mutation(context, check_id, expected, failure)
+            @test failure isa A1S3.Step3Error
+            @test failure isa A1S3.Step3Error && failure.category == expected
+            @test !isfile(joinpath(context.output_root, "checks", string(check_id, ".json")))
+        end
+
+        # The actual Grant 2 path must check mutable input bindings after A1-3.
+        grid_mutation_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i58-a1-3-grid-mutation")
+        original_wr = copy(runtime_inputs.grid.wr)
+        grid_lookups = Ref(0)
+        grid_mutating_reference = (alpha, spin, r_g, inputs) -> begin
+            result = pass_stubs.grid_reference(alpha, spin, r_g, inputs)
+            grid_lookups[] += 1
+            grid_lookups[] == 1 && (inputs.grid.wr[1] += 1.0)
+            result
+        end
+        grid_mutation_failure = try
+            run_guarded_mutation(grid_mutation_context, ("A1-3",);
+                grid_reference=grid_mutating_reference)
+        finally
+            runtime_inputs.grid.wr .= original_wr
+        end
+        @test grid_lookups[] > 1
+        assert_guarded_mutation(grid_mutation_context, "A1-3",
+            :SUPERRAD_DATA_MUTATED, grid_mutation_failure)
+
+        # The same real Grant 2 boundary must detect a mutated triangulation.
+        triangulation_mutation_context = synthetic_a1_grant2_context(root,
+            runtime_inputs, grant1, "synthetic-a-i58-a1-3-triangulation-mutation")
+        original_simplex = runtime_inputs.triangulations.wr.simplices[1, 1]
+        triangulation_lookups = Ref(0)
+        triangulation_mutating_reference = (alpha, spin, r_g, inputs) -> begin
+            result = pass_stubs.grid_reference(alpha, spin, r_g, inputs)
+            triangulation_lookups[] += 1
+            if triangulation_lookups[] == 1
+                inputs.triangulations.wr.simplices[1, 1] =
+                    original_simplex == 0 ? UInt64(1) : UInt64(0)
+            end
+            result
+        end
+        triangulation_mutation_failure = try
+            run_guarded_mutation(triangulation_mutation_context, ("A1-3",);
+                grid_reference=triangulation_mutating_reference)
+        finally
+            runtime_inputs.triangulations.wr.simplices[1, 1] = original_simplex
+        end
+        @test triangulation_lookups[] > 0
+        assert_guarded_mutation(triangulation_mutation_context, "A1-3",
+            :SUPERRAD_DATA_MUTATED, triangulation_mutation_failure)
+
+        # A1-3 creates low-side projections; A1-4 must reject a mutated reused row.
+        function expected_a14_rate_calls(context)
+            membership = A1H.frozen_a1_memberships(context.table.node_list.nodes,
+                runtime_inputs.heldouts; presence_by_coordinate=Dict(
+                    (node.alpha, node.spin) => :present
+                    for node in context.table.node_list.nodes))
+            return count(membership.a1_4_grid) do coordinate
+                row = A1H._fixture_row(context.table,
+                    context.grant1_qualification.fixtures, coordinate)
+                row.status == :QUALIFIED
+            end
+        end
+        function make_a14_rate_mutator(context, mutate!;
+                                       reuse_seam_projection::Bool=false)
+            expected = expected_a14_rate_calls(context)
+            calls = Ref(0)
+            reused_projection = Ref{Union{Nothing,A1S3.RTable}}(nothing)
+            rate = (input, table, inputs, discrepancy, lookup; projection_cache) -> begin
+                if reuse_seam_projection && isnothing(reused_projection[])
+                    a13_projection_ids = Set(objectid(projection)
+                        for projection in values(projection_cache))
+                    for alpha in A1H.A1_SEAM_ALPHAS, spin in A1H.A1_SPINS
+                        projection = A1H._interpolation_projection(table, alpha,
+                            spin, projection_cache)
+                        if objectid(projection) in a13_projection_ids
+                            A1H._table_low_rate(table, alpha, spin,
+                                A1S3.PREREGISTERED_NODE_MASS_MSUN;
+                                projection_cache)
+                            reused_projection[] = projection
+                            break
+                        end
+                    end
+                end
+                result = pass_stubs.rate_evaluator(input, table, inputs,
+                    discrepancy, lookup; projection_cache)
+                calls[] += 1
+                if calls[] == expected
+                    mutate!(context, reused_projection[])
+                end
+                result
+            end
+            return rate, calls, expected, reused_projection
+        end
+
+        table_row_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i58-a1-4-table-row-mutation")
+        table_row_rate, table_row_calls, table_row_expected, _ =
+            make_a14_rate_mutator(table_row_context,
+                (context, _) -> (context.table.rows[1] = context.table.rows[2]))
+        table_row_failure = run_guarded_mutation(table_row_context,
+            ("A1-3", "A1-4"); rate_evaluator=table_row_rate)
+        @test table_row_calls[] == table_row_expected
+        assert_guarded_mutation(table_row_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, table_row_failure)
+
+        projection_row_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i58-a1-4-projection-row-mutation")
+        projection_row_rate, projection_row_calls, projection_row_expected,
+            reused_projection = make_a14_rate_mutator(projection_row_context,
+                (_, projection) -> begin
+                    isnothing(projection) && error("A1-4 did not reuse an A1-3 projection")
+                    projection.rows[1] = projection.rows[2]
+                end; reuse_seam_projection=true)
+        projection_row_failure = run_guarded_mutation(projection_row_context,
+            ("A1-3", "A1-4"); rate_evaluator=projection_row_rate)
+        @test projection_row_calls[] == projection_row_expected
+        @test !isnothing(reused_projection[])
+        assert_guarded_mutation(projection_row_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, projection_row_failure)
+
+        row_map_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i58-a1-4-row-map-mutation")
+        row_map_rate, row_map_calls, row_map_expected, _ =
+            make_a14_rate_mutator(row_map_context, (context, _) -> begin
+                row_map = A1S3._node_row_map(context.table)
+                key = first(keys(row_map))
+                original = row_map[key]
+                replacement = first(row for row in values(row_map) if row !== original)
+                row_map[key] = replacement
+            end)
+        row_map_failure = run_guarded_mutation(row_map_context,
+            ("A1-3", "A1-4"); rate_evaluator=row_map_rate)
+        @test row_map_calls[] == row_map_expected
+        assert_guarded_mutation(row_map_context, "A1-4",
+            :TABLE_CONTENT_CHANGED, row_map_failure)
+
+        # A1-2 checks its separate low-side cache at the real Grant 2 boundary.
+        a12_projection_context = synthetic_a1_grant2_context(root, runtime_inputs,
+            grant1, "synthetic-a-i58-a1-2-projection-row-mutation")
+        a12_low_side_cache = Dict{Tuple{Int,Int},A1S3.RTable}()
+        a12_mutated = Ref(false)
+        final_node_id = last(a12_projection_context.table.rows).node.id
+        a12_nlo = (node, mass) -> begin
+            if !a12_mutated[] && node.id == final_node_id
+                isempty(a12_low_side_cache) &&
+                    error("A1-2 did not create a low-side projection")
+                projection = first(values(a12_low_side_cache))
+                projection.rows[1] = projection.rows[2]
+                a12_mutated[] = true
+            end
+            1.0
+        end
+        a12_projection_failure = run_guarded_mutation(a12_projection_context,
+            ("A1-3", "A1-2"); nlo_evaluator=a12_nlo,
+            low_side_projection_cache=a12_low_side_cache)
+        @test a12_mutated[]
+        assert_guarded_mutation(a12_projection_context, "A1-2",
+            :TABLE_CONTENT_CHANGED, a12_projection_failure)
 
         closure_stubs = Dict{String,Function}(
             "A1-1" => () -> A1H._check_result("A1-1", :PASS),

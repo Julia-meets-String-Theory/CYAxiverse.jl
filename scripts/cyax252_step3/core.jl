@@ -472,7 +472,6 @@ end
 
 const RTableRowMap = Dict{Tuple{BigRational,BigRational},NodeBuildResult}
 const _R_TABLE_ROW_MAP_CACHE = WeakKeyDict{Vector{NodeBuildResult},RTableRowMap}()
-const _R_TABLE_ROW_MAP_CACHE_LOCK = ReentrantLock()
 
 _arb(field::Nemo.ArbField, x::Nemo.ArbFieldElem) = field(x)
 _arb(field::Nemo.ArbField, x::Rational) = field(Nemo.QQ(x))
@@ -717,6 +716,9 @@ function _dyadic_text(q::Rational)
     n = numerator(q)
     d = denominator(q)
     q == 0 && return "0p0"
+    d > 0 ||
+        throw(Step3Error(:NON_DYADIC_SERIALIZATION,
+                         "Arb endpoint is not an exact dyadic"))
     denominator_power = trailing_zeros(d)
     (d >> denominator_power) == 1 ||
         throw(Step3Error(:NON_DYADIC_SERIALIZATION,
@@ -961,11 +963,24 @@ function _build_node_row_map(table::RTable)::RTableRowMap
 end
 
 function _node_row_map(table::RTable)::RTableRowMap
-    lock(_R_TABLE_ROW_MAP_CACHE_LOCK) do
-        return get!(_R_TABLE_ROW_MAP_CACHE, table.rows) do
-            _build_node_row_map(table)
-        end
+    return get!(_R_TABLE_ROW_MAP_CACHE, table.rows) do
+        _build_node_row_map(table)
     end
+end
+
+function _verify_node_row_map(table::RTable)
+    row_map = get(_R_TABLE_ROW_MAP_CACHE, table.rows, nothing)
+    isnothing(row_map) && return nothing
+    length(row_map) == length(table.rows) ||
+        throw(Step3Error(:TABLE_CONTENT_CHANGED,
+                         "cached R-table row map differs from verified rows"))
+    for row in table.rows
+        key = (row.node.alpha, row.node.spin)
+        get(row_map, key, nothing) === row ||
+            throw(Step3Error(:TABLE_CONTENT_CHANGED,
+                             "cached R-table row map differs from verified rows"))
+    end
+    return nothing
 end
 
 """Interpolate using a caller-supplied table map after an integrity boundary."""
@@ -1003,9 +1018,6 @@ function interpolate_r(table::RTable, alpha, spin::Rational)
     verify_table(table)
     return interpolate_r_preverified(table, alpha, spin)
 end
-
-interpolate_r_verified(table::RTable, alpha, spin::Rational) =
-    interpolate_r(table, alpha, spin)
 
 function _perfect_integer_root(value::BigInt, degree::Int)
     value >= 0 || return nothing
@@ -1611,7 +1623,7 @@ function production_rate(input::RateInput, table::RTable;
                          w_lookup::Function,
                          seam_discrepancy,
                          alpha_low::Rational=ALPHA_LOW)
-    interpolation = (t, a, s) -> interpolate_r_verified(t, a, s)
+    interpolation = (t, a, s) -> interpolate_r(t, a, s)
     return _production_rate_with_interpolator(input, table, interpolation;
         superrad_grid, low_real_frequency, w_lookup, seam_discrepancy, alpha_low)
 end

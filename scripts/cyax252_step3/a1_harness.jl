@@ -2293,11 +2293,32 @@ function _record_as_json(value)
     return safe
 end
 
-function _point_rate_input(alpha, spin::Rational, mass::Rational;
-                           mu_key=nothing, mu_point=nothing, row_id::Integer=1)
-    field = Nemo.ArbField(402)
-    exact_mass = BigRational(BigInt(numerator(mass)), BigInt(denominator(mass)))
+struct _A1PointRateFactors
+    mass_msun::BigRational
+    r_g::BigRational
+    r_g25::BigRational
+end
+
+function _a1_point_rate_factors(mass::Rational)
+    exact_mass = mass isa BigRational ? mass :
+        BigRational(BigInt(numerator(mass)), BigInt(denominator(mass)))
     r_g = WP.c13_g_ev_inverse_per_msun() * exact_mass
+    return _A1PointRateFactors(exact_mass, r_g, r_g^25)
+end
+
+function _point_rate_input(alpha, spin::Rational, mass::Rational;
+                           mu_key=nothing, mu_point=nothing, row_id::Integer=1,
+                           rate_factors::Union{Nothing,_A1PointRateFactors}=nothing)
+    field = Nemo.ArbField(402)
+    exact_mass, r_g, r_g25 = if isnothing(rate_factors)
+        normalized_mass = mass isa BigRational ? mass :
+            BigRational(BigInt(numerator(mass)), BigInt(denominator(mass)))
+        (normalized_mass, WP.c13_g_ev_inverse_per_msun() * normalized_mass, nothing)
+    else
+        rate_factors.mass_msun == mass ||
+            throw(ArgumentError("point-rate factors do not match mass_msun"))
+        (rate_factors.mass_msun, rate_factors.r_g, rate_factors.r_g25)
+    end
     r_g_ball = field(Nemo.QQ(r_g))
     s_ball = field(Nemo.QQ(spin))
     omega_h = s_ball / (2 * r_g_ball * (1 + sqrt(1 - s_ball^2)))
@@ -2312,10 +2333,10 @@ function _point_rate_input(alpha, spin::Rational, mass::Rational;
     end
     mu = WP.mu_from_mu25(field, mu_key.mu25_eV25;
                           mu_ev=isnothing(mu_point) ? nothing : mu_point.mu_ev)
-    alpha25 = mu_key.mu25_eV25 * r_g^25
+    alpha25 = mu_key.mu25_eV25 * (isnothing(r_g25) ? r_g^25 : r_g25)
     alpha_ball = r_g_ball * mu
     return S3.rate_input_from_mu_key(alpha_ball, spin, mu, mu_key, row_id,
-        omega_h, threshold; mass_msun=exact_mass, alpha25_eV25=alpha25)
+        omega_h, threshold; alpha25_eV25=alpha25)
 end
 
 _a1_production_kernel_evaluator(node, job, context) =
@@ -2625,6 +2646,7 @@ end
 
 function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
                            projection_cache=Dict{Tuple{Int,Int},S3.RTable}(),
+                           low_side_cache=Dict{Tuple{Int,Int},S3.RTable}(),
                            census_rows=nothing,
                            nlo_evaluator::Function=_nlo_node_value,
                            fit_evaluator::Function=_fit_rate,
@@ -2635,7 +2657,6 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
     fit_comparisons = A1RateComparison[]
     nlo_comparisons = A1RateComparison[]
     residuals = A1NodeResidual[]
-    low_side_cache = Dict{Tuple{Int,Int},S3.RTable}()
     mass = S3.PREREGISTERED_NODE_MASS_MSUN
 
     for (node_index, row) in enumerate(table.rows)
@@ -2718,9 +2739,6 @@ function _a1_fit_and_nodes(context, runtime_inputs, seam_discrepancy;
             diagnosis=status == :present ? :none :
                 result.status != :finite ? result.detail : :FIT_REFERENCE_UNAVAILABLE))
         if row_index % A1_MEMORY_RECLAIM_BATCH_ROWS == 0 || row_index == length(rows)
-            input = nothing
-            result = nothing
-            fit = nothing
             _release_a1_temporary_memory!()
         end
     end
@@ -2819,13 +2837,16 @@ function _population_evidence(runtime_inputs, table, seam_discrepancy;
     isnothing(replay_index) && throw(A1Error(:REPLAY_KEY_MISSING,
                                                "frozen 0.27 peV replay is absent"))
     w_lookup = S3.production_w_lookup(runtime_inputs.w_index)
+    rate_factors = [_a1_point_rate_factors(row.mass_msun)
+                    for row in runtime_inputs.rows]
     for (mu_index, point) in enumerate(runtime_inputs.mu_points)
         key = S3.mu_key_for(runtime_inputs.mu_keys, point.mu25_ev25)
         row_evidence = Vector{S3.RowEvidence}(undef, length(runtime_inputs.rows))
         for (row_index, row) in enumerate(runtime_inputs.rows)
             input = try
                 _point_rate_input(point.mu25_ev25, row.spin, row.mass_msun;
-                    mu_key=key, mu_point=point, row_id=row.row_id)
+                    mu_key=key, mu_point=point, row_id=row.row_id,
+                    rate_factors=rate_factors[row_index])
             catch err
                 err isa ArgumentError || err isa S3.Step3Error || rethrow()
                 row_evidence[row_index] = _unavailable_evidence(row, :input_unavailable)
@@ -3508,6 +3529,7 @@ function _verify_superrad_grid_bindings(grid, triangulations)
     for geometry in geometries
         S3.verify_superrad_ordinate_binding(geometry, grid; verify_integrity=false)
     end
+    S3.verify_superrad_triangulation_set(triangulations)
     return grid.ordered_data_sha256
 end
 
@@ -3539,16 +3561,23 @@ function _run_grant2!(context;
                       population_evidence_provider::Function=_population_evidence,
                       check_result_stubs::AbstractDict{String,<:Function}=Dict{String,Function}(),
                       check_metric_hook::Union{Nothing,Function}=nothing,
-                      retained_object_hook::Union{Nothing,Function}=nothing)
+                      low_side_projection_cache::Union{Nothing,
+                          Dict{Tuple{Int,Int},S3.RTable}}=nothing)
     recorder = context.recorder
     runtime_inputs_ref = Ref{Any}(hasproperty(context, :runtime_inputs) ?
                                   context.runtime_inputs : nothing)
     population_state = Ref{Any}(nothing)
     projection_cache = Dict{Tuple{Int,Int},S3.RTable}()
+    low_side_projection_cache = isnothing(low_side_projection_cache) ?
+        Dict{Tuple{Int,Int},S3.RTable}() : low_side_projection_cache
     verify_integrity! = function ()
         S3.verify_table(context.table)
-        for projection in values(projection_cache)
-            S3.verify_table(projection)
+        S3._verify_node_row_map(context.table)
+        for cache in (projection_cache, low_side_projection_cache)
+            for projection in values(cache)
+                S3.verify_table(projection)
+                S3._verify_node_row_map(projection)
+            end
         end
         runtime_inputs = runtime_inputs_ref[]
         if !isnothing(runtime_inputs)
@@ -3628,28 +3657,6 @@ function _run_grant2!(context;
         grid_state = Ref{Any}(nothing)
         heldout_state = Ref{Any}(nothing)
         tally_diagnostic_failure = Ref{Union{Nothing,A1Error}}(nothing)
-        retained_object_snapshot! = function (id, extra=nothing)
-            isnothing(retained_object_hook) && return nothing
-            GC.gc()
-            inputs = runtime_inputs_ref[]
-            snapshot = (
-                table=context.table,
-                projection_cache,
-                row_map_cache=S3._R_TABLE_ROW_MAP_CACHE,
-                runtime_inputs=inputs,
-                superrad_grid=isnothing(inputs) ? nothing : inputs.grid,
-                superrad_triangulations=isnothing(inputs) ? nothing : inputs.triangulations,
-                w_index=isnothing(inputs) ? nothing : inputs.w_index,
-                grant1_fixtures=context.grant1_qualification.fixtures,
-                checks,
-                seam_state=seam_state[], fit_state=fit_state[],
-                grid_state=grid_state[], heldout_state=heldout_state[],
-                population_state=population_state[],
-                recorder, recorder_events=recorder.events,
-                extra)
-            retained_object_hook(id, snapshot)
-            return nothing
-        end
         stubbed_action = (id, action) ->
             haskey(check_result_stubs, id) ? check_result_stubs[id]() : action()
         evaluate_check = (id, action) -> begin
@@ -3661,7 +3668,6 @@ function _run_grant2!(context;
                     verify_integrity!()
                     record_check_metric!(id, started_ns)
                 end)
-            retained_object_snapshot!(id, result)
             _release_a1_temporary_memory!()
             return result
         end
@@ -3695,7 +3701,8 @@ function _run_grant2!(context;
                     return _check_result("A1-2", :UNAVAILABLE;
                         diagnosis="Grant 2 A1-3 discrepancy is unavailable")
                 fit_state[] = _a1_fit_and_nodes(context, runtime_inputs,
-                    seam.discrepancy; projection_cache, nlo_evaluator,
+                    seam.discrepancy; projection_cache,
+                    low_side_cache=low_side_projection_cache, nlo_evaluator,
                     fit_evaluator, rate_evaluator)
                 fit_state[].check
             end)
@@ -3768,7 +3775,6 @@ function _run_grant2!(context;
                 verify_integrity!()
                 record_check_metric!("NB-4", nb4_started_ns)
             end)
-        retained_object_snapshot!("NB-4", coverage)
         _release_a1_temporary_memory!()
 
         _phase!(recorder, "tallies", () -> begin
