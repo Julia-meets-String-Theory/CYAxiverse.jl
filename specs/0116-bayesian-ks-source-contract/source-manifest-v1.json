@@ -1,0 +1,293 @@
+{
+  "schema_version": "1.0.0",
+  "manifest_id": "CYAX-0116-source-manifest-v1",
+  "status": "draft",
+  "retrieved_at_utc": "2026-11-18",
+  "paper": {
+    "identifier": "arXiv:2512.00144v1",
+    "title": "Bayesian inference on Calabi-Yau moduli spaces and the axiverse: experimental data meets string theory",
+    "version_submitted_at_utc": "2025-11-28T19:00:00Z",
+    "source_url": "https://arxiv.org/abs/2512.00144v1",
+    "archive_name": "arXiv-2512.00144v1.tar.gz",
+    "archive_sha256": "e80d5707bd1da06d1312d44e0362941b66f9c8cc88d4a06962fbb7b1ef93a43b",
+    "owner_approval_url": "https://github.com/Julia-meets-String-Theory/CYAxiverse.jl/issues/116#issuecomment-5556548484",
+    "verified_local_match": true,
+    "archive_content_classes": [
+      "TeX source",
+      "bibliography",
+      "TeX style",
+      "paper figures"
+    ],
+    "archive_contains_companion_code": false,
+    "archive_contains_raw_analysis_data": false,
+    "paper_companion_locator": "main_PRD.tex lines 136 (abstract), 185 (end of Sec. I), and 539 (Sec. V.A footnote 13) name the companion repository URL; no commit or tag is pinned.",
+    "figure_artifacts": [
+      {
+        "id": "FRST105-fig17-corner-plot",
+        "path": "figs/corner_QCD_FRST105_divisors_2_6.pdf",
+        "sha256": "a581d26b87c46034f44f87dc8a448904003bed68fc3bd41760f04838b93d24ee",
+        "status": "plot_without_tabulated_data"
+      },
+      {
+        "id": "FRST105-fig18-posterior-histograms",
+        "path": "figs/logprob_hists_FRST105_QCDdivisors_1to7.pdf",
+        "sha256": "32f050fc8fdf31a2a3cff8d1ecc3d34f25b0e491824c20eb4f65f9547616db57",
+        "status": "plot_without_tabulated_data"
+      }
+    ],
+    "geometry_plot_locator": "main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12), Figs. 17-18; this is the Geometry 2 and plot locator, separate from the companion-URL citations."
+  },
+  "companion_repository": {
+    "url": "https://github.com/AndreasSchachner/kahler_cone_sampler",
+    "default_branch": "main",
+    "branches_at_retrieval": [
+      "main"
+    ],
+    "release_count": 0,
+    "tag_refs_found": false,
+    "paper_v1_code_revision": null,
+    "paper_v1_code_revision_status": "owner_confirmed_no_v1_code",
+    "owner_direction": {
+      "owner_decision_id": "I116-OD-0049",
+      "statement": "There is no v1 code. Use the post-v1 code.",
+      "comparison_reference_commit": "6df14e43b51c243784c6516e5dc0a22add28dc93",
+      "comparison_reference_role": "post_v1_comparison_only_not_paper_v1_provenance"
+    },
+    "data_snapshot": null,
+    "data_snapshot_status": "not_found_in_approved_archive_or_public_git_history",
+    "tracked_data_directory_in_history": false,
+    "tracked_data_files_in_history": false,
+    "history_scope": "All seven commits returned by the repository commit API; each corresponding recursive tree was inspected.",
+    "history_evidence": {
+      "verified_again_at_utc": "2026-11-29T23:14:57Z",
+      "all_commits_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/commits?per_page=100",
+      "commits_before_paper_submission_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/commits?per_page=100&until=2025-11-28T19:00:00Z",
+      "branches_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/branches?per_page=100",
+      "recursive_tree_api_template": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/git/trees/{tree_sha}?recursive=1",
+      "tag_refs_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/git/matching-refs/tags/",
+      "releases_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler/releases?per_page=100",
+      "repository_metadata_api_url": "https://api.github.com/repos/AndreasSchachner/kahler_cone_sampler",
+      "live_snapshot": {
+        "default_branch": "main",
+        "branch_names": [
+          "main"
+        ],
+        "main_commit": "64b9d363048806ed575db7f3d261f369e1ef7afa",
+        "main_tree": "4a26e6d0fadb6662842838c8b14982f306c2748d",
+        "commit_count": 7,
+        "pre_submission_commit_count": 4,
+        "tag_ref_count": 0,
+        "release_count": 0,
+        "repository_created_at_utc": "2025-11-28T16:57:30Z",
+        "repository_updated_at_utc": "2025-12-05T12:13:23Z",
+        "repository_pushed_at_utc": "2025-12-05T12:13:19Z",
+        "tree_data_path_query": "^data(?:/|$)",
+        "all_recursive_trees_complete": true,
+        "recursive_tree_rows": [
+          {
+            "commit": "1965963bb69e3b2422f53f5d1ca03525648c8b0b",
+            "tree": "276eaa7809e0010fef439c45c3046a00167d2d45",
+            "path_count": 2,
+            "data_paths": []
+          },
+          {
+            "commit": "19c4eee04e27b771d6f785e93cdebdd827f482ba",
+            "tree": "ac7b5c094a53f2378554425229ba7b013834a9d9",
+            "path_count": 3,
+            "data_paths": []
+          },
+          {
+            "commit": "ab54fb0281ca118e462bd4ffe605eacce4f2e0da",
+            "tree": "9986743e7236991ebc021138d7df15dd41536bc9",
+            "path_count": 4,
+            "data_paths": []
+          },
+          {
+            "commit": "7df40f2d5093e40fee530eee309b26a217002265",
+            "tree": "d48b5ae6ccaf4da77839da5a589b4dc3e20fa07e",
+            "path_count": 5,
+            "data_paths": []
+          },
+          {
+            "commit": "0d2d32c202f19a2aa00579471a680ba6ae42a346",
+            "tree": "14250d933b0bec2c7ba783cf9bf140d6a0f6c8fc",
+            "path_count": 5,
+            "data_paths": []
+          },
+          {
+            "commit": "6df14e43b51c243784c6516e5dc0a22add28dc93",
+            "tree": "d0ae455102da55694e053b014a46a15000a1122a",
+            "path_count": 12,
+            "data_paths": []
+          },
+          {
+            "commit": "64b9d363048806ed575db7f3d261f369e1ef7afa",
+            "tree": "4a26e6d0fadb6662842838c8b14982f306c2748d",
+            "path_count": 14,
+            "data_paths": []
+          }
+        ]
+      },
+      "owner_direction_decision_id": "I116-OD-0049",
+      "engineering_revalidation_2026_12_03": {
+        "record_title": "CYAX #116 companion code and data revalidation — 2026-12-03",
+        "record_sha256": "f5c6ac9660336f76f5a051d2a19f79435bf053c8d9c00ab5b760a76ae588fddf",
+        "checked_at_utc_date": "2026-12-03",
+        "commit_count": 7,
+        "pre_submission_commit_count": 4,
+        "complete_recursive_trees": true,
+        "data_paths_found": 0,
+        "finding": "No exact paper-v1 code revision or data snapshot was identified in the approved archive or the seven public commit trees."
+      }
+    },
+    "commit_timeline": [
+      {
+        "commit": "1965963bb69e3b2422f53f5d1ca03525648c8b0b",
+        "tree": "276eaa7809e0010fef439c45c3046a00167d2d45",
+        "date_utc": "2025-11-28T14:41:35Z",
+        "message": "Initial commit",
+        "code_present": false,
+        "data_present": false
+      },
+      {
+        "commit": "19c4eee04e27b771d6f785e93cdebdd827f482ba",
+        "tree": "ac7b5c094a53f2378554425229ba7b013834a9d9",
+        "date_utc": "2025-11-28T16:56:40Z",
+        "message": "Create environment.yml",
+        "code_present": false,
+        "data_present": false
+      },
+      {
+        "commit": "ab54fb0281ca118e462bd4ffe605eacce4f2e0da",
+        "tree": "9986743e7236991ebc021138d7df15dd41536bc9",
+        "date_utc": "2025-11-28T16:56:43Z",
+        "message": "Create README.md",
+        "code_present": false,
+        "data_present": false
+      },
+      {
+        "commit": "7df40f2d5093e40fee530eee309b26a217002265",
+        "tree": "d48b5ae6ccaf4da77839da5a589b4dc3e20fa07e",
+        "date_utc": "2025-11-28T16:56:47Z",
+        "message": "Create .DS_Store",
+        "code_present": false,
+        "data_present": false
+      },
+      {
+        "commit": "0d2d32c202f19a2aa00579471a680ba6ae42a346",
+        "tree": "14250d933b0bec2c7ba783cf9bf140d6a0f6c8fc",
+        "date_utc": "2025-12-02T10:26:35Z",
+        "message": "Update README.md",
+        "code_present": false,
+        "data_present": false
+      },
+      {
+        "commit": "6df14e43b51c243784c6516e5dc0a22add28dc93",
+        "tree": "d0ae455102da55694e053b014a46a15000a1122a",
+        "date_utc": "2025-12-02T10:28:17Z",
+        "message": "Add axion and MCMC analysis modules",
+        "code_present": true,
+        "data_present": false
+      },
+      {
+        "commit": "64b9d363048806ed575db7f3d261f369e1ef7afa",
+        "tree": "4a26e6d0fadb6662842838c8b14982f306c2748d",
+        "date_utc": "2025-12-05T12:13:16Z",
+        "message": "Create mcmc.ipynb",
+        "code_present": true,
+        "data_present": false
+      }
+    ],
+    "first_public_code_snapshot": {
+      "commit": "6df14e43b51c243784c6516e5dc0a22add28dc93",
+      "tree": "d0ae455102da55694e053b014a46a15000a1122a",
+      "status": "post_v1_candidate_only",
+      "tree_paths": [
+        "code/axions.py",
+        "code/mcmc_functions.py",
+        "code/util.py",
+        "environment.yml",
+        "images/plotex2.png"
+      ],
+      "code_blob_ids_git_sha1": {
+        "code/axions.py": "3ab93cb7bf8561a18b89cdfdd6936ef34cd377e4",
+        "code/mcmc_functions.py": "4ecd5276bc618c45e4e038bd68595c62d8cb15c8",
+        "code/util.py": "f618f70f70106049036cb44571a15abc9be7a47e",
+        "environment.yml": "6d22ae63afcc5803d5940933ade068f3443a115c"
+      }
+    },
+    "current_main_at_retrieval": {
+      "commit": "64b9d363048806ed575db7f3d261f369e1ef7afa",
+      "tree": "4a26e6d0fadb6662842838c8b14982f306c2748d",
+      "status": "not_a_paper_v1_pin"
+    },
+    "code_facts_at_first_public_code_snapshot": [
+      {
+        "source": "code/mcmc_functions.py",
+        "fact": "emcee_sampler(poly) enumerates poly.ntfe_frsts(N=2*N, triang_method='grow2d'); no FRST105 key or fixed height vector is supplied by the repository code."
+      },
+      {
+        "source": "code/mcmc_functions.py",
+        "fact": "emcee_wrapper requests cy.mori_cone_cap(in_basis=True), GLSM charges, and dense intersection numbers in_basis=True; no geometry-specific CYTools object or basis transform for the paper's FRST105 is tracked."
+      },
+      {
+        "source": "code/mcmc_functions.py",
+        "fact": "The sampler output tuple stores poly.points() and t.heights() in a caller-directed gzip-pickle result, but no such result file is in the repository history."
+      },
+      {
+        "source": "code/util.py",
+        "fact": "The repository provides generic gzip-pickle load/save helpers that accept a caller path; no named paper-v1 data file is identified."
+      },
+      {
+        "source": "repository tree at 6df14e43b51c243784c6516e5dc0a22add28dc93",
+        "fact": "No Real-NVP source module or tracked data directory appears in the first public code snapshot."
+      },
+      {
+        "source": "notebooks/mcmc.ipynb at 64b9d363048806ed575db7f3d261f369e1ef7afa",
+        "fact": "The post-v1 demo selects the first fetched h11=4 polytope and calls the default triangulation; it is not the FRST105 fixture."
+      },
+      {
+        "source": "code/axions.py and code/mcmc_functions.py at 6df14e43b51c243784c6516e5dc0a22add28dc93",
+        "fact": "Post-v1 code contains Mpl_GeV=2.4e18 and a separate 2.435e18 conversion. These values are not evidence of the paper-v1 normalization or inputs."
+      }
+    ],
+    "geometry_identity_status": "The paper FRST105 historical triangulation, heights, key, companion crosswalk, chain, and data remain unverified; the equation-compatible witness is recorded separately in the fixture and is not historical attribution."
+  },
+  "owner_decision_records": [
+    {
+      "decision_id": "issuecomment-5556548484",
+      "record_kind": "github_issue_comment",
+      "source_reference": "https://github.com/Julia-meets-String-Theory/CYAxiverse.jl/issues/116#issuecomment-5556548484",
+      "bound_contract_reference_id": "source-manifest-v1",
+      "authorized_contract_actions": [
+        "primary_archive_identity"
+      ]
+    },
+    {
+      "decision_id": "I116-OD-0049",
+      "record_kind": "owner_decision",
+      "source_reference": "I116-OD-0049",
+      "bound_contract_reference_id": "source-manifest-v1",
+      "authorized_contract_actions": [
+        "companion_code_data_provenance"
+      ]
+    }
+  ],
+  "conclusions": {
+    "source_facts": [
+      "arXiv v1 was submitted at 2025-11-28T19:00:00Z; the latest preceding public companion tree was committed at 2025-11-28T16:56:47Z and contains no code or data.",
+      "The first public code modules appear on 2025-12-02, after paper v1; no raw data file is tracked in any of the seven repository commit trees inspected.",
+      "The paper names the companion repository without a commit or tag.",
+      "The Owner confirms there is no paper-v1 code and directs use of the first public code commit only as the post-v1 comparison reference.",
+      "Live GitHub API recheck on 2026-11-29 found main still at 64b9d363048806ed575db7f3d261f369e1ef7afa, one branch, no tag refs, no releases, and no data-path matches in all seven complete recursive commit trees.",
+      "A dated 2026-12-03 engineering revalidation again inspected all seven public commit trees; all responses were complete and no data/ path was found."
+    ],
+    "inference": "There is no companion code revision corresponding to paper v1, per the Owner. No data snapshot or run record is identified in the approved archive or public companion Git history. Commit 6df14e43b51c243784c6516e5dc0a22add28dc93 is the Owner-directed post-v1 comparison reference, not a v1 identity.",
+    "remaining_gate": "Earlier Owner acceptances remain scoped to their exact 2026-11-19 Geometry 2 milestone and 2026-11-20 addendum identities. The revised source, schema, and fixture bytes remain draft pending a fresh independent cross-harness review and an Owner decision on the new frozen identities. Historical FRST105 attribution, companion chain, and data identity remain unresolved."
+  },
+  "normalization_note": {
+    "status": "source_conflict; no convention adopted",
+    "source": "https://github.com/Julia-meets-String-Theory/CYAxiverse.jl/blob/f0975362126b4e7af2882fdd3d15dbfcd0651604/specs/0232-kinetic-normalization/spec.md#L85",
+    "paper_conflict": "Eq. C.18 implies c=1, while Eqs. II.4 and A.3 define the kinetic metric without the matching factor and Eq. A.6 uses cos(q phi). The axion observable convention remains unresolved."
+  }
+}
