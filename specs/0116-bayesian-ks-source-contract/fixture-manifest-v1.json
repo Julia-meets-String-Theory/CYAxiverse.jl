@@ -1,0 +1,1091 @@
+{
+  "schema_ref": "interchange-v1.schema.json",
+  "schema_version": "1.0.0",
+  "status": "draft",
+  "fixture_id": "I116-FX-G2-FRST105",
+  "claim_scope": "selected_fixed_geometry",
+  "source_revisions": [
+    {
+      "role": "paper_v1",
+      "uri": "https://arxiv.org/abs/2512.00144v1",
+      "revision": "v1",
+      "artifact_sha256": "e80d5707bd1da06d1312d44e0362941b66f9c8cc88d4a06962fbb7b1ef93a43b",
+      "revision_status": "exact_paper_v1"
+    },
+    {
+      "role": "paper_v1_companion_code_revision",
+      "uri": "https://github.com/AndreasSchachner/kahler_cone_sampler",
+      "revision_status": "owner_confirmed_no_v1_code"
+    },
+    {
+      "role": "last_public_tree_before_paper_v1",
+      "uri": "https://github.com/AndreasSchachner/kahler_cone_sampler/commit/7df40f2d5093e40fee530eee309b26a217002265",
+      "revision": "7df40f2d5093e40fee530eee309b26a217002265",
+      "tree_sha": "d48b5ae6ccaf4da77839da5a589b4dc3e20fa07e",
+      "revision_status": "pre_v1_public_tree"
+    },
+    {
+      "role": "owner_directed_post_v1_comparison_code",
+      "uri": "https://github.com/AndreasSchachner/kahler_cone_sampler/commit/6df14e43b51c243784c6516e5dc0a22add28dc93",
+      "revision": "6df14e43b51c243784c6516e5dc0a22add28dc93",
+      "tree_sha": "d0ae455102da55694e053b014a46a15000a1122a",
+      "revision_status": "post_v1_code_candidate"
+    }
+  ],
+  "paper_inputs": {
+    "instanton_charge_matrix": [
+      [
+        5,
+        1,
+        1,
+        2,
+        1,
+        0,
+        0
+      ],
+      [
+        3,
+        0,
+        1,
+        1,
+        0,
+        1,
+        0
+      ],
+      [
+        -3,
+        -1,
+        -1,
+        -2,
+        0,
+        0,
+        1
+      ]
+    ],
+    "volume_expression": "V=(1/6)(t1+t3)(t1(6t2+t3)-t1^2-6t2^2-6t2t3-t3^2)",
+    "divisor_volume_expressions": [
+      {
+        "divisor": "D2",
+        "expression": "tau2=(1/2)(t1+t3)(-t1+4t2+t3)",
+        "source_locator": "main_PRD.tex, Eq. (V.11)"
+      },
+      {
+        "divisor": "D6",
+        "expression": "tau6=(t1+t3)(t1-2t2-t3)",
+        "source_locator": "main_PRD.tex, Eq. (V.11)"
+      }
+    ],
+    "K_union_facet_matrix": [
+      [
+        -1,
+        2,
+        0
+      ],
+      [
+        0,
+        -1,
+        -1
+      ],
+      [
+        1,
+        0,
+        1
+      ]
+    ],
+    "source_locators": [
+      "main_PRD.tex, Sec. V.B.2, Eq. (V.8): polytope points",
+      "main_PRD.tex, Sec. V.B.2, Eq. (V.9): instanton charge matrix",
+      "main_PRD.tex, Sec. V.B.2, Eqs. (V.10)-(V.12): volume, divisor volumes, and K_union facets",
+      "main_PRD.tex, Sec. V.A, Eq. (V.2): nearest-to-40 prime-divisor volume likelihood",
+      "main_PRD.tex, Sec. V.B, Eq. (V.3): fixed-host QCD mass and divisor-volume likelihood definition; G2 application in Sec. V.B.2"
+    ],
+    "reported_likelihoods": [
+      {
+        "id": "V.2-nearest-prime-divisor-volume",
+        "equation": "(V.2)",
+        "analysis_scope": "Sec. V.A selects, at each sample, the prime toric divisor whose volume is closest to 40 string units.",
+        "formula": "ln L_vol = -(tau_QCD - tau_bar_QCD)^2 / (2 * 5^2), with tau_bar_QCD = 40.",
+        "parameters": {
+          "selection_rule": "prime toric divisor with volume closest to 40 string units",
+          "tau_QCD_center_string_units": 40,
+          "tau_QCD_width_string_units": 5
+        },
+        "source_locator": "main_PRD.tex, Sec. V.A, Eq. (V.2) (label eq:div_likelihood)",
+        "status": "paper_reported_definition"
+      },
+      {
+        "id": "V.3-fixed-qcd-host-likelihood",
+        "equation": "(V.3)",
+        "analysis_scope": "The paper reports seven host MCMC runs for each of two geometries, with Geometry 2 as one of them (14 in total) within the 6 µeV analysis reported in main_PRD.tex lines 697–700. main_PRD.tex line 833 reports a 20 neV DMRadio subset without a run count, geometry or host coverage, or sample-reuse status. The paper's 10 × h^{1,1} walker rule implies 30 walkers for h^{1,1}=3; 30 is derived from the rule, not printed as a Geometry 2-specific value. The seven 6 µeV Geometry 2 host runs are not a finite geometry ensemble.",
+        "formula": "ln L = ln L_m + ln L_vol; ln L_m = -[log10(m_QCD / m_bar_QCD)]^2 / (2 * 0.5^2); ln L_vol = -(tau_QCD - tau_bar_QCD)^2 / (2 * 5^2).",
+        "parameters": {
+          "m_QCD_center_microelectronvolts": 6,
+          "log10_mass_ratio_width": 0.5,
+          "tau_QCD_center_string_units": 40,
+          "tau_QCD_width_string_units": 5
+        },
+        "source_locator": "main_PRD.tex, Sec. V.B, Eq. (V.3) (label eq:likelihoods_qcd); G2 application in Sec. V.B.2, Figs. 17-18",
+        "status": "paper_reported_definition"
+      }
+    ]
+  },
+  "geometry": {
+    "polytope": {
+      "paper_label": "Eq. (V.8) point matrix",
+      "dimension": 4,
+      "points_matrix": [
+        [
+          1,
+          -5,
+          0,
+          0,
+          0,
+          -3,
+          -2,
+          -1
+        ],
+        [
+          0,
+          -1,
+          0,
+          0,
+          1,
+          0,
+          -1,
+          0
+        ],
+        [
+          0,
+          -2,
+          0,
+          1,
+          0,
+          -1,
+          0,
+          0
+        ],
+        [
+          0,
+          -1,
+          1,
+          0,
+          0,
+          -1,
+          0,
+          0
+        ]
+      ],
+      "matrix_orientation": "Rows are coordinate components; each column is a point, as printed in Eq. (V.8).",
+      "source_locator": "main_PRD.tex, Sec. V.B.2, Eq. (V.8)",
+      "identity_status": "source_identified"
+    },
+    "triangulation": {
+      "frst_label": "FRST105",
+      "height_vector": null,
+      "source_locator": "main_PRD.tex, Sec. V.B.2: FRST105 occurs in figure filenames and TeX labels, and the height vector is unprinted",
+      "identity_status": "paper_label_only",
+      "companion_mapping_status": "unverified"
+    },
+    "calabi_yau": {
+      "dimension": 3,
+      "h11": 3,
+      "construction": "Generic anticanonical hypersurface of the toric variety induced by the paper's unspecified height vector.",
+      "identity_status": "paper_description_only"
+    },
+    "kahler_points": [
+      {
+        "coordinates": [
+          5,
+          3,
+          -4
+        ],
+        "source_locator": "main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12); derived from Eqs. (V.10)-(V.12)",
+        "evidence_status": "derived_fixture_input"
+      },
+      {
+        "coordinates": [
+          10,
+          6,
+          -8
+        ],
+        "source_locator": "main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12); derived from Eqs. (V.10)-(V.12)",
+        "evidence_status": "derived_fixture_input"
+      },
+      {
+        "coordinates": [
+          20,
+          12,
+          -16
+        ],
+        "source_locator": "main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12); derived from Eqs. (V.10)-(V.12)",
+        "evidence_status": "derived_fixture_input"
+      },
+      {
+        "coordinates": [
+          7,
+          4,
+          -5
+        ],
+        "source_locator": "main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12); derived from Eqs. (V.10)-(V.12)",
+        "evidence_status": "derived_fixture_input"
+      }
+    ],
+    "equation_compatible_witness": {
+      "status": "bounded_equation_compatible_reconstruction",
+      "tool": "CYTools",
+      "tool_version": "1.4.12",
+      "canonical_simplex_key": "99c4effcb2c8acb2a377826720e800abaa0c9a2782801d45e3e51544e458ed84",
+      "reconstructed_heights": [
+        0,
+        1779336,
+        3476942,
+        1772103,
+        1785653,
+        1790112,
+        2342902,
+        2002260
+      ],
+      "evidence_reference": "i116-g2-reverse-search-01",
+      "result_record_locator": "results.json",
+      "result_record_sha256": "2b79b9b9fa65713e5139d5abc1c51602de05f330ed3ed673c28290a624d03d45",
+      "generator_source_locator": "search_frst105.py",
+      "generator_source_sha256": "72c968d01ebf1248908eb322a0d163aae2ec88d82e29c2991759a92e53cb3598",
+      "basis_map": "identity",
+      "ordered_divisor_columns": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7"
+      ],
+      "printed_extreme_facet_rows": 3,
+      "redundant_raw_mori_cap_rows": 5,
+      "search_coverage_status": "uncertified",
+      "historical_attribution_status": "unknown",
+      "supporting_contract_reference": "owner-accepted-remaining-source-addendum",
+      "reconstructed_heights_point_order": [
+        "origin",
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7"
+      ]
+    }
+  },
+  "membership": {
+    "unit": "One paper-labeled fixed FRST geometry; the exact historical FRST class/index and triangulation key are unknown.",
+    "ensemble_or_fixed_geometry": "G2, FRST105, Sec. V.B.2: one selected fixed geometry. The equation-compatible witness is a separate reconstruction, not a historical membership identity.",
+    "filters": [
+      "Paper v1 identifies h11=3 and a generic anticanonical hypersurface induced by an unspecified height vector.",
+      "The paper does not print the FRST105 height vector or a stable key; historical triangulation, chain, and data identities remain unknown.",
+      "A bounded equation-compatible CYTools witness is recorded separately. It has uncertified search coverage and no historical attribution.",
+      "Sec. V.B.2 reports seven MCMC runs for Geometry 2, one of the two geometries in the 6 µeV analysis; each geometry has seven runs (14 in total; main_PRD.tex lines 697–700). main_PRD.tex line 833 reports a 20 neV DMRadio subset without a run count, geometry or host coverage, or sample-reuse status. Each QCD host choice is a separate run, not a finite ensemble. Fig. 17 shows D2 and D6 corner plots; Fig. 18 compares all seven 6 µeV host choices, with D1 too small to display."
+    ],
+    "paper_status": "partly_defined",
+    "companion_status": "unverified",
+    "unit_kind": "fixed_geometry",
+    "count": 1,
+    "analysis_selection": {
+      "analysis": "Sec. V.B.2, fixed Geometry 2",
+      "qcd_host_rule": "The paper reports seven MCMC runs for each of two geometries, with Geometry 2 as one of them (14 in total) for the 6 µeV analysis (main_PRD.tex lines 697–700). main_PRD.tex line 833 reports a 20 neV DMRadio subset without a run count, geometry or host coverage, or sample-reuse status. Each fixed QCD host is a separate run, not a finite geometry ensemble. The stated 10 × h^{1,1} walker rule implies 30 walkers at h^{1,1}=3; 30 is not printed as a Geometry 2-specific count. Fig. 17 shows D2 and D6; Fig. 18 compares all seven 6 µeV choices and omits D1 because its log(prob) values are too small to display.",
+      "fixture_scope": "paper-derived equation checks and plot identities; no chain or numerical posterior table"
+    },
+    "finite_ensemble_reference": {
+      "path": "remaining-source-contract.md",
+      "sha256": "13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea",
+      "sections": [
+        "Finite ensembles"
+      ],
+      "status": "separate_record; membership identities, retained counts, and weights remain incomplete"
+    }
+  },
+  "basis": {
+    "coordinates": "Paper coordinates t1,t2,t3 in Eqs. (V.8)-(V.12); the paper prints the instanton charge matrix and K_union facet normals in this coordinate basis.",
+    "divisor_ordering": "The equation-compatible witness matches the ordered P1-P7 columns of Eq. V.9 with an identity map. The historical FRST105-to-companion ordering remains unknown.",
+    "basis_transform": null,
+    "status": "partly_defined",
+    "witness_basis_map": {
+      "status": "verified_for_equation_compatible_witness_only",
+      "map": "identity",
+      "ordered_columns": [
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "P5",
+        "P6",
+        "P7"
+      ],
+      "historical_crosswalk_status": "unknown"
+    }
+  },
+  "measure": {
+    "name": "Weil-Petersson",
+    "density_formula": "D_WP = sqrt(abs(det(M(t)))) dt1 dt2 dt3, with M from Eq. II.5; in the G2 hyperplane chart log rho(theta_bar) = 1/2 log(abs(det M)) + sum_i log((H t)_i) - log(abs(det H)) (Eq. III.2).",
+    "coordinates": [
+      "t1",
+      "t2",
+      "t3"
+    ],
+    "jacobians": [
+      {
+        "route": "hyperplane_log_coordinates",
+        "from_coordinates": [
+          "t1",
+          "t2",
+          "t3"
+        ],
+        "to_coordinates": [
+          "theta_bar_1",
+          "theta_bar_2",
+          "theta_bar_3"
+        ],
+        "factor": "abs(det(d t / d theta_bar)) = product_i((H t)_i) / abs(det(H))",
+        "source_locator": "main_PRD.tex, Eqs. (II.11), (II.14), and (III.2); H is Eq. (V.12)",
+        "status": "paper_defined_for_printed_G2_chart",
+        "factor_derivative": "det(d(t1,t2,t3)/d(theta_bar_1,theta_bar_2,theta_bar_3))"
+      }
+    ],
+    "cone_choices": [
+      "K_union",
+      "SKC",
+      "DSKC"
+    ],
+    "normalization": {
+      "status": "source_conflict",
+      "adopted_convention": null,
+      "evidence": [
+        "CYAX-0232 approved spec records the arXiv:2512.00144 inconsistency: Eq. C.18 implies c=1, while Eqs. II.4/A.3 and A.6 do not support a single consistent axion convention.",
+        "The WP density is recorded only up to a convention-dependent constant; no axion normalization is adopted in this fixture.",
+        "The II.5 metric density is twice the C.13 density by det(M)=4 det(G); ratios within one fixed geometry cancel this constant.",
+        "Rescaling the metric by c rescales the density by c^(h11/2); this does not define common ensemble weights.",
+        "No basis-independent physical normalization is adopted: the II.4/A.3/A.6/C.18 conflict remains open for dimensionful f_a, m_a, and m_QCD."
+      ]
+    },
+    "volume_cuts": [
+      {
+        "analysis": "Sec. III.A.1 timing and Sec. III.B NF-1 post-selection",
+        "lower": "V_tip",
+        "upper": "10^10 V_tip",
+        "tip_definition": "Minimize Euclidean norm ||t||_2 subject to the SKC curve-stretch constraints H^a_i t^i >= 1.",
+        "source_locator": "main_PRD.tex, Sec. III.A.1, footnote 9, and Sec. III.B",
+        "applies_to_fixture": false,
+        "status": "paper_defined; full curve set and G2 historical tip input unavailable"
+      },
+      {
+        "analysis": "Historical Sec. V axion runs, Eq. (V.1); not a sampling constraint on the four analytic equation-check points.",
+        "lower": "1",
+        "upper": "(g_s M_pl / (sqrt(4*pi) M_KK))^(3/2)",
+        "parameters": {
+          "g_s": "0.5",
+          "M_KK_GeV": "1e9",
+          "M_pl_GeV": null
+        },
+        "source_locator": "main_PRD.tex, Sec. V, Eq. (V.1)",
+        "applies_to_fixture": false,
+        "status": "Eq. (V.1) is the paper-reported formula and its printed rounded approximation 6.2e12; the historical numeric M_pl input remains unspecified, and this cut is not imposed on the analytic fixture points.",
+        "paper_reported_approximation_value": "6.2e12",
+        "paper_reported_approximation_status": "paper_reported_approximation"
+      }
+    ],
+    "status": "partly_defined",
+    "chart": {
+      "status": "defined",
+      "analysis": "G2 fixed-geometry analytic fixture, Sec. V.B.2",
+      "source_locators": [
+        "main_PRD.tex, Eqs. (II.7)-(II.11), (II.14), (III.1)-(III.2), and (V.12)"
+      ],
+      "physical_coordinates": [
+        "t1",
+        "t2",
+        "t3"
+      ],
+      "H": [
+        [
+          -1,
+          2,
+          0
+        ],
+        [
+          0,
+          -1,
+          -1
+        ],
+        [
+          1,
+          0,
+          1
+        ]
+      ],
+      "theta_bar_definition": "theta_bar_i = log((H t)_i)",
+      "det_H": -1,
+      "log_density_wrt_d_theta_bar": "1/2 log(abs(det(M(t)))) + sum_i log((H t)_i) - log(abs(det(H)))",
+      "row_choice_note": "A full coordinate change preserves the law on t. Choosing different independent hyperplane rows can shift the chart log density by a point-dependent term; a chart density is bound to H and its row order.",
+      "printed_stretch_boundary_points": [
+        {
+          "input": [
+            5,
+            3,
+            -4
+          ],
+          "Ht": [
+            1,
+            1,
+            1
+          ],
+          "facet_rows_touching_Ht_eq_1": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "input": [
+            7,
+            4,
+            -5
+          ],
+          "Ht": [
+            1,
+            1,
+            2
+          ],
+          "facet_rows_touching_Ht_eq_1": [
+            1,
+            2
+          ]
+        }
+      ]
+    },
+    "cone_rules": [
+      {
+        "cone": "K_union",
+        "condition": "H t > 0 componentwise",
+        "source_locator": "main_PRD.tex, Eq. (II.10) and Eq. (V.12)",
+        "status": "printed_facets_defined",
+        "unknowns": [
+          "The equation-compatible witness is not historical FRST105 attribution."
+        ]
+      },
+      {
+        "cone": "SKC",
+        "condition": "all holomorphic-curve volumes >= 1",
+        "source_locator": "main_PRD.tex, Sec. II.B before Eq. (II.15)",
+        "status": "partly_defined",
+        "unknowns": [
+          "The full holomorphic-curve inventory is unspecified.",
+          "The basis-row boundary differs between Eqs. (II.15) and (II.16)."
+        ]
+      },
+      {
+        "cone": "DSKC",
+        "condition": "all holomorphic-curve constraints H^a_i t^i >= 1 and every prime toric divisor volume tau_I > 1",
+        "source_locator": "main_PRD.tex, Eqs. (II.15)-(II.16)",
+        "status": "partly_defined",
+        "unknowns": [
+          "The full holomorphic-curve inventory is unspecified.",
+          "The basis-row boundary differs between Eqs. (II.15) and (II.16)."
+        ]
+      }
+    ],
+    "coordinate_conventions": {
+      "tau_basis_in_metric": "tau_basis = grad(V) in the printed t basis for M in Eq. II.5.",
+      "prime_divisor_volumes": "The seven prime toric divisor volumes are Q^T grad(V), with Q from Eq. V.9.",
+      "geometric_volume_units": "string units",
+      "determinant_basis_label": "Use basis_convention for the printed t basis; it is not a physical unit."
+    },
+    "generator_route_note": {
+      "source_locator": "main_PRD.tex, Eqs. (II.7)-(II.9) and (III.1); spec.md R-003",
+      "applies_to_fixture": false,
+      "rectangular_case": "When N_g > h11, the generator matrix is rectangular, abs(det(G)) is undefined, and alpha -> t is non-injective; the induced density on t includes the positive-generator fiber volume.",
+      "normalized_wp_condition": "Equality with normalized WP requires the fiber volume to be constant almost everywhere on the retained physical region or an explicit fiber correction, with finite nonzero normalizers.",
+      "physical_coordinate_cuts_remove_fiber_factor": false,
+      "status": "accepted_contract_condition"
+    }
+  },
+  "sampling": [
+    {
+      "method": "mcmc",
+      "analysis_id": "V.B.2-G2-fixed-geometry",
+      "applies_to_fixture": true,
+      "domain": "G2 fixed geometry; Geometry 2 is one of the two geometries with seven QCD-host runs each (14 in total) for the 6 µeV analysis. The main_PRD.tex line-833 20 neV subset has no stated run count, geometry or host coverage, or sample-reuse status.",
+      "diagnostics": {
+        "qcd_host_rule": "One fixed host per run; do not apply the Sec. V.A nearest-tau=40 selection.",
+        "reported_outputs": "For the 6 µeV analysis, Fig. 17 shows D2 and D6 corner plots. Fig. 18 compares all seven host choices; D1 log(prob) values are too small to display. main_PRD.tex line 833 reports a 20 neV DMRadio subset without a run count, geometry or host coverage, or sample-reuse status. No numerical posterior table, chain, or historical run record is identified.",
+        "historical_sampler_inputs_and_chain": "unavailable",
+        "parameterization": "hyperplane-based MCMC, as specified for Sec. V",
+        "walker_count": "10*h11 = 30 for G2 (h11=3)",
+        "initialization": "Walkers start within the geometrically allowed DSKC, randomly spread through the cone up to the maximum-volume cap.",
+        "stop_rule": "Stop when the slowest-converging parameter has 75 autocorrelation times.",
+        "volume_cut_reference": "Eq. (V.1), for the historical Sec. V analysis; it is not imposed on analytic fixture points.",
+        "likelihood_reference": "paper_inputs.reported_likelihoods id V.3-fixed-qcd-host-likelihood",
+        "historical_estimator_and_other_run_settings": "unknown"
+      },
+      "paper_status": "partly_defined",
+      "companion_status": "missing",
+      "source_locator": "main_PRD.tex, Sec. V opening paragraph, Eq. (V.1), Sec. V.B.2, Eq. (V.3), Figs. 17-18; remaining-source-contract.md; SHA-256 13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea"
+    },
+    {
+      "method": "emcee",
+      "analysis_id": "III.A.1-timing-ensemble",
+      "applies_to_fixture": false,
+      "domain": "For each studied h11 <= 11, 100 uniformly selected KS polytopes and one random geometry per selected polytope.",
+      "diagnostics": {
+        "walker_count": "10*N_g or 10*h11 according to chart",
+        "stop_rule": "75 times the slowest-parameter autocorrelation time",
+        "volume_diagnostic": "Fig. 4",
+        "estimator_and_step_convention": "unknown",
+        "member_ids_seeds_triangulations_and_retained_chains": "unavailable"
+      },
+      "paper_status": "partly_defined",
+      "companion_status": "missing",
+      "source_locator": "main_PRD.tex, Sec. III.A.1 and Fig. 4; remaining-source-contract.md; SHA-256 13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea"
+    },
+    {
+      "method": "real_nvp",
+      "analysis_id": "III.B-AppendixEqB.3-geometry-space-flow",
+      "applies_to_fixture": false,
+      "domain": "Generator log-coordinates on unstretched K_union; generated points are subsequently retained in DSKC with the Sec. III.A.1 timing cut.",
+      "diagnostics": {
+        "objective": "regularized reverse KL",
+        "radial_penalty": {
+          "R": 15,
+          "weight": 1
+        },
+        "comparison": "Visual Fig. 5 comparison with 10000 samples per method.",
+        "dimension_discrepancy": "Four generators are stated for a three-modulus comparison. Under biased full-vector scale and translation networks, the printed parameter count matches D=3 rather than D=4; this inference depends on that architecture, while masked-subvector networks have different input and output widths. The historical architecture and dimension remain unknown.",
+        "training_weights_and_checkpoint": "unavailable"
+      },
+      "paper_status": "partly_defined",
+      "companion_status": "missing",
+      "source_locator": "main_PRD.tex, Sec. III.B and Appendix B, Eq. (B.3); remaining-source-contract.md; SHA-256 13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea"
+    },
+    {
+      "method": "real_nvp",
+      "analysis_id": "V.A-AppendixEqB.4-axion-observable-flow",
+      "applies_to_fixture": false,
+      "domain": "Finite h11=3 FRST-class MCMC distribution in (m_a,f_a) before QCD conditioning; V.A selects the divisor nearest tau=40.",
+      "diagnostics": {
+        "objective": "forward KL",
+        "layers": 8,
+        "epochs": 1000,
+        "batch_size": 512,
+        "figure_14_samples": 10000,
+        "text_generated_samples": 50000,
+        "weights_transforms_and_checkpoint": "unknown",
+        "not_G2_fixed_host_flow": true
+      },
+      "paper_status": "partly_defined",
+      "companion_status": "missing",
+      "source_locator": "main_PRD.tex, Sec. V.A and Appendix B, Eq. (B.4); remaining-source-contract.md; SHA-256 13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea"
+    }
+  ],
+  "data_artifacts": [
+    {
+      "id": "FRST105-fig17-corner-plot",
+      "path_in_source": "figs/corner_QCD_FRST105_divisors_2_6.pdf",
+      "sha256": "a581d26b87c46034f44f87dc8a448904003bed68fc3bd41760f04838b93d24ee",
+      "status": "plot_without_tabulated_data",
+      "notes": "Paper figure only; it is not a chain or tabulated observable dataset.",
+      "artifact_role": "paper_figure"
+    },
+    {
+      "id": "FRST105-fig18-posterior-histograms",
+      "path_in_source": "figs/logprob_hists_FRST105_QCDdivisors_1to7.pdf",
+      "sha256": "32f050fc8fdf31a2a3cff8d1ecc3d34f25b0e491824c20eb4f65f9547616db57",
+      "status": "plot_without_tabulated_data",
+      "notes": "Paper figure only; it reports no underlying numerical posterior table.",
+      "artifact_role": "paper_figure"
+    },
+    {
+      "id": "FRST105-emcee-chain",
+      "path_in_source": null,
+      "sha256": null,
+      "status": "not_found_in_public_history",
+      "notes": "No exact code/data link or chain file is available in the approved archive or inspected companion commit trees.",
+      "artifact_role": "historical_chain"
+    },
+    {
+      "id": "geometry2-flow-checkpoint-availability",
+      "path_in_source": null,
+      "sha256": null,
+      "status": "not_found_in_public_history",
+      "notes": "No model-weight or checkpoint artifact is present in the approved archive or inspected public companion trees.",
+      "artifact_role": "model_weights"
+    }
+  ],
+  "expected_observables": [
+    {
+      "name": "calabi_yau_volume",
+      "input": {
+        "t": [
+          5,
+          3,
+          -4
+        ]
+      },
+      "value": "47/6",
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.10); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Formula-derived analytic check, not an MCMC output. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "prime_toric_divisor_volumes",
+      "input": {
+        "t": [
+          5,
+          3,
+          -4
+        ],
+        "divisor_order": "columns of Q in Eq. (V.9)"
+      },
+      "value": [
+        "61/2",
+        "3/2",
+        "9/2",
+        "6",
+        "17/2",
+        "3",
+        "7"
+      ],
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. (V.9)-(V.11); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Paper-to-code divisor ordering is unverified; use only as the paper-basis target. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "Seven Q^T grad(V) outputs in the P1-P7 column order of Eq. V.9; that order is verified for the equation-compatible witness only, not historical companion data."
+    },
+    {
+      "name": "K_union_facet_values",
+      "input": {
+        "t": [
+          5,
+          3,
+          -4
+        ],
+        "H": [
+          [
+            -1,
+            2,
+            0
+          ],
+          [
+            0,
+            -1,
+            -1
+          ],
+          [
+            1,
+            0,
+            1
+          ]
+        ]
+      },
+      "value": [
+        1,
+        1,
+        1
+      ],
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.12); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Ht=(1,1,1); this point touches all three printed V.12 stretching rows at equality. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "calabi_yau_volume",
+      "input": {
+        "t": [
+          10,
+          6,
+          -8
+        ]
+      },
+      "value": "188/3",
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.10); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Formula-derived analytic check, not an MCMC output. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "calabi_yau_volume",
+      "input": {
+        "t": [
+          20,
+          12,
+          -16
+        ]
+      },
+      "value": "1504/3",
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.10); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Formula-derived analytic check, not an MCMC output. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "calabi_yau_volume",
+      "input": {
+        "t": [
+          7,
+          4,
+          -5
+        ]
+      },
+      "value": "83/3",
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.10); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Formula-derived analytic check, not an MCMC output. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "prime_toric_divisor_volumes",
+      "input": {
+        "t": [
+          10,
+          6,
+          -8
+        ],
+        "divisor_order": "columns of Q in Eq. (V.9)"
+      },
+      "value": [
+        122,
+        6,
+        18,
+        24,
+        34,
+        12,
+        28
+      ],
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. (V.9)-(V.11); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Paper-to-code divisor ordering is unverified; use only as the paper-basis target. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "Seven Q^T grad(V) outputs in the P1-P7 column order of Eq. V.9; that order is verified for the equation-compatible witness only, not historical companion data."
+    },
+    {
+      "name": "prime_toric_divisor_volumes",
+      "input": {
+        "t": [
+          20,
+          12,
+          -16
+        ],
+        "divisor_order": "columns of Q in Eq. (V.9)"
+      },
+      "value": [
+        488,
+        24,
+        72,
+        96,
+        136,
+        48,
+        112
+      ],
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. (V.9)-(V.11); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Paper-to-code divisor ordering is unverified; use only as the paper-basis target. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "Seven Q^T grad(V) outputs in the P1-P7 column order of Eq. V.9; that order is verified for the equation-compatible witness only, not historical companion data."
+    },
+    {
+      "name": "prime_toric_divisor_volumes",
+      "input": {
+        "t": [
+          7,
+          4,
+          -5
+        ],
+        "divisor_order": "columns of Q in Eq. (V.9)"
+      },
+      "value": [
+        67,
+        4,
+        12,
+        16,
+        "31/2",
+        8,
+        "23/2"
+      ],
+      "units": "string units",
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. (V.9)-(V.11); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Paper-to-code divisor ordering is unverified; use only as the paper-basis target. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "Seven Q^T grad(V) outputs in the P1-P7 column order of Eq. V.9; that order is verified for the equation-compatible witness only, not historical companion data."
+    },
+    {
+      "name": "K_union_facet_values",
+      "input": {
+        "t": [
+          10,
+          6,
+          -8
+        ],
+        "H": [
+          [
+            -1,
+            2,
+            0
+          ],
+          [
+            0,
+            -1,
+            -1
+          ],
+          [
+            1,
+            0,
+            1
+          ]
+        ]
+      },
+      "value": [
+        2,
+        2,
+        2
+      ],
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.12); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Printed V.12 stretching rows only; this point is strictly above 1 on all three rows. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "K_union_facet_values",
+      "input": {
+        "t": [
+          20,
+          12,
+          -16
+        ],
+        "H": [
+          [
+            -1,
+            2,
+            0
+          ],
+          [
+            0,
+            -1,
+            -1
+          ],
+          [
+            1,
+            0,
+            1
+          ]
+        ]
+      },
+      "value": [
+        4,
+        4,
+        4
+      ],
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.12); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Printed V.12 stretching rows only; this point is strictly above 1 on all three rows. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "K_union_facet_values",
+      "input": {
+        "t": [
+          7,
+          4,
+          -5
+        ],
+        "H": [
+          [
+            -1,
+            2,
+            0
+          ],
+          [
+            0,
+            -1,
+            -1
+          ],
+          [
+            1,
+            0,
+            1
+          ]
+        ]
+      },
+      "value": [
+        1,
+        1,
+        2
+      ],
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eq. (V.12); main_PRD.tex, Sec. V.B.2, Eqs. (V.8)-(V.12)",
+      "notes": "Ht=(1,1,2); this point touches printed V.12 rows 1 and 2 at equality. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value"
+    },
+    {
+      "name": "wp_metric_determinant",
+      "input": {
+        "t": [
+          5,
+          3,
+          -4
+        ]
+      },
+      "value": "216/103823",
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. II.5 and V.10",
+      "notes": "Exact rational determinant. On the three collinear inputs, det(M) times product(Ht)^2 is invariant. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "det(M) for the metric in Eq. II.5, in the printed t basis; this label is a basis convention, not a physical unit."
+    },
+    {
+      "name": "wp_metric_determinant",
+      "input": {
+        "t": [
+          10,
+          6,
+          -8
+        ]
+      },
+      "value": "27/830584",
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. II.5 and V.10",
+      "notes": "Exact rational determinant. On the three collinear inputs, det(M) times product(Ht)^2 is invariant. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "det(M) for the metric in Eq. II.5, in the printed t basis; this label is a basis convention, not a physical unit."
+    },
+    {
+      "name": "wp_metric_determinant",
+      "input": {
+        "t": [
+          20,
+          12,
+          -16
+        ]
+      },
+      "value": "27/53157376",
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. II.5 and V.10",
+      "notes": "Exact rational determinant. On the three collinear inputs, det(M) times product(Ht)^2 is invariant. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "det(M) for the metric in Eq. II.5, in the printed t basis; this label is a basis convention, not a physical unit."
+    },
+    {
+      "name": "wp_metric_determinant",
+      "input": {
+        "t": [
+          7,
+          4,
+          -5
+        ]
+      },
+      "value": "783/4574296",
+      "units": null,
+      "evidence_status": "analytic_from_paper_pending_review",
+      "source_locator": "Eqs. II.5 and V.10",
+      "notes": "Exact rational determinant. On the three collinear inputs, det(M) times product(Ht)^2 is invariant. Equation-derived from the cited paper equations; not copied from a paper table.",
+      "target_role": "analytic_fixture_value",
+      "basis_convention": "det(M) for the metric in Eq. II.5, in the printed t basis; this label is a basis convention, not a physical unit."
+    },
+    {
+      "name": "figures_17_18_numeric_posterior_values",
+      "input": null,
+      "value": null,
+      "units": null,
+      "evidence_status": "unsupported",
+      "source_locator": "Figs. 17-18",
+      "notes": "Figs. 17-18 identify plotted results only. No numeric posterior table, raw chain, or historical run record is available.",
+      "target_role": "unsupported_target"
+    },
+    {
+      "name": "dimensionful_f_a_posterior_values",
+      "input": null,
+      "value": null,
+      "units": null,
+      "evidence_status": "unsupported",
+      "target_role": "unsupported_target",
+      "source_locator": "main_PRD.tex, Eqs. (II.4), (A.3), (A.6), and (C.18); Figs. 17-18",
+      "notes": "No numerical posterior target is tabulated, historical chain is absent, and the physical normalization conflict remains unresolved."
+    },
+    {
+      "name": "dimensionful_m_a_posterior_values",
+      "input": null,
+      "value": null,
+      "units": null,
+      "evidence_status": "unsupported",
+      "target_role": "unsupported_target",
+      "source_locator": "main_PRD.tex, Eqs. (II.4), (A.3), (A.6), and (C.18); Figs. 17-18",
+      "notes": "No numerical posterior target is tabulated, historical chain is absent, and the physical normalization conflict remains unresolved."
+    },
+    {
+      "name": "dimensionful_m_QCD_posterior_values",
+      "input": null,
+      "value": null,
+      "units": null,
+      "evidence_status": "unsupported",
+      "target_role": "unsupported_target",
+      "source_locator": "main_PRD.tex, Eqs. (II.4), (A.3), (A.6), and (C.18); Figs. 17-18",
+      "notes": "No numerical posterior target is tabulated, historical chain is absent, and the physical normalization conflict remains unresolved."
+    }
+  ],
+  "limitations": [
+    "Owner confirms that no v1 code exists; commit 6df14e43b51c243784c6516e5dc0a22add28dc93 is only the post-v1 comparison reference.",
+    "No historical data snapshot, raw chain, or Real-NVP weights are identified in the approved archive or public companion Git history; Figs. 17-18 are plots without tabulated posterior values.",
+    "Historical FRST105 heights, key, companion basis crosswalk, chain, and run attribution remain unknown. The separate CYTools 1.4.12 equation-compatible witness is recorded with its key, result digest, identity map, and uncertified search coverage; it is not historical attribution.",
+    "The G2 fixture is one fixed geometry. Finite-ensemble membership, member IDs, ranges by analysis, retained counts, and aggregation weights are separately described in the hash-bound remaining-source addendum and remain incomplete.",
+    "The full holomorphic-curve inventory, II.15/II.16 basis-row boundary, and the II.4/A.3/A.6/C.18 axion normalization conflict remain unresolved. No sampler target or physical axion normalization is adopted."
+  ],
+  "contract_references": [
+    {
+      "id": "source-manifest-v1",
+      "path": "source-manifest-v1.json",
+      "sha256": "a5035d47fcd3fbdd1d298e6e7f6b3471e41b5af11124ff91d887218fc8526ae3",
+      "sections": [
+        "paper",
+        "companion_repository",
+        "owner_decision_records",
+        "conclusions"
+      ],
+      "purpose": "Bind the approved archive, public companion history, scoped Owner-decision records, and missing historical data identity."
+    },
+    {
+      "id": "owner-accepted-remaining-source-addendum",
+      "path": "remaining-source-contract.md",
+      "sha256": "13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea",
+      "sections": [
+        "Other fixed geometries",
+        "Finite ensembles",
+        "Normalizing-flow domains",
+        "Geometry 2 reconstruction evidence after milestone acceptance"
+      ],
+      "status": "accepted_bytes_differ_from_current_file",
+      "purpose": "Current file SHA-256 is 13c88b4dbe97aa8e8eb9f2d72070add3561cc0df2a9c8ce6ee2d32d9f3a287ea. The 2026-11-20 acceptance record names accepted bytes SHA-256 efad51c943bcec6246d464f1b672ea025f66740a6e955997c384bae916b5e2fc; the current file differs only in the status line and one link path. The acceptance remains scoped to its named bytes."
+    },
+    {
+      "id": "draft-spec-R003",
+      "path": "spec.md#R-003",
+      "sha256": "cbdcd55ed145577d275270846e67d31d05b81cb0ee011f941ba933f6c4244eda",
+      "sections": [
+        "R-003 Measure and coordinate conventions"
+      ],
+      "purpose": "Bind the accepted rectangular-generator fiber condition and the unresolved chart-coordinate rules."
+    }
+  ]
+}

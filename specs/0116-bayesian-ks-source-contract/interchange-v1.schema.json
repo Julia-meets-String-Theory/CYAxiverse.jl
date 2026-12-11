@@ -1,0 +1,2077 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cyaxiverse:bayesian-ks-source-fixture:1.0.0",
+  "title": "CYAxiverse Bayesian Kähler–Saxion source fixture",
+  "description": "Draft interchange format. Unknown or unsupported source links are represented explicitly and are not inferred.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_ref",
+    "schema_version",
+    "status",
+    "fixture_id",
+    "claim_scope",
+    "source_revisions",
+    "paper_inputs",
+    "geometry",
+    "membership",
+    "basis",
+    "measure",
+    "sampling",
+    "data_artifacts",
+    "expected_observables",
+    "limitations",
+    "contract_references"
+  ],
+  "properties": {
+    "schema_ref": {
+      "const": "interchange-v1.schema.json"
+    },
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "provisional",
+        "reviewed",
+        "owner_accepted"
+      ]
+    },
+    "fixture_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "claim_scope": {
+      "enum": [
+        "selected_fixed_geometry",
+        "finite_ensemble"
+      ]
+    },
+    "source_revisions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source_revision"
+      }
+    },
+    "paper_inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instanton_charge_matrix",
+        "volume_expression",
+        "divisor_volume_expressions",
+        "K_union_facet_matrix",
+        "source_locators",
+        "reported_likelihoods"
+      ],
+      "properties": {
+        "instanton_charge_matrix": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "volume_expression": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "divisor_volume_expressions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "divisor",
+              "expression",
+              "source_locator"
+            ],
+            "properties": {
+              "divisor": {
+                "type": "string"
+              },
+              "expression": {
+                "type": "string"
+              },
+              "source_locator": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "K_union_facet_matrix": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "source_locators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reported_likelihoods": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "equation",
+              "analysis_scope",
+              "formula",
+              "parameters",
+              "source_locator",
+              "status"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "equation": {
+                "type": "string",
+                "minLength": 1
+              },
+              "analysis_scope": {
+                "type": "string",
+                "minLength": 1
+              },
+              "formula": {
+                "type": "string",
+                "minLength": 1
+              },
+              "parameters": {
+                "type": "object"
+              },
+              "source_locator": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [
+                  "paper_reported_definition",
+                  "partly_defined",
+                  "unknown"
+                ]
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "id": {
+                      "const": "V.2-nearest-prime-divisor-volume"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "parameters": {
+                      "type": "object",
+                      "required": [
+                        "selection_rule",
+                        "tau_QCD_center_string_units",
+                        "tau_QCD_width_string_units"
+                      ],
+                      "properties": {
+                        "selection_rule": {
+                          "type": "string",
+                          "minLength": 1,
+                          "pattern": "\\S"
+                        },
+                        "tau_QCD_center_string_units": {
+                          "const": 40
+                        },
+                        "tau_QCD_width_string_units": {
+                          "const": 5
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "id": {
+                      "const": "V.3-fixed-qcd-host-likelihood"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "parameters": {
+                      "type": "object",
+                      "required": [
+                        "m_QCD_center_microelectronvolts",
+                        "log10_mass_ratio_width",
+                        "tau_QCD_center_string_units",
+                        "tau_QCD_width_string_units"
+                      ],
+                      "properties": {
+                        "m_QCD_center_microelectronvolts": {
+                          "const": 6
+                        },
+                        "log10_mass_ratio_width": {
+                          "type": "number",
+                          "const": 0.5
+                        },
+                        "tau_QCD_center_string_units": {
+                          "const": 40
+                        },
+                        "tau_QCD_width_string_units": {
+                          "const": 5
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "allOf": [
+            {
+              "contains": {
+                "properties": {
+                  "id": {
+                    "const": "V.2-nearest-prime-divisor-volume"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "minContains": 1
+            },
+            {
+              "contains": {
+                "properties": {
+                  "id": {
+                    "const": "V.3-fixed-qcd-host-likelihood"
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "minContains": 1
+            }
+          ]
+        }
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "polytope",
+        "triangulation",
+        "calabi_yau",
+        "kahler_points",
+        "equation_compatible_witness"
+      ],
+      "properties": {
+        "polytope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "paper_label",
+            "dimension",
+            "points_matrix",
+            "matrix_orientation",
+            "source_locator",
+            "identity_status"
+          ],
+          "properties": {
+            "paper_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "dimension": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "points_matrix": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "matrix_orientation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source_locator": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "identity_status": {
+              "enum": [
+                "source_identified",
+                "paper_label_only",
+                "missing",
+                "conflicting"
+              ]
+            }
+          }
+        },
+        "triangulation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frst_label",
+            "height_vector",
+            "source_locator",
+            "identity_status",
+            "companion_mapping_status"
+          ],
+          "properties": {
+            "frst_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "height_vector": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer"
+              }
+            },
+            "source_locator": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "identity_status": {
+              "enum": [
+                "identified",
+                "paper_label_only",
+                "missing",
+                "conflicting"
+              ]
+            },
+            "companion_mapping_status": {
+              "enum": [
+                "verified",
+                "unverified",
+                "not_available"
+              ]
+            }
+          }
+        },
+        "calabi_yau": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dimension",
+            "h11",
+            "construction",
+            "identity_status"
+          ],
+          "properties": {
+            "dimension": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "h11": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "construction": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "identity_status": {
+              "enum": [
+                "source_identified",
+                "paper_description_only",
+                "missing",
+                "conflicting"
+              ]
+            }
+          }
+        },
+        "kahler_points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "coordinates",
+              "source_locator",
+              "evidence_status"
+            ],
+            "properties": {
+              "coordinates": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "source_locator": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "evidence_status": {
+                "enum": [
+                  "paper_defined_input",
+                  "derived_fixture_input",
+                  "unsupported"
+                ]
+              }
+            }
+          }
+        },
+        "equation_compatible_witness": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/equation_compatible_witness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "membership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "ensemble_or_fixed_geometry",
+        "filters",
+        "paper_status",
+        "companion_status",
+        "unit_kind",
+        "count",
+        "analysis_selection",
+        "finite_ensemble_reference"
+      ],
+      "properties": {
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ensemble_or_fixed_geometry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paper_status": {
+          "enum": [
+            "source_defined",
+            "partly_defined",
+            "missing",
+            "conflicting"
+          ]
+        },
+        "companion_status": {
+          "enum": [
+            "verified",
+            "unverified",
+            "missing",
+            "not_applicable"
+          ]
+        },
+        "unit_kind": {
+          "enum": [
+            "fixed_geometry",
+            "finite_ensemble",
+            "moduli_point",
+            "divisor_record",
+            "axion_sample"
+          ]
+        },
+        "count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "analysis_selection": {
+          "$ref": "#/$defs/analysis_selection"
+        },
+        "finite_ensemble_reference": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/finite_ensemble_reference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "coordinates",
+        "divisor_ordering",
+        "basis_transform",
+        "status",
+        "witness_basis_map"
+      ],
+      "properties": {
+        "coordinates": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "divisor_ordering": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "basis_transform": {
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "verified",
+            "partly_defined",
+            "unverified",
+            "missing",
+            "conflicting"
+          ]
+        },
+        "witness_basis_map": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/witness_basis_map"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "measure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "density_formula",
+        "coordinates",
+        "jacobians",
+        "cone_choices",
+        "normalization",
+        "volume_cuts",
+        "status",
+        "chart",
+        "cone_rules",
+        "coordinate_conventions",
+        "generator_route_note"
+      ],
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "density_formula": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coordinates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "jacobians": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/jacobian"
+          }
+        },
+        "cone_choices": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "K_union",
+              "SKC",
+              "DSKC",
+              "unknown"
+            ]
+          }
+        },
+        "normalization": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "adopted_convention",
+            "evidence"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "resolved",
+                "source_conflict",
+                "unresolved",
+                "not_applicable"
+              ]
+            },
+            "adopted_convention": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "owner_decision_binding": {
+              "$ref": "#/$defs/owner_decision_binding"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "source_conflict"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "adopted_convention": {
+                    "type": "null"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "resolved"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              },
+              "then": {
+                "required": [
+                  "owner_decision_binding"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "adopted_convention": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "adopted_convention"
+                ]
+              },
+              "then": {
+                "required": [
+                  "owner_decision_binding"
+                ]
+              }
+            }
+          ]
+        },
+        "volume_cuts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/volume_cut"
+          }
+        },
+        "status": {
+          "enum": [
+            "source_defined",
+            "partly_defined",
+            "missing",
+            "conflicting"
+          ]
+        },
+        "chart": {
+          "$ref": "#/$defs/chart"
+        },
+        "cone_rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/cone_rule"
+          }
+        },
+        "coordinate_conventions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tau_basis_in_metric",
+            "prime_divisor_volumes",
+            "geometric_volume_units",
+            "determinant_basis_label"
+          ],
+          "properties": {
+            "tau_basis_in_metric": {
+              "type": "string",
+              "minLength": 1
+            },
+            "prime_divisor_volumes": {
+              "type": "string",
+              "minLength": 1
+            },
+            "geometric_volume_units": {
+              "type": "string",
+              "minLength": 1,
+              "enum": [
+                "string units"
+              ]
+            },
+            "determinant_basis_label": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "generator_route_note": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source_locator",
+            "applies_to_fixture",
+            "rectangular_case",
+            "normalized_wp_condition",
+            "physical_coordinate_cuts_remove_fiber_factor",
+            "status"
+          ],
+          "properties": {
+            "source_locator": {
+              "type": "string",
+              "minLength": 1
+            },
+            "applies_to_fixture": {
+              "type": "boolean"
+            },
+            "rectangular_case": {
+              "type": "string",
+              "minLength": 1
+            },
+            "normalized_wp_condition": {
+              "type": "string",
+              "minLength": 1
+            },
+            "physical_coordinate_cuts_remove_fiber_factor": {
+              "type": "boolean"
+            },
+            "status": {
+              "enum": [
+                "accepted_contract_condition",
+                "unknown",
+                "not_applicable"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "sampling": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "method",
+          "domain",
+          "diagnostics",
+          "paper_status",
+          "companion_status",
+          "analysis_id",
+          "applies_to_fixture",
+          "source_locator"
+        ],
+        "properties": {
+          "method": {
+            "enum": [
+              "emcee",
+              "real_nvp",
+              "other",
+              "mcmc"
+            ]
+          },
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diagnostics": {
+            "type": "object"
+          },
+          "paper_status": {
+            "enum": [
+              "source_defined",
+              "partly_defined",
+              "missing",
+              "conflicting"
+            ]
+          },
+          "companion_status": {
+            "enum": [
+              "verified",
+              "post_v1_candidate_only",
+              "missing",
+              "not_applicable"
+            ]
+          },
+          "analysis_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "applies_to_fixture": {
+            "type": "boolean"
+          },
+          "source_locator": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "data_artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/data_artifact"
+      }
+    },
+    "expected_observables": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "input",
+          "value",
+          "units",
+          "evidence_status",
+          "source_locator",
+          "target_role"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "input": {},
+          "value": {},
+          "units": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "string units",
+              "dimensionless",
+              "GeV",
+              "eV",
+              null
+            ]
+          },
+          "evidence_status": {
+            "enum": [
+              "paper_reported",
+              "analytic_from_paper_pending_review",
+              "present_in_identified_data",
+              "reproduced",
+              "not_available",
+              "unsupported"
+            ]
+          },
+          "source_locator": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reproduction": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "evidence_locator"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "analytic_replay",
+                  "historical_run_replay"
+                ]
+              },
+              "evidence_locator": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "historical_run_binding": {
+                "$ref": "#/$defs/historical_run_binding"
+              }
+            }
+          },
+          "notes": {
+            "type": "string"
+          },
+          "target_role": {
+            "enum": [
+              "paper_reported_target",
+              "identified_data_value",
+              "analytic_fixture_value",
+              "reproduced_value",
+              "unavailable_target",
+              "unsupported_target"
+            ]
+          },
+          "data_artifact_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "basis_convention": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "paper_reported"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "target_role": {
+                  "const": "paper_reported_target"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "present_in_identified_data"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "data_artifact_id"
+              ],
+              "properties": {
+                "target_role": {
+                  "const": "identified_data_value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "analytic_from_paper_pending_review"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "target_role": {
+                  "const": "analytic_fixture_value"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "reproduced"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "reproduction"
+              ],
+              "properties": {
+                "target_role": {
+                  "const": "reproduced_value"
+                },
+                "value": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              }
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "reproduction"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "not_available"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "target_role": {
+                  "const": "unavailable_target"
+                },
+                "value": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "evidence_status"
+              ],
+              "properties": {
+                "evidence_status": {
+                  "const": "unsupported"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "target_role": {
+                  "const": "unsupported_target"
+                },
+                "value": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "reproduction"
+              ],
+              "properties": {
+                "reproduction": {
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "historical_run_replay"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "reproduction": {
+                  "required": [
+                    "historical_run_binding"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "contract_references": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/contract_reference"
+      }
+    },
+    "owner_decision_binding": {
+      "$ref": "#/$defs/owner_decision_binding"
+    }
+  },
+  "$defs": {
+    "source_revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "uri",
+        "revision_status"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "last_public_tree_before_paper_v1",
+            "owner_directed_post_v1_comparison_code",
+            "paper_v1",
+            "paper_v1_companion_code_revision"
+          ]
+        },
+        "uri": {
+          "type": "string",
+          "format": "uri"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tree_sha": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "artifact_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "revision_status": {
+          "enum": [
+            "exact_paper_v1",
+            "pre_v1_public_tree",
+            "post_v1_code_candidate",
+            "current_main_not_v1",
+            "not_identified",
+            "owner_confirmed_no_v1_code",
+            "source_ref_only",
+            "exact_historical_run_code"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "paper_v1_companion_code_revision"
+              }
+            },
+            "required": [
+              "role"
+            ]
+          },
+          "then": {
+            "properties": {
+              "revision_status": {
+                "const": "owner_confirmed_no_v1_code"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "revision"
+                  ]
+                },
+                {
+                  "required": [
+                    "tree_sha"
+                  ]
+                },
+                {
+                  "required": [
+                    "artifact_sha256"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "revision"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "revision_status": {
+                "const": "exact_paper_v1"
+              }
+            },
+            "required": [
+              "revision_status"
+            ]
+          },
+          "then": {
+            "required": [
+              "role",
+              "uri",
+              "revision",
+              "artifact_sha256"
+            ],
+            "properties": {
+              "role": {
+                "const": "paper_v1"
+              },
+              "uri": {
+                "const": "https://arxiv.org/abs/2512.00144v1"
+              },
+              "revision": {
+                "const": "v1"
+              },
+              "artifact_sha256": {
+                "const": "e80d5707bd1da06d1312d44e0362941b66f9c8cc88d4a06962fbb7b1ef93a43b"
+              }
+            },
+            "not": {
+              "required": [
+                "tree_sha"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "data_artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "path_in_source",
+        "sha256",
+        "status",
+        "artifact_role"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path_in_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "status": {
+          "enum": [
+            "present",
+            "plot_without_tabulated_data",
+            "not_found_in_public_history",
+            "not_in_approved_archive",
+            "unavailable"
+          ]
+        },
+        "notes": {
+          "type": "string"
+        },
+        "artifact_role": {
+          "enum": [
+            "historical_input",
+            "historical_run_record",
+            "historical_chain",
+            "historical_analysis_data",
+            "model_weights",
+            "paper_figure",
+            "source_manifest",
+            "other"
+          ]
+        }
+      }
+    },
+    "contract_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "path",
+        "sha256",
+        "sections",
+        "purpose"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    },
+    "equation_compatible_witness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "tool",
+        "tool_version",
+        "canonical_simplex_key",
+        "reconstructed_heights",
+        "evidence_reference",
+        "result_record_locator",
+        "result_record_sha256",
+        "generator_source_locator",
+        "generator_source_sha256",
+        "basis_map",
+        "ordered_divisor_columns",
+        "printed_extreme_facet_rows",
+        "redundant_raw_mori_cap_rows",
+        "search_coverage_status",
+        "historical_attribution_status",
+        "supporting_contract_reference",
+        "reconstructed_heights_point_order"
+      ],
+      "properties": {
+        "status": {
+          "const": "bounded_equation_compatible_reconstruction"
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tool_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonical_simplex_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reconstructed_heights": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          }
+        },
+        "evidence_reference": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "result_record_locator": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "result_record_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "generator_source_locator": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "generator_source_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "basis_map": {
+          "enum": [
+            "identity",
+            "unknown"
+          ]
+        },
+        "ordered_divisor_columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "printed_extreme_facet_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "redundant_raw_mori_cap_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "search_coverage_status": {
+          "enum": [
+            "certified",
+            "uncertified",
+            "unknown"
+          ]
+        },
+        "historical_attribution_status": {
+          "enum": [
+            "verified",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "supporting_contract_reference": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reconstructed_heights_point_order": {
+          "type": "array",
+          "minItems": 8,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "analysis_selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "analysis",
+        "qcd_host_rule",
+        "fixture_scope"
+      ],
+      "properties": {
+        "analysis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "qcd_host_rule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fixture_scope": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "finite_ensemble_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "sections",
+        "status"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "witness_basis_map": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "map",
+        "ordered_columns",
+        "historical_crosswalk_status"
+      ],
+      "properties": {
+        "status": {
+          "const": "verified_for_equation_compatible_witness_only"
+        },
+        "map": {
+          "enum": [
+            "identity",
+            "unknown"
+          ]
+        },
+        "ordered_columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "historical_crosswalk_status": {
+          "enum": [
+            "verified",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "jacobian": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "from_coordinates",
+        "to_coordinates",
+        "factor",
+        "source_locator",
+        "status",
+        "factor_derivative"
+      ],
+      "properties": {
+        "route": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "from_coordinates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "to_coordinates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "factor": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "source_locator": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "factor_derivative": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "chart": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "analysis",
+            "source_locators",
+            "physical_coordinates",
+            "H",
+            "theta_bar_definition",
+            "det_H",
+            "log_density_wrt_d_theta_bar",
+            "row_choice_note",
+            "printed_stretch_boundary_points"
+          ],
+          "properties": {
+            "status": {
+              "const": "defined"
+            },
+            "analysis": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_locators": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "physical_coordinates": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "H": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            "theta_bar_definition": {
+              "type": "string",
+              "minLength": 1
+            },
+            "det_H": {
+              "type": "number"
+            },
+            "log_density_wrt_d_theta_bar": {
+              "type": "string",
+              "minLength": 1
+            },
+            "row_choice_note": {
+              "type": "string",
+              "minLength": 1
+            },
+            "printed_stretch_boundary_points": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "input",
+                  "Ht",
+                  "facet_rows_touching_Ht_eq_1"
+                ],
+                "properties": {
+                  "input": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "Ht": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "facet_rows_touching_Ht_eq_1": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "reason",
+            "source_locator"
+          ],
+          "properties": {
+            "status": {
+              "const": "unknown"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_locator": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "cone_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cone",
+        "condition",
+        "source_locator",
+        "status",
+        "unknowns"
+      ],
+      "properties": {
+        "cone": {
+          "enum": [
+            "K_union",
+            "SKC",
+            "DSKC"
+          ]
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unknowns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "volume_cut": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "analysis",
+        "lower",
+        "upper",
+        "source_locator",
+        "applies_to_fixture",
+        "status"
+      ],
+      "properties": {
+        "analysis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lower": {
+          "type": [
+            "string",
+            "number",
+            "null"
+          ]
+        },
+        "upper": {
+          "type": [
+            "string",
+            "number",
+            "null"
+          ]
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "tip_definition": {
+          "type": "string"
+        },
+        "source_locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "applies_to_fixture": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "paper_reported_approximation_value": {
+          "type": [
+            "string",
+            "number",
+            "null"
+          ]
+        },
+        "paper_reported_approximation_status": {
+          "enum": [
+            "paper_reported_approximation"
+          ]
+        }
+      }
+    },
+    "historical_run_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code_revision",
+        "data_artifacts",
+        "input_artifact_sha256",
+        "run_record_sha256",
+        "input_artifact_id",
+        "run_record_artifact_id"
+      ],
+      "properties": {
+        "code_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "data_artifacts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "sha256"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "input_artifact_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "run_record_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "input_artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_record_artifact_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "owner_decision_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "decision_id",
+        "contract_reference_id"
+      ],
+      "properties": {
+        "decision_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "contract_reference_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "claim_scope"
+        ],
+        "properties": {
+          "claim_scope": {
+            "const": "selected_fixed_geometry"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "membership": {
+            "properties": {
+              "unit_kind": {
+                "const": "fixed_geometry"
+              },
+              "count": {
+                "const": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "claim_scope"
+        ],
+        "properties": {
+          "claim_scope": {
+            "const": "finite_ensemble"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "membership": {
+            "properties": {
+              "unit_kind": {
+                "const": "finite_ensemble"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "owner_accepted"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "owner_decision_binding"
+        ]
+      }
+    }
+  ]
+}
