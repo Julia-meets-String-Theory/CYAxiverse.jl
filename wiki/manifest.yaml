@@ -27,7 +27,7 @@ pages:
       - src/structs.jl
       - scripts/batch_physical_spectrum.jl
       - docs/src/userguide.md
-      - validation/physical_evidence_audit_20260825.md
+      - validation/RETIRED_physical_scaling_evidence_20260825.md
     issues: []
     pull_requests: []
 
