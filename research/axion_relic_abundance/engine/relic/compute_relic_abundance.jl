@@ -205,6 +205,10 @@ const SCEN=[(String(s["label"]),Float64(s["T_reh_GeV"]),s) for s in CFG["reheati
 # [G7] methodology version and per-scenario constant pre-reheating equation of state w_R (methodology v2). A v1 configuration has
 # no methodology_version and no per-scenario w_R: every scenario then uses w_R = W_REHEAT = 0 through the frozen v1 function.
 const METHOD_VERSION=Int(get(CFG,"methodology_version",1))
+# [G8] kinetic normalization of the input spectra (CYAX-0232), read by A1 from every file: a label, no factor is applied here
+include(joinpath(@__DIR__,"..","input","spectrum_convention.jl"))
+const KINETIC=["kinetic_normalization","kinetic_normalization_inferred"].=>run_convention(CFG["input"])
+const LABELLED=KINETIC[1].second!=LEGACY_CONVENTION   # tables of historical spectra keep their frozen columns
 METHOD_VERSION in (1,2) || error("unsupported methodology_version $(get(CFG,"methodology_version",1)) (this script implements 1 and 2)")
 function scenario_wR(lab,s)
     if METHOD_VERSION==1
@@ -282,6 +286,7 @@ lines=readlines(TABLE_PATH); hdr=split(lines[1],','); col=Dict(String(h)=>i for 
 need=("geometry_id","h11","mode_index","mode_rank_desc","log10_mass_eV","log10_f_pert_GeV","f_relic_over_f_pert",
       "theta_reference","vacuum_status","cy_volume","inflation_valid","above_mKK","above_fpert")
 for c in need; haskey(col,c) || error("mode table lacks column $c"); end
+haskey(col,KINETIC[1].first)==LABELLED || error("mode table and run configuration state different kinetic normalizations")   # [G8]
 modes=NamedTuple[]
 for l in lines[2:end]
     isempty(strip(l)) && continue
@@ -523,8 +528,9 @@ const H11_COLS=["h11","scenario","geometries","modes","n_FROZEN","n_LATE","n_POS
 
 # ---------------------------------------------------------------- run
 # [G7] v2: column w_R appended to every table (schema relic_abundance_production_outputs/2); v1 tables are unchanged
-tagw(X,lab)=(for x in X; x["w_R"]=WR_OF[lab]; end; X)
+tagw(X,lab)=(for x in X; x["w_R"]=WR_OF[lab]; push!(x,KINETIC...); end; X)
 METHOD_VERSION>=2 && for c in (MASTER_COLS,GEOM_COLS,VALIDITY_COLS,H11_COLS); push!(c,"w_R"); end
+LABELLED && for c in (MASTER_COLS,GEOM_COLS,VALIDITY_COLS,H11_COLS); append!(c,first.(KINETIC)); end   # [G8]
 summary=OD(); POPSUM=OD(); census_cols=["geometry_id","h11","mode_index","mode_rank_desc","log10_mass_eV","vacuum_status","inflation_valid","above_mKK","above_fpert"]   # [G6]
 census_rows=[Dict{String,Any}("geometry_id"=>r.geometry_id,"h11"=>r.h11,"mode_index"=>r.mode_index,"mode_rank_desc"=>r.mode_rank_desc,
     "log10_mass_eV"=>r.logm,"vacuum_status"=>r.vacuum_status) for r in modes]
@@ -567,11 +573,12 @@ for (lab,treh,s) in SCEN
             "sum_over_included_modes_PRE"=>sumornothing(pre),"note"=>"sums across geometries are bookkeeping only; each geometry is a separate universe"])
         push!(summary,lab=>OD(["T_reh_GeV"=>treh,"three_H_R_eV"=>3HR*1e9,"census"=>census_block(rows,G),"abundance"=>ab]))
         METHOD_VERSION>=2 && (push!(summary[end].second,"w_R"=>WR_OF[lab]))   # [G7]
+        LABELLED && append!(summary[end].second,KINETIC)   # [G8]
     end
 end
 MODE=="census" && write_table(joinpath(OUTDIR,"census_modes.csv"),census_cols,census_rows)
 MODE=="abundance" && json_write(joinpath(OUTDIR,"population_validity_summary.json"),OD(["definition"=>"abundance validity classes (METHODOLOGY.md); theta primary = EVALUATED_POSITIVE + EVALUATED_ZERO, sensitivity adds PARTIAL_VALIDITY (partial sums), INFLATION_INVALID_ALL is not evaluated",
-    "scenarios"=>POPSUM]))   # [G6]
+    "scenarios"=>POPSUM,(LABELLED ? KINETIC : [])...]))   # [G6] [G8]
 json_write(joinpath(OUTDIR,MODE=="census" ? "census_summary.json" : "global_summary.json"),summary)
 meta=OD(["mode"=>MODE,"rows"=>N,"is_full_population"=>is_population,"production_run_approved"=>RUN["production_run_approved"],
     "script"=>abspath(@__FILE__),"script_sha256"=>filesha(abspath(@__FILE__)),"config"=>CONFIG_PATH,"config_sha256"=>filesha(CONFIG_PATH),
@@ -588,5 +595,6 @@ meta=OD(["mode"=>MODE,"rows"=>N,"is_full_population"=>is_population,"production_
         "inflation_cut_unit"=>"mode","mKK_flag_M_pl_GeV"=>MPL_KK_GEV,"mKK_and_fpert"=>"flags only","light_window_100eV"=>"not applied",
         "FROZEN_LATE"=>"census only"])])
 METHOD_VERSION>=2 && pushfirst!(meta,"methodology_version"=>METHOD_VERSION)   # [G7] v1 metadata keeps its frozen key set
+append!(meta,KINETIC)   # [G8] in every run, historical ones included
 json_write(joinpath(OUTDIR,"run_metadata.json"),meta)
 println("[$(stamp())] done: outputs in $OUTDIR")

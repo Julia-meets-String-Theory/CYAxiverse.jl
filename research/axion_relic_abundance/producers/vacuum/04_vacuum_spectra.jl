@@ -14,6 +14,7 @@
 using CYAxiverse, HDF5, LinearAlgebra, Logging, ArbNumerics
 include(joinpath(dirname(Base.active_project()), "scripts", "batch_physical_spectrum.jl"))   # production writer, not run
 include(joinpath(@__DIR__, "common.jl"))
+include(joinpath(@__DIR__, "..", "..", "engine", "input", "spectrum_convention.jl"))
 const G = CYAxiverse.generate
 const PREC = 500
 
@@ -55,6 +56,7 @@ open(out_jsonl, "w") do io
             # stored (frozen) theta = 0 spectrum
             ref = spectra_file(spectra_ref, h, pos)
             old = h5open(ref, "r") do f
+                require_same_convention(f, CYAxiverse)
                 p = f["spectrum/physical"]
                 (; m=read(p["m"]), fpert=read(p["fpert_log10"]), ls=read(p["lambda_self_log10"]),
                    lss=read(p["lambda_self_sign"]), fK=read(p["fK_log10"]))

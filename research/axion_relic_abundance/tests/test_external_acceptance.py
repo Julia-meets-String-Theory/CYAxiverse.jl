@@ -116,7 +116,13 @@ def c_genuine_verify():
     cyax = P.get("CYAX_REPO") or os.path.normpath(f"{REPO}/../..")
     if not (os.path.exists(f"{cyax}/scripts/batch_physical_spectrum.jl") and P.get("JULIA_VMM")):
         return "SKIPPED", "producer toolchain (CYAX_REPO or enclosing checkout, JULIA_VMM) not configured"
-    codes, W = pipeline("genuine_verify", f"{FX}/list_genuine_verify.json", theta=False)
+    lst = f"{FX}/list_genuine_verify.json"
+    if "KINETIC_NORMALIZATION" in open(f"{cyax}/src/CYAxiverse.jl").read():       # a sugra_c1 checkout verifies sugra_c1 spectra only (CYAX-0232)
+        L = json.load(open(lst))
+        for x in L["spectra"]:
+            x["path"] = x["path"].replace("external_acceptance/data/", "external_acceptance/data_sugra_c1/")
+        lst = f"{T}/list_genuine_verify_sugra_c1.json"; json.dump(L, open(lst, "w"))
+    codes, W = pipeline("genuine_verify", lst, theta=False)
     if codes != [0, 0]:
         return "FAIL", f"exit codes {codes}"
     man = json.load(open(f"{W}/relic_input/relic_abundance_input_manifest.json"))

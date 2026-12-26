@@ -34,11 +34,15 @@ const ODM = Float64(CFG["dark_matter"]["Omega_DM_h2"])
 const X_LO = Float64(CFG["dark_matter"]["TIGHT_DM"][1]); const X_HI = Float64(CFG["dark_matter"]["TIGHT_DM"][2])
 const TH_REF = Float64(CFG["theta"]["theta_ref"]); const TH_MAX = Float64(CFG["theta"]["theta_max"])
 CFG["theta"]["theta_min"] === nothing || error("the final analysis has no lower theta cutoff")
+# kinetic normalization of the relic run (CYAX-0232), copied to the theta outputs; those of historical spectra keep their frozen content
+include(joinpath(REPO, "engine", "input", "spectrum_convention.jl"))
+const KINETIC = ["kinetic_normalization", "kinetic_normalization_inferred"] .=> run_convention(PCFG["input"])
+const LABELLED = KINETIC[1].second != LEGACY_CONVENTION
 const W = log10(sqrt(X_HI / X_LO))                     # common TIGHT window width in log10(theta)
 
 sha(p) = bytes2hex(open(sha256, p))
 csvw(path, df) = (mkpath(dirname(path)); CSV.write(path, df); println("wrote ", relpath(path, FA)))
-jsonw(path, x) = (mkpath(dirname(path)); open(io -> JSON.print(io, x, 1), path, "w"); println("wrote ", relpath(path, FA)))
+jsonw(path, x) = (mkpath(dirname(path)); open(io -> JSON.print(io, LABELLED ? merge(x, Dict(KINETIC)) : x, 1), path, "w"); println("wrote ", relpath(path, FA)))
 # column types from the output schema, not from inference: %.17g writes an integral float such as 1.19e16 without a
 # decimal point, and a small table may hold only such values in a column (Int64 inference would then overflow f^2)
 # methodology v2 adds the column w_R to every table (configs/relic_output_schema_v2.json); a v1 run configuration has no methodology_version
@@ -48,7 +52,11 @@ const SCHEMA_TABLES = JSON.parsefile(joinpath(REPO, "configs", METHOD_VERSION ==
 # constant pre-reheating equation of state of every scenario: fixed 0 in v1, the scenario's w_R in v2
 const WR = Dict(String(s["label"]) => (METHOD_VERSION == 1 ? 0.0 : Float64(s["w_R"])) for s in PCFG["reheating"]["scenarios"])
 # v2 theta outputs carry w_R next to every scenario label (v1 outputs are unchanged)
-tagw!(df) = (METHOD_VERSION >= 2 && nrow(df) > 0 && (df.w_R = [WR[l] for l in df.scenario]); df)
+function tagw!(df)
+    METHOD_VERSION >= 2 && nrow(df) > 0 && (df.w_R = [WR[l] for l in df.scenario])
+    LABELLED && nrow(df) > 0 && foreach(((k, v),) -> df[!, k] .= v, KINETIC)
+    return df
+end
 floatcols(t) = Dict(Symbol(c["name"]) => Float64 for c in SCHEMA_TABLES[t] if c["type"] == "float")
 geometry(lab) = CSV.read(joinpath(PTAB, "geometry_summary_$(lab).csv"), DataFrame; missingstring="NA", types=floatcols("geometry_summary_<label>.csv"))
 master(lab) = CSV.read(joinpath(PTAB, "master_modes_$(lab).csv"), DataFrame; missingstring="NA", types=floatcols("master_modes_<label>.csv"))

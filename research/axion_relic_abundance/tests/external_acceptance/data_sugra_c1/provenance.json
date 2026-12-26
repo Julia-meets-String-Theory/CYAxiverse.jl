@@ -1,0 +1,8 @@
+{
+ "description": "The two geometries of ../data (same polytopes, triangulations and stored potentials) with physical spectra recomputed in the current kinetic normalization.",
+ "schema_version": "cyaxiverse-physical-spectrum-4",
+ "kinetic_normalization": "sugra_c1",
+ "producer": "scripts/batch_physical_spectrum.jl of CYAxiverse.jl vmm 9073512010bb1778aa139dd8a34f331ccbd4a56d, Julia 1.12.7, --prec 500 --quartics",
+ "vacuum": "theta = 0 inertia scan (producers/vacuum/00_theta0_inertia_scan.jl) with the same revision: no tachyonic direction with |m| >= H0, inertia count equal to the stored mode count (6 and 1)",
+ "relation_to_../data": "m x 1/sqrt(2), f_pert x sqrt(2), lambda x 1/4 for every mode; tests/test_kinetic_normalization.jl checks it"
+}

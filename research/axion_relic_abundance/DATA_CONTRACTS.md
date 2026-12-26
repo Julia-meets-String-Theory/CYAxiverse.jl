@@ -63,7 +63,7 @@ by `scripts/batch_physical_spectrum.jl`) and applies only to θ = 0 spectra.
 | `spectrum/physical/fpert_log10` | log10(f_pert / GeV) | finite; equals m − 9 − ½ `lambda_self_log10` to 1e-9 |
 | `spectrum/physical/lambda_self_log10`, `lambda_self_sign` | log10 \|λ_iiii\| (GeV⁴ normalisation of the writer), sign ∈ {−1, +1} | same length as `m` |
 | `spectrum/physical/mode_indices` | 0-based indices in the ascending eigenmode list | unique, exactly the top block h11−n … h11−1 |
-| `spectrum/physical/metadata/*` | `h11`, `polytope`, `frst`, `prec`, `quartics`, `threshold_log10`, `status`, `terminal_status`, `provisional`, `schema_version`, `evaluation_point` | prec = 500, quartics = 1, threshold = log10 H0 (±1e-12), status and terminal_status `completed`, provisional = 0, schema `cyaxiverse-physical-spectrum-3`, h11 and frst equal to the geometry_id |
+| `spectrum/physical/metadata/*` | `h11`, `polytope`, `frst`, `prec`, `quartics`, `threshold_log10`, `status`, `terminal_status`, `provisional`, `schema_version`, `kinetic_normalization`, `evaluation_point` | prec = 500, quartics = 1, threshold = log10 H0 (±1e-12), status and terminal_status `completed`, provisional = 0, schema and label: `cyaxiverse-physical-spectrum-4` with `kinetic_normalization = sugra_c1`, or `cyaxiverse-physical-spectrum-3` without label (`legacy_c_half`), the same for all files of a run; h11 and frst equal to the geometry_id |
 | `cytools/geometric/CY_volume`, `cytools/geometric/h11` | string-frame CY volume; Hodge number | volume finite and positive |
 | `vacuum_correction/` group | present only for spectra about a validated minimum | iff `evaluation_point = validated_leading_branch_minimum` (status VACUUM_CORRECTED) |
 
@@ -75,7 +75,7 @@ the contract checks (A1) stay uniform. A researcher with only masses and decay c
   log10(f/GeV), `lambda_self_log10` = 2 (m − 9 − fpert_log10), `lambda_self_sign` = ±1, `mode_indices` = h11−n … h11−1, all of the same length n;
 - the metadata as **datasets** (not attributes) in `spectrum/physical/metadata/`: `h11`, `polytope` (equal to the `np_` index), `frst`, `prec = 500`,
   `quartics = 1`, `threshold_log10 = -32.826522356547`, `status = terminal_status = completed`, `provisional = 0`, `schema_version =
-  cyaxiverse-physical-spectrum-3`; `evaluation_point` must be **absent** (spectrum about θ = 0, as written by vmm) or exactly
+  cyaxiverse-physical-spectrum-4`, `kinetic_normalization = sugra_c1` (the values must be computed in that convention); `evaluation_point` must be **absent** (spectrum about θ = 0, as written by vmm) or exactly
   `validated_leading_branch_minimum` (repaired spectrum, which also needs the `vacuum_correction/` group); any other value is refused;
 - `cytools/geometric/CY_volume` (> 0, finite) and `cytools/geometric/h11`;
 - a vacuum statement in the spectra list: `DOCUMENTED_EXTERNAL` with method, reference and checksummed evidence (a spectrum that is not
@@ -125,6 +125,11 @@ and the emitted corrected-spectrum locator. Also:
 checksum entry for each of the manifest and geometry CSV, with no unexpected
 entries), `spectra/<geometry_id>/cyax.h5` (symlinks).
 
+The builders write `kinetic_normalization` and `kinetic_normalization_inferred`
+to the manifest. The spectrum files decide: A1 reads the convention from every
+file and refuses a mixture, or a manifest that states another one. An older
+manifest without these fields stays valid.
+
 Historical producer manifests created before `producer_evidence` was added
 may omit the evidence map. A1 then reviews the original producer rows in the
 standard `vacuum_repair/00_theta0_inertia_scan.jsonl` through
@@ -136,7 +141,11 @@ the producer claim is rejected; the test fixture is not a whitelist.
 
 Column names, types, units and NA rules of every table: `configs/relic_output_schema.json` (methodology v1) or `configs/relic_output_schema_v2.json` (v2: the same tables plus the
 column `w_R` appended last, and the branch label `fuzzy_wR_general_eq2.10_2.15` for PRE modes with w_R != 0; `fuzzy_wR0_eq2.10_2.15` for w_R = 0). v2 theta outputs carry `w_R` in
-every per-scenario table and summary (v1 theta outputs are unchanged). (null token `NA`, booleans
+every per-scenario table and summary (v1 theta outputs are unchanged). Kinetic normalization: runs on `sugra_c1` spectra append the columns `kinetic_normalization` and
+`kinetic_normalization_inferred` to the A1 mode and geometry tables, the relic tables and the theta tables with a scenario column. The summary JSON files of these runs carry both fields too.
+Tables and summaries of `legacy_c_half` runs keep their historical content.
+Every run records both fields in the input manifest, `a1_input_verification.json`, `run_config.json` (`input`), `run_metadata.json` and the theta
+`input_verification.json`. (null token `NA`, booleans
 `true`/`false`, floats written with `%.17g`, so round-trip exact). Read the tables with the schema types: an integral
 float such as 1.1873334118689998e16 is written without a decimal point, and type inference on a small table can
 otherwise yield an integer column. Main units: masses eV, decay constants GeV, temperatures GeV, H in GeV

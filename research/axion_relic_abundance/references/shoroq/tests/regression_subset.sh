@@ -8,7 +8,7 @@
 #   WORK         output directory (default: a new temporary directory); summary in WORK/regression_subset.json
 #   H11, N       subset: positions 1..N at one h11 (positions keep their seeds 20260930 + position)
 source "$(dirname "$0")/../../../engine/common.sh"
-require_producer_toolchain
+require_producer_toolchain pinned
 [[ $# -ge 1 ]] || die "usage: $0 FROZEN_ROOT [WORK] [H11] [N]"
 [[ -d "$1" ]] || die "FROZEN_ROOT $1 is not a directory (see references/shoroq/tests/verify_frozen_reference.py for the expected layout)"
 FR="$(cd "$1" && pwd)"; WORK="${2:-$(mktemp -d)}"; H="${3:-11}"; N="${4:-12}"; export WORK; mkdir -p "$WORK/logs"

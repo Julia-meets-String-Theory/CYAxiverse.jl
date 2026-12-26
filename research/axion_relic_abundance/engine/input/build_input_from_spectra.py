@@ -22,6 +22,9 @@ from collections import Counter, defaultdict
 
 import h5py
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "relic"))
+from common import KINETIC_KEYS, LEGACY_CONVENTION, common_convention, stored_convention  # noqa: E402
+
 ap = argparse.ArgumentParser()
 ap.add_argument("spectra_list"); ap.add_argument("out_dir"); ap.add_argument("--inertia-scan", default=None)
 a = ap.parse_args()
@@ -54,6 +57,7 @@ if a.inertia_scan:
         r = json.loads(line); scan[(r["h11"], r["position"], r.get("frst", 1))] = r
 
 records, seen, refused = [], set(), []
+conventions = {}                                     # geometry_id -> (kinetic_normalization, inferred)
 source_identities = {}
 source_contents = {}
 source_identity_flags = []
@@ -97,6 +101,10 @@ for k, e in enumerate(L["spectra"]):
         ep = md["evaluation_point"][()] if "evaluation_point" in md else b""
         ep = ep.decode() if isinstance(ep, bytes) else str(ep)
         corrected = ep == "validated_leading_branch_minimum" or "vacuum_correction" in f
+        try:
+            conventions[gid] = stored_convention(f)
+        except ValueError as err:
+            sys.exit(f"{gid}: {err}")
     status = "VACUUM_CORRECTED" if corrected else "ORIGINAL_SPECTRUM"
     v = dict(e.get("vacuum_validation") or {})
     req = v.get("state", "UNVERIFIED")
@@ -109,6 +117,8 @@ for k, e in enumerate(L["spectra"]):
             state, reason = "UNVERIFIED", "no inertia-scan record (run run_00_prepare_from_spectra.sh)"
         elif "error" in s:
             state, reason = "UNVERIFIED", f"inertia scan failed: {s['error']}"
+        elif s.get("kinetic_normalization", LEGACY_CONVENTION) != conventions[gid][0]:
+            state, reason = "UNVERIFIED", "the inertia scan was computed in another kinetic normalization than the spectrum"
         elif s["inertia_below_minus_H0"] > 0:
             state, reason = "TACHYONIC_AT_THETA0", f"{s['inertia_below_minus_H0']} tachyonic direction(s) with |m| >= H0 at theta = 0"
         elif not (s["inertia_above_H0"] == s["stored_physical_count"] == n):
@@ -158,6 +168,10 @@ for k, e in enumerate(L["spectra"]):
                    validation_status=state, exclusion_reason=reason)
     records.append(rec)
 
+try:
+    KINETIC = dict(zip(KINETIC_KEYS, common_convention(conventions)))
+except ValueError as err:
+    sys.exit(str(err))
 if refused and POLICY == "refuse":
     sys.exit("vacuum not usable for %d geometr%s (vacuum_policy.on_unusable = refuse):\n  " % (len(refused), "y" if len(refused) == 1 else "ies")
              + "\n  ".join(f"{g}: {s} ({r})" for g, s, r in refused))
@@ -182,6 +196,7 @@ manifest = {
     "purpose": L.get("description", "relic input from existing CYAxiverse physical spectra"),
     "population_rule": "Only CYAxiverse stored physical modes (m >= H0 = 10^%.4f eV) enter; the unit of exclusion is the geometry." % THR,
     "spectrum_source_base": "",
+    **KINETIC,
     "source_list": {"path": os.path.abspath(a.spectra_list), "sha256": sha(a.spectra_list)},
     "vacuum_policy": {"on_unusable": POLICY},
     "inertia_scan": {"path": os.path.abspath(a.inertia_scan), "sha256": sha(a.inertia_scan)} if a.inertia_scan else None,
@@ -201,5 +216,7 @@ with open(f"{OUT}/SHA256SUMS.txt", "w") as f:
     for name in ("relic_abundance_input_manifest.json", "relic_abundance_input_geometries.csv"):
         f.write(f"{sha(f'{OUT}/{name}')}  {name}\n")
 print(json.dumps(summary, indent=1))
+print(f"kinetic normalization of the input spectra: {KINETIC['kinetic_normalization']}"
+      + (" (inferred: unlabelled spectra from before CYAX-0232)" if KINETIC["kinetic_normalization_inferred"] else ""))
 for g, s, r in refused:
     print(f"EXCLUDED {g}: {s} ({r})")

@@ -6,6 +6,7 @@
 # Usage: CYAXIVERSE_DATA_DIR=<WORK>/materialized julia --project=<code> 00_theta0_inertia_scan.jl LIST_TSV SPECTRA_VIEW OUT_JSONL [prec]
 # LIST_TSV columns h11, position[, frst] (frst defaults to 1; the record carries "frst" only when the column is given).
 using CYAxiverse, HDF5, LinearAlgebra
+include(joinpath(@__DIR__, "..", "..", "engine", "input", "spectrum_convention.jl"))
 const G = CYAxiverse.generate
 tojson(x::AbstractString) = "\"" * replace(x, "\\" => "\\\\", "\"" => "\\\"") * "\""
 tojson(x::Bool) = x ? "true" : "false"
@@ -27,6 +28,9 @@ open(out, "w") do io
         length(r) >= 3 && (rec["frst"] = frst)
         try
             t0 = time()
+            stored = joinpath(spectra, "h11_" * lpad(h, 3, '0'), "np_" * lpad(pos, 7, '0'), "cy_" * lpad(frst, 7, '0'), "cyax.h5")
+            convention = h5open(f -> require_same_convention(f, CYAxiverse), stored, "r")
+            convention == LEGACY_CONVENTION || (rec["kinetic_normalization"] = convention)      # historical records keep their fields
             g = CYAxiverse.structs.GeometryIndex(h, pos, frst)
             fac = CYAxiverse.read.potential_factored(g)
             C, L, Q = fac.C, fac.L, fac.Q
@@ -63,7 +67,7 @@ open(out, "w") do io
             end
             cert = G._certified_float64_inertia_count(C, Lt, Qt, thr)
             rec["certified_float64_count"] = cert === nothing ? -1 : cert
-            m = h5open(joinpath(spectra, "h11_" * lpad(h, 3, '0'), "np_" * lpad(pos, 7, '0'), "cy_" * lpad(frst, 7, '0'), "cyax.h5"), "r") do f
+            m = h5open(stored, "r") do f
                 read(f["spectrum/physical/m"])
             end
             rec["stored_physical_count"] = length(m)

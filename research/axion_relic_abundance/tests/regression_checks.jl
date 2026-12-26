@@ -40,7 +40,9 @@ function compare_metadata(a, b)
     old, new = JSON.parsefile(a), JSON.parsefile(b)
     different = filter(k -> get(old, k, nothing) != get(new, k, nothing), union(keys(old), keys(new)))
     println("run_metadata keys differing: ", sort(collect(different)))
-    return issubset(different, ["script", "script_sha256", "config", "config_sha256", "mode_table"])
+    label = ("kinetic_normalization" => "legacy_c_half", "kinetic_normalization_inferred" => true)      # added by CYAX-0232 (historical spectra)
+    return issubset(different, ["script", "script_sha256", "config", "config_sha256", "mode_table", first.(label)...]) &&
+        all(new[k] == v for (k, v) in label)
 end
 
 function compare_verification(a, b)

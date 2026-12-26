@@ -315,3 +315,14 @@ the validated w_R = 0 results frozen). Base: PR head `8d1f268`. All v1 outputs (
 - **`examples/wR_general/`**, **`tests/test_wR_general.py`**, **`tests/v1_example_sha256.json`**, **`tests/ode_onset_check_wR.py`**: *new*.
 - Docs: `METHODOLOGY.md` (section "Methodology v2"), `DATA_CONTRACTS.md` (1b, 6), `README.md`, this file.
 - Exploratory material `relic_wR_sensitivity_exploratory/` (outside the repository, no input checksums) was **not** used as evidence; it was only a comparison target.
+
+## Kinetic normalization of the input spectra (CYAX-0232, 2026-12-26)
+
+Current vmm spectra (`cyaxiverse-physical-spectrum-4`, `sugra_c1`) are accepted next to the historical ones (`legacy_c_half`), one convention per run. No formula, criterion, tolerance or
+constant changed, and no normalization factor is applied by the module. Tables of historical runs are byte-identical to before.
+
+- **`engine/input/spectrum_convention.jl`**: *new*; the acceptance rule, with its Python counterpart in **`engine/relic/common.py`**. Used by the input builders, A1, the relic driver, the theta
+  stage and the producers.
+- **`engine/relic/compute_relic_abundance.jl`**: change G8 (`tests/driver_changes.json`), the label in tables and metadata; the physics block is untouched.
+- **`engine/common.sh`**, **`producers/`**: a solver in the convention of the spectra; the geometry cross-check compares C Cᵀ with K_real⁻¹ of the package in use.
+- **`tests/test_kinetic_normalization.jl`**, **`tests/external_acceptance/data_sugra_c1/`**: *new*.

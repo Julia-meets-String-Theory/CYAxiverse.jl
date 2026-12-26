@@ -67,9 +67,14 @@ Everything is in `research/axion_relic_abundance/`. The repository already uses 
 - Within this checkout, an empty `CYAX_REPO` defaults to the enclosing CYAxiverse.jl repository. This is the only behavioural change made for integration.
 
 **Revision pin.**
-- The producers and `VERIFY` inputs check that `CYAX_REPO` is at `a5eacd8`, the revision of the reference dataset.
-- Any other revision, including this branch, needs `ALLOW_OTHER_CYAX_COMMIT=1` and prints a warning.
-- This is intentional: bitwise reproduction of the reference is demonstrated at `a5eacd8`, and at `f12fbb8` up to the configuration digest.
+- The producers and `VERIFY` inputs need a solver in the convention of the spectra. Two kinds of `CYAX_REPO` are accepted:
+  - `a5eacd8`, the revision of the reference dataset (`legacy_c_half`);
+  - a checkout that declares `KINETIC_NORMALIZATION = :sugra_c1` (CYAX-0232), for current spectra. Its revision is recorded, not pinned.
+- Every use of the solver writes its revision and whether its working tree is modified to `WORK/logs/pipeline.log`.
+- The scripts that reproduce the historical dataset (`references/shoroq/run_reference.sh`, `tests/regression_subset.sh` and `tests/regression_full.sh` there) accept only `a5eacd8`.
+- The inertia scan and the vacuum-spectrum producer compare the convention of the loaded package with every stored spectrum and stop if they differ. No setting skips this check.
+- Any other revision needs `ALLOW_OTHER_CYAX_COMMIT=1` and prints a warning.
+- The pin is intentional: bitwise reproduction of the reference is demonstrated at `a5eacd8`, and at `f12fbb8` up to the configuration digest.
 - The engine alone (existing spectra with `DOCUMENTED_EXTERNAL` evidence) needs no CYAxiverse checkout and no Julia 1.12.
 
 ## 5. Interfaces

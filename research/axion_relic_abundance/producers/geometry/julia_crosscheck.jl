@@ -4,6 +4,7 @@
 # charge columns, L columns and q_i' Kinv q_j contractions evaluated in Julia, for comparison with Python.
 # Usage: CYAXIVERSE_DATA_DIR=<materialized root> julia --project=<CYAxiverse> julia_crosscheck.jl OUT_JSONL [max_files]
 using CYAxiverse, HDF5, LinearAlgebra, Random
+include(joinpath(@__DIR__, "..", "..", "engine", "input", "spectrum_convention.jl"))
 
 # minimal JSON writer (the CYAxiverse project environment is not modified to add a JSON package)
 tojson(x::AbstractString) = "\"" * replace(x, "\\" => "\\\\", "\"" => "\\\"", "\n" => " ") * "\""
@@ -49,7 +50,8 @@ open(out, "w") do io
             rec["reader_Kinv_size"] = collect(size(Kinv))
             rec["geometry_Kinv_equals_factored_Kinv"] = geo.kinv == Kinv
             rec["Kinv_raw_symmetric"] = geo.kinv == transpose(geo.kinv)
-            rec["cholesky_residual"] = maximum(abs.(C * C' - Kinv)) / maximum(abs.(Kinv))
+            inverse_metric = package_convention(CYAxiverse) == CURRENT_CONVENTION ? Kinv ./ 2 : Kinv     # C C' = inv(K_real)
+            rec["cholesky_residual"] = maximum(abs.(C * C' - inverse_metric)) / maximum(abs.(inverse_metric))
             rec["direct_columns_equal_effective_cone"] = Q[:, 1:nq] == eff
             rec["tip"] = geo.tip; rec["divisor_volumes"] = geo.τ_volumes; rec["CY_volume"] = geo.cy_volume
             rng = MersenneTwister(1000 * h11 + np_)

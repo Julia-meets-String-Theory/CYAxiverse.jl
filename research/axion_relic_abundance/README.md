@@ -35,11 +35,16 @@ The **physics of the spectra is CYAxiverse vmm's**, used unchanged:
 - independent numerical verification.
 
 **Conventions.**
-- The vmm kinetic metric differs by a factor of two from the literal N = 1 supergravity normalisation. This is an open
-  upstream convention question.
+- Kinetic normalization: current vmm spectra use the N = 1 supergravity normalization `sugra_c1` (CYAX-0232). Spectra from before
+  that change are read as `legacy_c_half`. One run uses one convention, and every run records it.
 - The pair-term signs are a modelling prescription, not first-principles results.
-- Both are inherited without modification and no quantity is rescaled (`SCIENTIFIC_SCOPE_AND_CONVENTIONS.md` §3).
-- Results are therefore results in the vmm conventions.
+- Both are inherited from the spectra and no quantity is rescaled (`SCIENTIFIC_SCOPE_AND_CONVENTIONS.md` §3).
+- Convention of the shipped result sets: `references/shoroq/`, `examples/` and `tests/v1_example_sha256.json` are `legacy_c_half`;
+  `tests/external_acceptance/data_sugra_c1/` is `sugra_c1`.
+
+**Moving to current spectra.** List the new spectra files in a new spectra list and use a new `WORK`; run files stay the same. Do not
+rescale old spectra or results: recompute the spectra with a `sugra_c1` checkout. `VERIFY` entries need a checkout in the convention of
+the spectra: the enclosing one for `sugra_c1`, `a5eacd8` for `legacy_c_half`.
 
 ## Quick start (about one minute, no Shoroq data)
 
@@ -98,7 +103,7 @@ reproduces the v1 example bit for bit apart from the extra `w_R` column). In a r
 |---|---|
 | What is calculated? | The misalignment relic abundance Ω h² of each physical axion mode of a CYAxiverse geometry, per reheating temperature, the per-geometry sum, and which geometries reach the dark-matter band at a common initial angle. |
 | Relation to CYAxiverse? | It reads the physical spectra written by `scripts/batch_physical_spectrum.jl`; the spectra, potential and conventions are vmm's, unchanged. Nothing here changes `src/`. |
-| Inherited assumptions? | vmm pair-term prescription (arXiv:2309.01831 framework) and kinetic normalization (factor-two question open upstream); methodology v1 cosmology (`METHODOLOGY.md`). |
+| Inherited assumptions? | vmm pair-term prescription (arXiv:2309.01831 framework) and kinetic normalization (`sugra_c1`, CYAX-0232; historical spectra `legacy_c_half`); methodology v1 cosmology (`METHODOLOGY.md`). |
 | Inputs? | One `cyax.h5` per geometry plus a vacuum statement, or a polytope manifest for the producers. |
 | Own spectra / own (m, f) tables? | Own vmm spectra: yes (route A). Direct mass and decay-constant tables: **not supported**; write a contract-valid `cyax.h5` (`DATA_CONTRACTS.md` §3a). |
 | Multiple triangulations? | `GEOMETRY_SELECTION=all` (default) or `first_frst`; see `DATA_CONTRACTS.md` §4. |
@@ -129,7 +134,7 @@ references/shoroq/          frozen reference case: configs (run, expectations, f
 examples/minimal/           two shipped non-Shoroq geometries, three T_reh: relic + theta in about a minute
 examples/wR_general/        v2 run files: w_R scan, mixed (T_reh, w_R) scenarios, w_R = 0 reproducing v1
 tests/                      test_static.py, test_external_acceptance.py (+ fixtures), test_general.sh (+ general_helpers.py),
-                            test_wR_general.py (methodology v2 validation), ode_onset_check_wR.py
+                            test_wR_general.py (methodology v2 validation), test_kinetic_normalization.jl (CYAX-0232), ode_onset_check_wR.py
 environment/                Julia projects (vmm 1.12.7; analysis 1.12 or 1.8.4) and Python requirements
 ```
 
@@ -139,7 +144,7 @@ environment/                Julia projects (vmm 1.12.7; analysis 1.12 or 1.8.4) 
 |---|---|---|
 | Python | 3.11 with `environment/python_engine_requirements.txt` (numpy, pandas, h5py, mpmath, **scipy**; from PyPI) | every stage (engine) |
 | Julia | 1.12 for current use or 1.8.4 for thesis replay with `environment/julia_analysis/` | relic and theta stages |
-| CYAxiverse.jl | branch `vmm`. Default: the enclosing checkout. Reproduction pin `a5eacd8`; other commits need `ALLOW_OTHER_CYAX_COMMIT=1`, then re-validate | producers; `VERIFY` entries of existing spectra only |
+| CYAxiverse.jl | branch `vmm`. Default: the enclosing checkout. Accepted: a `sugra_c1` checkout, or the reproduction pin `a5eacd8` (`legacy_c_half`); other commits need `ALLOW_OTHER_CYAX_COMMIT=1`, then re-validate | producers; `VERIFY` entries of existing spectra only |
 | Julia | 1.12.7, with `environment/julia_vmm/Manifest.toml` copied to the CYAxiverse root and instantiated | producers; `VERIFY` entries only |
 | Python | full `environment/python_requirements.txt` (CYTools 1.4.12 from https://cy.tools; MOSEK must not be active) | producers only |
 
@@ -208,6 +213,7 @@ julia --project=environment/julia_analysis tests/compare_minimal_runs.jl WORK_18
 
 ```bash
 julia --project=environment/julia_analysis tests/test_verifier_sampling.jl  # high-h11 stage-4 regression using bundled spectra
+julia --project=environment/julia_analysis tests/test_kinetic_normalization.jl  # both kinetic normalizations end to end and refusals, about 4 min
 python tests/test_static.py                                        # offline after bash data/fetch.sh
 python tests/test_external_acceptance.py WORK                       # uses the installed table and shipped fixtures, about 10 min
 python tests/test_producer_selection.py [WORK]                      # seed precedence and FRST selection: unit part in seconds; with WORK and the producer toolchain, end to end (about 8 min)

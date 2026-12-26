@@ -10,8 +10,12 @@ Usage: python 05_build_relic_input.py WORK POLYTOPE_MANIFEST [--selection all|fi
 import argparse, csv, glob, hashlib, json, math, os, re, sys
 from collections import Counter, defaultdict
 
+import h5py
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import selection as sel_mod
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "engine", "relic"))
+from common import KINETIC_KEYS, LEGACY_CONVENTION, common_convention, stored_convention  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("work"); ap.add_argument("polytope_manifest")
@@ -178,6 +182,12 @@ for u in sorted(uni, key=lambda r: (r["h11"], r["position"], r["frst"])):
         os.symlink(os.path.relpath(target, os.path.dirname(link)), link)
     records.append(rec)
 
+conventions = {}                                     # of theta = 0 and corrected spectra alike
+for r in records:
+    if r["spectrum_source"]:
+        with h5py.File(f"{WORK}/{r['spectrum_source']}", "r") as f:
+            conventions[r["geometry_id"]] = stored_convention(f)
+KINETIC = dict(zip(KINETIC_KEYS, common_convention(conventions))) if conventions else {}
 N_geom = tot["ORIGINAL_SPECTRUM"] + tot["VACUUM_CORRECTED"]
 N_modes = tot["modes_original"] + tot["modes_corrected"]
 by_h = defaultdict(lambda: Counter())
@@ -205,7 +215,9 @@ manifest = {
     "population_rule": "Only CYAxiverse stored physical modes (m >= H0, H0 = 2.13*0.7e-33 eV = 10^%.4f eV) enter; "
                        "sub-H0 modes are out of scope by decision (2026-09-30). The unit of exclusion is the geometry." % THR,
     "spectrum_source_base": "..",
-    "frozen_dataset": {"root": "WORK (spectra/, geometry/, materialized/)", "code": "CYAxiverse.jl vmm a5eacd8",
+    **KINETIC,
+    "frozen_dataset": {"root": "WORK (spectra/, geometry/, materialized/)", "code": "CYAxiverse.jl vmm a5eacd8" if KINETIC.get("kinetic_normalization") == LEGACY_CONVENTION
+                       else "CYAxiverse.jl vmm; revision: provenance/geometry_provenance.json",
                        "spectra_settings": "batch_physical_spectrum.jl --prec 500 --quartics (mixed quartics), threshold log10(H0)"},
     "vacuum_correction": {"workspace": "WORK/vacuum_repair",
                           "method": "repository leading-branch minimum (generate.leading_critical_branches, negative_mode_range 0:0; "

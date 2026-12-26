@@ -1,10 +1,34 @@
 {
- "description": "Driver changes of engine/relic/compute_relic_abundance.jl relative to the frozen 2026-10-01 production script, as (new, old) text blocks (each tagged [G2]..[G6]); replacing every new block by its old block and then G1 restores the frozen body (sha256 9f73b9c6...). Checked by tests/test_static.py. The physics block is not touched. || G7 (2026-11-04, methodology v2: per-scenario constant w_R): blocks added after the original G1-G6 ones; the physics block above the driver banner is untouched.",
+ "description": "Driver changes of engine/relic/compute_relic_abundance.jl relative to the frozen 2026-10-01 production script, as (new, old) text blocks (each tagged [G2]..[G6]); replacing every new block by its old block and then G1 restores the frozen body (sha256 9f73b9c6...). Checked by tests/test_static.py. The physics block is not touched. || G7 (2026-11-04, methodology v2: per-scenario constant w_R): blocks added after the original G1-G6 ones; the physics block above the driver banner is untouched. || G8 (CYAX-0232, kinetic-normalization label): blocks listed first because they are reverted before the older ones; a label only, no number changes.",
  "G1": {
   "new": "is_population=haskey(RUN,\"expected_modes\") && N==RUN[\"expected_modes\"]   # [G1] expected counts optional",
   "old": "is_population=N==RUN[\"expected_modes\"]"
  },
  "blocks": [
+  {
+   "new": "const METHOD_VERSION=Int(get(CFG,\"methodology_version\",1))\n# [G8] kinetic normalization of the input spectra (CYAX-0232), read by A1 from every file: a label, no factor is applied here\ninclude(joinpath(@__DIR__,\"..\",\"input\",\"spectrum_convention.jl\"))\nconst KINETIC=[\"kinetic_normalization\",\"kinetic_normalization_inferred\"].=>run_convention(CFG[\"input\"])\nconst LABELLED=KINETIC[1].second!=LEGACY_CONVENTION   # tables of historical spectra keep their frozen columns\n",
+   "old": "const METHOD_VERSION=Int(get(CFG,\"methodology_version\",1))\n"
+  },
+  {
+   "new": "for c in need; haskey(col,c) || error(\"mode table lacks column $c\"); end\nhaskey(col,KINETIC[1].first)==LABELLED || error(\"mode table and run configuration state different kinetic normalizations\")   # [G8]\n",
+   "old": "for c in need; haskey(col,c) || error(\"mode table lacks column $c\"); end\n"
+  },
+  {
+   "new": "tagw(X,lab)=(for x in X; x[\"w_R\"]=WR_OF[lab]; push!(x,KINETIC...); end; X)\nMETHOD_VERSION>=2 && for c in (MASTER_COLS,GEOM_COLS,VALIDITY_COLS,H11_COLS); push!(c,\"w_R\"); end\nLABELLED && for c in (MASTER_COLS,GEOM_COLS,VALIDITY_COLS,H11_COLS); append!(c,first.(KINETIC)); end   # [G8]\n",
+   "old": "tagw(X,lab)=(for x in X; x[\"w_R\"]=WR_OF[lab]; end; X)\nMETHOD_VERSION>=2 && for c in (MASTER_COLS,GEOM_COLS,VALIDITY_COLS,H11_COLS); push!(c,\"w_R\"); end\n"
+  },
+  {
+   "new": "        METHOD_VERSION>=2 && (push!(summary[end].second,\"w_R\"=>WR_OF[lab]))   # [G7]\n        LABELLED && append!(summary[end].second,KINETIC)   # [G8]\n    end\nend\n",
+   "old": "        METHOD_VERSION>=2 && (push!(summary[end].second,\"w_R\"=>WR_OF[lab]))   # [G7]\n    end\nend\n"
+  },
+  {
+   "new": "    \"scenarios\"=>POPSUM,(LABELLED ? KINETIC : [])...]))   # [G6] [G8]\n",
+   "old": "    \"scenarios\"=>POPSUM]))   # [G6]\n"
+  },
+  {
+   "new": "METHOD_VERSION>=2 && pushfirst!(meta,\"methodology_version\"=>METHOD_VERSION)   # [G7] v1 metadata keeps its frozen key set\nappend!(meta,KINETIC)   # [G8] in every run, historical ones included\n",
+   "old": "METHOD_VERSION>=2 && pushfirst!(meta,\"methodology_version\"=>METHOD_VERSION)   # [G7] v1 metadata keeps its frozen key set\n"
+  },
   {
    "new": "end\n# [G2] general run on the A1 canonical table: its checksum is always verified (not only for the reference population), and the\n# geometry population comes from the A1 canonical geometry table, so a geometry without mode above H0 is never dropped\nconst CANON=haskey(CFG[\"input\"],\"canonical_mode_table\") && abspath(String(CFG[\"input\"][\"canonical_mode_table\"]))==TABLE_PATH\nCANON && (filesha(TABLE_PATH)==CFG[\"input\"][\"canonical_mode_table_sha256\"] ||\n    error(\"canonical mode table checksum differs from run_config.json (the table changed after A1); rerun the relic stage\"))\nfunction csvsplit(l)   # comma-separated line with optional double quotes (pandas)\n    out=String[]; buf=IOBuffer(); q=false; i=1; c=collect(l)\n    while i<=length(c)\n        ch=c[i]\n        if q && ch=='\"' && i<length(c) && c[i+1]=='\"'; write(buf,'\"'); i+=1\n        elseif ch=='\"'; q=!q\n        elseif ch==',' && !q; push!(out,String(take!(buf)))\n        else write(buf,ch) end\n        i+=1\n    end\n    push!(out,String(take!(buf))); out\nend\nfunction load_population(path)\n    L=readlines(path); h=csvsplit(L[1]); ix=Dict(String(k)=>i for (i,k) in enumerate(h))\n    pop=NamedTuple[]\n    for l in L[2:end]\n        isempty(strip(l)) && continue\n        x=csvsplit(l)\n        push!(pop,(geometry_id=x[ix[\"geometry_id\"]],h11=parse(Int,x[ix[\"h11\"]]),vacuum_status=x[ix[\"vacuum_status\"]],\n            n_modes=parse(Int,x[ix[\"n_modes\"]]),vol=parse(Float64,x[ix[\"cy_volume\"]])))\n    end\n    pop\nend\nconst POP=if CANON && haskey(CFG[\"input\"],\"canonical_geometry_table\")\n    gp=String(CFG[\"input\"][\"canonical_geometry_table\"])\n    haskey(CFG[\"input\"],\"canonical_geometry_table_sha256\") && (filesha(gp)==CFG[\"input\"][\"canonical_geometry_table_sha256\"] ||\n        error(\"canonical geometry table checksum differs from run_config.json\"))\n    load_population(gp)\nelse nothing end\nif POP!==nothing\n    pg=Dict(p.geometry_id=>p for p in POP); length(pg)==length(POP) || error(\"duplicate geometry in the canonical geometry table\")\n    pcnt=Dict{String,Int}(); for r in modes; haskey(pg,r.geometry_id) || error(\"mode of unknown geometry $(r.geometry_id)\"); pcnt[r.geometry_id]=get(pcnt,r.geometry_id,0)+1; end\n    all(get(pcnt,p.geometry_id,0)==p.n_modes for p in POP) || error(\"mode counts differ from the canonical geometry table\")\n    all(r->r.vacuum_status==pg[r.geometry_id].vacuum_status && r.vol==pg[r.geometry_id].vol,modes) || error(\"geometry fields differ from the canonical geometry table\")\nend\nconst PG=POP===nothing ? nothing : Dict(p.geometry_id=>p for p in POP)\n",
    "old": "end\n"
