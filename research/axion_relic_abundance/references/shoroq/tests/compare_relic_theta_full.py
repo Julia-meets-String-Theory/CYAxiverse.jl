@@ -21,7 +21,8 @@ work, fr, out = sys.argv[1:4]
 R, F = os.path.join(work, "relic"), os.path.join(fr, "relic_abundance_production")
 LOC = {"spectrum_source", "spectrum_view", "spectrum_source_sha256"}
 LABEL_COLS = {"local_index", "file_polytope_label", "file_label_kind"}
-META_ALLOWED = {"script", "script_sha256", "config", "config_sha256", "mode_table", "mode_table_sha256", "manifest_sha256"}
+META_ALLOWED = {"script", "script_sha256", "config", "config_sha256", "mode_table", "mode_table_sha256", "manifest_sha256",
+                "kinetic_normalization", "kinetic_normalization_inferred"}      # label added by CYAX-0232
 res, ok = {}, True
 
 

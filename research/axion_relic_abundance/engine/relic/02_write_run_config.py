@@ -8,7 +8,7 @@ Usage: python 02_write_run_config.py TEMPLATE RELIC_INPUT_DIR A1_DIR OUTPUT_DIR 
 import json, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import GSTAR_TABLE, dump_json, sha256
+from common import GSTAR_TABLE, KINETIC_KEYS, LEGACY_CONVENTION, dump_json, sha256
 
 template, input_dir, a1_dir, output_dir, out = sys.argv[1:6]
 cfg = json.load(open(template))
@@ -36,6 +36,10 @@ I["canonical_mode_table_sha256"] = a1["outputs"]["canonical_modes.csv"]
 I["canonical_geometry_table"] = os.path.abspath(os.path.join(a1_dir, "canonical_geometries.csv"))
 I["canonical_geometry_table_sha256"] = a1["outputs"]["canonical_geometries.csv"]   # the relic driver takes the geometry population from it
 I["spectrum_set_sha256"] = a1["spectrum_set_sha256"]
+I["spectrum_settings"]["schema_version"] = a1["spectrum_schema_version"]         # the template states the historical schema
+I.update({k: a1[k] for k in KINETIC_KEYS})
+if a1["kinetic_normalization"] != LEGACY_CONVENTION:                             # the template names the revision of the historical spectra
+    cfg["code"]["cyaxiverse_repo"] = f"CYAxiverse.jl with kinetic normalization {a1['kinetic_normalization']} (CYAX-0232); revision: see the provenance of the input spectra"
 cfg["run"]["production_output_dir"] = os.path.abspath(output_dir)
 cfg["cosmology"]["gstar_table"] = GSTAR_TABLE
 
@@ -57,4 +61,4 @@ if changed:
     sys.exit(f"numeric template values changed: {changed}")
 os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 dump_json(cfg, out)
-print("wrote", out)
+print("wrote", out, f"(kinetic normalization of the spectra: {a1['kinetic_normalization']})")

@@ -41,6 +41,51 @@ def scenario_w_R(cfg, scenario):
     return float(scenario["w_R"])
 
 
+# Kinetic normalization of the input spectra (CYAX-0232): a label that is read and passed on, never a factor that is applied.
+# Same rule as engine/input/spectrum_convention.jl and CYAxiverse.read.f1_label.
+KINETIC_KEYS = ("kinetic_normalization", "kinetic_normalization_inferred")
+LEGACY_CONVENTION = "legacy_c_half"
+
+
+def spectrum_convention(schema, label):
+    """(kinetic_normalization, inferred) of a schema version and its label (None if absent); ValueError for every other pair."""
+    if schema == "cyaxiverse-physical-spectrum-4" and label == "sugra_c1":
+        return "sugra_c1", False
+    if schema == "cyaxiverse-physical-spectrum-3" and label is None:
+        return LEGACY_CONVENTION, True
+    raise ValueError(f"unsupported schema_version {schema!r} with kinetic_normalization {label!r}; accepted: "
+                     "cyaxiverse-physical-spectrum-4 labelled sugra_c1, or unlabelled cyaxiverse-physical-spectrum-3 (legacy_c_half)")
+
+
+def stored_convention(f):
+    """spectrum_convention of an open HDF5 spectrum file"""
+    def get(k):
+        p = f"spectrum/physical/metadata/{k}"
+        v = f[p][()] if p in f else None
+        return v.decode(errors="replace") if isinstance(v, bytes) else v
+    return spectrum_convention(get("schema_version"), get("kinetic_normalization"))
+
+
+def common_convention(found):
+    """The one convention of {geometry_id: (kinetic_normalization, inferred)}; ValueError if the spectra of a run differ."""
+    first = {}
+    for g, c in found.items():
+        first.setdefault(c, g)
+    if len(first) != 1:
+        raise ValueError("spectra of different kinetic normalizations cannot be combined in one run: " +
+                         ", ".join(f"{c[0]} ({sum(x == c for x in found.values())} files, first {g})" for c, g in first.items()))
+    return next(iter(first))
+
+
+def output_schema(cfg):
+    """Output schema of the run. Tables of labelled spectra have the two label columns; historical tables keep their frozen columns."""
+    sch = json.load(open(schema_path(cfg)))
+    if cfg["input"].get("kinetic_normalization", LEGACY_CONVENTION) != LEGACY_CONVENTION:
+        extra = [{"name": KINETIC_KEYS[0], "type": "enum:sugra_c1", "null_when": "never"}, {"name": KINETIC_KEYS[1], "type": "bool", "null_when": "never"}]
+        sch["tables"] = {t: cols + extra for t, cols in sch["tables"].items()}
+    return sch
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:

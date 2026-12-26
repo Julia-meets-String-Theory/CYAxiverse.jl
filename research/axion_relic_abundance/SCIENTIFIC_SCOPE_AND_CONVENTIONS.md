@@ -44,20 +44,25 @@ This contribution adds no file under `src/` and changes no upstream file.
   - Their spectra are evaluated at validated minima of the full potential (`producers/vacuum`, `METHODOLOGY.md`).
   - They are not excluded and not altered.
 
-### 3.2 Kinetic normalization (open convention question, documented)
+### 3.2 Kinetic normalization (decided upstream: CYAX-0232)
 
-**The vmm convention.** The physical-spectrum solver uses the kinetic term
+CYAxiverse uses the N = 1 supergravity normalization, labelled `sugra_c1`:
 
-  L_kin = −½ M_pl² θ̇ᵀ K θ̇, with K = (stored `Kinv`)⁻¹ = ∂_T∂_T̄𝒦, T = τ + iθ, 𝒦 = −2 log 𝒱.
+  L_kin = −½ M_pl² θ̇ᵀ K_real θ̇, with K_real = 2G, G = (stored `Kinv`)⁻¹ = ∂_T∂_T̄𝒦, T = τ + iθ, 𝒦 = −2 log 𝒱.
 
-**The literal N = 1 supergravity form.** The canonical kinetic term −M_pl² 𝒦_{i\bar j} ∂Tⁱ∂T̄ʲ corresponds, in the same ½-normalized form, to a metric 2K. The two conventions differ by a factor of two in the kinetic metric. The vmm convention is therefore **not** identical to the literal supergravity normalization.
+Earlier revisions used K_real = G. Their spectra are labelled `legacy_c_half`. The stored `Kinv` is the same in both cases.
 
-**Status.**
-- This is an existing upstream convention question, awaiting clarification from the CYAxiverse author (V. M. Mehta).
-- This contribution **retains the vmm normalization without modification**: no mass, quartic, decay constant or abundance is rescaled, and no alternative-normalization result is part of this branch.
-- For orientation only: if the metric were 2K, every mass would scale by 1/√2, every quartic by 1/4, and f_pert and f_K by √2. The abundances, the inflation exclusions and the angle analysis would then shift accordingly.
+| spectrum file | convention | how it is known |
+|---|---|---|
+| `cyaxiverse-physical-spectrum-4` with label `sugra_c1` | `sugra_c1` | read from the file |
+| `cyaxiverse-physical-spectrum-3` without label | `legacy_c_half` | inferred from the schema (`kinetic_normalization_inferred = true`) |
+| anything else | refused | |
 
-**Interpretation.** Results produced with this code are results **in the vmm convention**.
+**The normalization enters once, in the spectrum solver.** Stored masses, decay constants and quartics already contain it. This module reads them unchanged and applies no factor.
+
+**One convention per run.** A set of spectra with two conventions is refused, for θ = 0 and vacuum-corrected spectra alike.
+
+**Effect.** For the same mode, `sugra_c1` gives m × 1/√2, f_pert × √2 and λ × 1/4. At fixed angle and unchanged class, Ω changes by 2^{1/(1+w_R)} for a mode that starts to oscillate before the end of reheating (2 at w_R = 0), and by about 2^{3/4} for a later one. A mode can also change class, pass the inflation limit or fall below H₀. **Results of one convention therefore cannot be converted into the other by a common factor.**
 
 ### 3.3 Other conventions
 

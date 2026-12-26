@@ -13,10 +13,10 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import SCHEMA, canonical_modes, check_run_location, dump_json, load_config, methodology_version, scenario_w_R, schema_path
+from common import SCHEMA, canonical_modes, check_run_location, dump_json, load_config, methodology_version, output_schema, scenario_w_R
 
 OUT = os.path.abspath(sys.argv[1]); EXPECTED = int(sys.argv[2]) if len(sys.argv) > 2 else None
-cfg = load_config(); check_run_location(cfg, os.path.dirname(OUT)); MV = methodology_version(cfg); sch = json.load(open(schema_path(cfg))); NA = sch["null_token"]
+cfg = load_config(); check_run_location(cfg, os.path.dirname(OUT)); MV = methodology_version(cfg); sch = output_schema(cfg); NA = sch["null_token"]
 LABS = [s["label"] for s in cfg["reheating"]["scenarios"]]; TREH = {s["label"]: s["T_reh_GeV"] for s in cfg["reheating"]["scenarios"]}
 WR = {s["label"]: scenario_w_R(cfg, s) for s in cfg["reheating"]["scenarios"]}      # 0.0 for every scenario in v1
 errors = []

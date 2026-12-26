@@ -8,6 +8,7 @@ D="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$D/../.." && pwd)"
 export POLYTOPE_MANIFEST="${POLYTOPE_MANIFEST:-$D/data/polytope_manifest_h11_004_050.json}"
 export RELIC_RUN="${RELIC_RUN:-$D/configs/run.json}" RELIC_EXPECTATIONS="${RELIC_EXPECTATIONS-$D/configs/expectations.json}"
 export EXPECTED_TACHYONIC="${EXPECTED_TACHYONIC-46}"
+( source "$ROOT/engine/common.sh"; require_producer_toolchain pinned )      # the historical dataset needs its own solver
 "$ROOT/producers/run_geometry.sh"
 "$ROOT/producers/run_vacuum_repair.sh"
 "$ROOT/engine/run_relic.sh"

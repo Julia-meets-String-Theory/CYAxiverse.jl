@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import dump_json, sha256
+from common import KINETIC_KEYS, LEGACY_CONVENTION, common_convention, dump_json, sha256, spectrum_convention
 
 ap = argparse.ArgumentParser()
 ap.add_argument("config"); ap.add_argument("input_dir"); ap.add_argument("out_dir")
@@ -420,12 +420,13 @@ def read_spectrum(path):
             if p[a].ndim != 1:
                 return None, ("dataset_shape", f"{a}: expected a 1-D array, got shape {p[a].shape}")
         g = lambda k: (md[k][()].decode() if isinstance(md[k][()], bytes) else md[k][()]) if k in md else None
-        meta = {k: g(k) for k in META_KEYS + ("evaluation_point",)}
+        meta = {k: g(k) for k in META_KEYS + ("evaluation_point", "kinetic_normalization")}
         arrs = [np.asarray(p["m"][()], float), np.asarray(p["mode_indices"][()], int), np.asarray(p["fpert_log10"][()], float),
                 np.asarray(p["lambda_self_log10"][()], float), np.asarray(p["lambda_self_sign"][()], int)]
         return (*arrs, meta, float(f["cytools/geometric/CY_volume"][()]), int(f["cytools/geometric/h11"][()]), "vacuum_correction" in f), None
 
 
+conventions = {}                                  # geometry_id -> (kinetic_normalization, inferred), read from every spectrum file
 for r in M["geometries"]:
     gid, h, pos, st = r["geometry_id"], r["h11"], r["position"], r["status"]
     status_count[st] += 1
@@ -459,12 +460,20 @@ for r in M["geometries"]:
         continue
     m, mi, fp, ls, lss, meta, vol, h11_geo, has_vac = spec; n = len(m)
     S = I["spectrum_settings"]
+    try:
+        conventions[gid] = spectrum_convention(meta["schema_version"], meta["kinetic_normalization"])
+    except ValueError as e:
+        fail.append((gid, "kinetic_normalization", str(e)))
+        continue
+    for owner, record in (("manifest", M), ("manifest record", r)):       # the file decides; a label in the manifest must repeat it
+        for k, v in zip(KINETIC_KEYS, conventions[gid]):
+            if k in record and record[k] != v:
+                fail.append((gid, "kinetic_normalization", f"{owner} states {k} = {record[k]!r}, the spectrum file is {v!r}"))
     chk = {
         "n_modes_equals_manifest": n == r["n_modes_above_H0"],
         "h11_matches_manifest": meta["h11"] == h and h11_geo == h and meta["frst"] == r["frst"],
         "settings_production": meta["prec"] == S["prec"] and bool(int(meta["quartics"])) == S["quartics"] and abs(meta["threshold_log10"] - THR) < 1e-12,
         "completed_not_provisional": meta["status"] == "completed" and meta["terminal_status"] == "completed" and int(meta["provisional"]) == 0,
-        "schema_version": meta["schema_version"] == S["schema_version"],
         "array_lengths": len(mi) == n and len(fp) == n and len(ls) == n and len(lss) == n,
         "mode_indices_unique_top_block": sorted(mi.tolist()) == list(range(h - n, h)),
         "finite": bool(np.all(np.isfinite(m)) and np.all(np.isfinite(fp))),
@@ -549,6 +558,16 @@ for r in M["geometries"]:
                   "validation_status": r["validation_status"], "qcd_edge_flag": r["qcd_edge_flag"],
                   "qcd_edge_beyond_gate_tolerance": r["qcd_edge_beyond_gate_tolerance"]})
 
+KINETIC = (None, None)
+if conventions:
+    try:
+        KINETIC = common_convention(conventions)
+    except ValueError as e:
+        fail.append(("manifest", "kinetic_normalization", str(e)))
+LABELLED = KINETIC[0] != LEGACY_CONVENTION        # historical tables keep their frozen columns; their label is in the JSON records
+if LABELLED:
+    for row in modes + geoms:
+        row.update(zip(KINETIC_KEYS, KINETIC))
 if not geoms or fail:
     dump_json({"manifest": man_path, "all_checks_pass": False, "per_file_failures": fail,
                "source_identity_checks": source_identity_flags, "excluded_geometries": excluded},
@@ -559,7 +578,7 @@ if not geoms or fail:
 MODE_COLS = ["geometry_id", "h11", "mode_index", "mode_rank_desc", "n_modes_geometry", "log10_mass_eV", "mass_eV", "log10_f_pert_GeV", "f_pert_GeV",
              "f_relic_over_f_pert", "theta_reference", "vacuum_status", "spectrum_source", "cy_volume", "m_KK_GeV", "log10_m_KK_GeV", "mass_over_mKK",
              "above_mKK", "mass_over_fpert", "above_fpert", "mass_over_3HImax", "inflation_margin_dex", "inflation_valid", "inflation_exclusion_reason",
-             "lambda_self_sign", "lambda_self_log10"]
+             "lambda_self_sign", "lambda_self_log10"] + (list(KINETIC_KEYS) if LABELLED else [])
 D = pd.DataFrame(modes, columns=MODE_COLS).sort_values(["h11", "geometry_id", "mode_index"], kind="stable").reset_index(drop=True)
 D = D.astype({"inflation_valid": bool, "above_mKK": bool, "above_fpert": bool})
 G = pd.DataFrame(geoms).sort_values(["h11", "geometry_id"], kind="stable").reset_index(drop=True)
@@ -631,6 +650,7 @@ out = {"manifest": man_path, "manifest_sha256": manifest_sha, "input_sha256sums_
        "population": pc, "checks": checks, "all_checks_pass": all(checks.values()),
        "expectations_checked": "expected_geometries" in exp, "excluded_geometries": excluded,
        "flags": flags, "per_file_failures": fail, "file_label_anomaly": notes,
+       **dict(zip(KINETIC_KEYS, KINETIC)), "spectrum_schema_version": meta["schema_version"],
        "outputs": {"canonical_modes.csv": sha256(CANONICAL_MODES), "canonical_geometries.csv": sha256(CANONICAL_GEOMS)}}
 dump_json(out, os.path.join(args.out_dir, "a1_input_verification.json"))
 print(json.dumps({k: v for k, v in out.items() if k not in ("file_label_anomaly",)}, indent=1))

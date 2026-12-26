@@ -14,7 +14,7 @@
 #   WORK           new, empty output directory; summary in WORK/regression_full.json
 #   WORKSPACE_ROOT (environment, default FROZEN_ROOT) directory that must stay unmodified
 source "$(dirname "$0")/../../../engine/common.sh"
-require_producer_toolchain
+require_producer_toolchain pinned
 [[ $# -eq 2 ]] || die "usage: $0 FROZEN_ROOT WORK"
 [[ -d "$1" ]] || die "FROZEN_ROOT $1 is not a directory (see references/shoroq/tests/verify_frozen_reference.py for the expected layout)"
 FR="$(cd "$1" && pwd)"; WORK="$2"; export WORK

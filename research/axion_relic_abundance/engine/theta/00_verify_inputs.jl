@@ -79,12 +79,13 @@ check!("master tables: $(NM) rows each", all(nrow(m) == NM for m in values(MS)))
 modecols = [:geometry_id, :h11, :mode_index, :mass_eV, :log10_mass_eV, :f_pert_GeV, :log10_f_pert_GeV, :vacuum_status, :inflation_valid, :above_mKK, :above_fpert]
 check!("mode-level columns identical across the $(length(LABS)) scenarios", all(isequal(M5[:, modecols], m[:, modecols]) for m in values(MS)))
 key = Dict((r.geometry_id, r.mode_index) => i for (i, r) in enumerate(eachrow(M5)))
-nmis = 0; maxdm = 0.0; maxdf = 0.0; nvol = 0; seen = 0
+nmis = 0; nconv = 0; maxdm = 0.0; maxdf = 0.0; nvol = 0; seen = 0
 GS = geometry(LABS[1]); vol = Dict(zip(GS.geometry_id, GS.cy_volume))
 for r in eachrow(G)
     h5open(r.spectrum_source, "r") do f
         m = read(f["spectrum/physical/m"]); fp = read(f["spectrum/physical/fpert_log10"]); mi = read(f["spectrum/physical/mode_indices"])
         V = read(f["cytools/geometric/CY_volume"])
+        stored_convention(f) == Tuple(last.(KINETIC)) || (global nconv += 1)
         global seen += length(m)
         length(m) == r.n_modes_above_H0 || (global nmis += 1)
         for (j, idx) in enumerate(mi)
@@ -101,6 +102,8 @@ for r in eachrow(G)
 end
 check!("every production mode is present in its HDF5 spectrum ($(NM) read)", nmis == 0 && seen == NM, "missing/mismatched=$(nmis), read=$(seen)")
 check!("production log10 m and log10 f_pert equal the HDF5 spectrum values", maxdm <= 1e-12 && maxdf <= 1e-12, @sprintf("max |dlog m|=%.2e, |dlog f|=%.2e", maxdm, maxdf))
+(LABELLED || nconv > 0) &&       # historical runs keep their frozen list of checks unless this one fails
+    check!("every spectrum has the kinetic normalization of the relic run ($(KINETIC[1].second))", nconv == 0, nconv)
 check!("production CY volume equals cytools/geometric/CY_volume", nvol == 0, nvol)
 EXPECT && check!("vacuum_status per mode: $(EX["modes_by_vacuum_status"]["ORIGINAL_SPECTRUM"]) ORIGINAL / $(EX["modes_by_vacuum_status"]["VACUUM_CORRECTED"]) CORRECTED",
     count(==("ORIGINAL_SPECTRUM"), M5.vacuum_status) == EX["modes_by_vacuum_status"]["ORIGINAL_SPECTRUM"] && count(==("VACUUM_CORRECTED"), M5.vacuum_status) == EX["modes_by_vacuum_status"]["VACUUM_CORRECTED"])
@@ -176,7 +179,7 @@ for lab in LABS
     check!("$(lab): PRE Omega/(f_pert^2 theta_ref^2) equals the configured k(T_R)", relk < 1e-12, @sprintf("max rel %.1e", relk))
 end
 npass = count(c -> c["pass"], checks)
-res = Dict("n_checks" => length(checks), "n_pass" => npass, "all_pass" => npass == length(checks), "checks" => checks,
+res = Dict("n_checks" => length(checks), "n_pass" => npass, "all_pass" => npass == length(checks), "checks" => checks, KINETIC...,
            "input_checksums" => Dict(k => v for (k, v) in FI if endswith(k, "sha256")))
 jsonw(joinpath(RES, "verification", "input_verification.json"), res)
 npass == length(checks) || error("STOP: $(length(checks) - npass) input check(s) failed; nothing was repaired")

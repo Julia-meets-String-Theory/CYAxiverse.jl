@@ -10,7 +10,8 @@ is listed under "Configurable" below.
 
 **Spectrum input.**
 - CYAxiverse vmm physical spectrum (`pq_hybrid_physical_spectrum`): eigenvalues of the leading-instanton Hessian above
-  λ(H0), counted by inertia; precision 500 digits; quartics stored; schema `cyaxiverse-physical-spectrum-3`.
+  λ(H0), counted by inertia; precision 500 digits; quartics stored; schema `cyaxiverse-physical-spectrum-4` with
+  kinetic normalization `sugra_c1`, or the historical `cyaxiverse-physical-spectrum-3` (`legacy_c_half`); never both in one run.
 - Threshold H0 = 2.13·0.7·10⁻³³ eV = 1.491·10⁻³³ eV. Sub-H0 modes are out of scope.
 - Decay constant: f = f_pert = m/√|λ_iiii| (C = 1). f_K and f_PQ = √(2π) f_pert are not used.
 
@@ -249,10 +250,10 @@ Three kinds of uncertainty must not be mixed:
 - **Scope.** Fixed cosmology. Methodology v1: w_R = 0 only; run files are strict, an unknown key (for instance `w_R` in a v1 run file) is refused, not ignored.
   Methodology v2: a constant w_R per scenario in −1 < w_R ≤ 1 (section above); no time-dependent w, no gradual reheating transition, no temperature-dependent mass.
 - **Spectra.** Only the leading h11 instantons enter the mass matrix; f_pert is basis-dependent by √2 for near-degenerate
-  modes; a few modes have λ_self < 0. Two vmm conventions are inherited unchanged (`SCIENTIFIC_SCOPE_AND_CONVENTIONS.md`):
+  modes; a few modes have λ_self < 0. Two vmm conventions are inherited (`SCIENTIFIC_SCOPE_AND_CONVENTIONS.md`):
   - the pair-instanton amplitude, sign and phase prescription, adopted as a modelling choice (framework of arXiv:2309.01831);
-  - the kinetic metric K = ∂_T∂_T̄𝒦 in L = −½M²θ̇ᵀKθ̇. This differs by a factor of two from the literal N = 1 supergravity
-    normalisation, an open upstream convention question awaiting the author's clarification. No quantity is rescaled.
+  - the kinetic normalization of the input spectra: K_real = 2 ∂_T∂_T̄𝒦 (`sugra_c1`, CYAX-0232), or half of it in historical spectra
+    (`legacy_c_half`). The stored masses and decay constants contain it; no quantity is rescaled here.
 - **Producers.** G2 v1 recipe (fast FRST sampler, adaptive Kähler point, QCD window [25, 40], base seed 20260930); the
   `fast` sampler is biased; without MOSEK the Kähler-cone tip is solver-dependent.
 - **Reproducibility.** Byte-identical results are demonstrated with the pinned environment (CYAxiverse `a5eacd8`, Julia

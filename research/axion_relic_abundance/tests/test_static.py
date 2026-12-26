@@ -44,12 +44,12 @@ check("g* table sha256 = approved", sha(rd("data/standardmodel2018.dat")) == rc[
 # 3. relic script
 src = rd("engine/relic/compute_relic_abundance.jl").decode()
 body = src[src.index("\nusing DelimitedFiles"):]
-# documented driver changes (tests/driver_changes.json, tags [G1]..[G6]): reverting exactly these restores the frozen body
+# documented driver changes (tests/driver_changes.json, tags [G1]..[G8]): reverting exactly these restores the frozen body
 DC = json.loads(rd("tests/driver_changes.json")); rev = body; ok = True
 for blk in DC["blocks"]:
     ok &= rev.count(blk["new"]) == 1; rev = rev.replace(blk["new"], blk["old"])
 ok &= rev.count(DC["G1"]["new"]) == 1; rev = rev.replace(DC["G1"]["new"], DC["G1"]["old"])
-check(f"relic script body = frozen production script except the documented driver changes G1-G7 ({len(DC['blocks']) + 1} blocks)",
+check(f"relic script body = frozen production script except the documented driver changes G1-G8 ({len(DC['blocks']) + 1} blocks)",
       ok and sha(rev.encode()) == "9f73b9c63fd159a252a4cbd8582906c0148289123ccc272307fda7c6db877064")
 a, b = src.index("# ============================== physics block"), src.index("# ============================== end of physics block")
 check("relic physics block checksum", sha(src[a:b].encode()) == "a0c613f17cd8da72e93834396b0a1a0663d201454216e9427ef3895beace884a")
